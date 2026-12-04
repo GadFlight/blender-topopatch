@@ -1,0 +1,1153 @@
+"""Reuse completed configurations and preserve usable results during adjustment failures."""
+from array import array
+from pathlib import Path
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from functools import wraps
+import json
+import numpy as np
+from typing import TYPE_CHECKING
+from uuid import uuid4
+import bmesh
+import bpy
+from bmesh.types import BMesh
+from bpy.app.handlers import persistent
+from bpy.types import Context, Mesh, Object
+from bpy.ops import OperatorResult
+from .batch_arrays import Flags, Floats, Integers, integer_list
+from .batch_data import CoordinatePlan
+from .analysis_engine import using_native
+from .development import Json, checkpoint, decoded_object, event, keywords, read_json
+from .mesh_utils import SavedSelectionState, edit_mesh
+from . import density_policy, interiors
+from . import recovery_identity
+from . import result_quality
+from . import mesh_snapshot
+from . import recovery_mesh
+from . import patch_result
+from . import batch_input
+from .publication import Publication
+from .adaptive_topology import boundary_topology
+
+if TYPE_CHECKING:
+    from .diagnostics import DensityFit, DiagnosticOperator
+
+
+def same_fill_request(previous: str, current: str) -> bool:
+    """More Time may compare its new mesh to the ordinary winner under identical geometry settings."""
+    if '"extended_fill_search"' not in previous and '"extended_fill_search"' not in current:
+        return False
+    a = read_json(previous)
+    b = read_json(current)
+    assert decoded_object(a) and decoded_object(b)
+    _ = a.pop('extended_fill_search',None)
+    _ = b.pop('extended_fill_search',None)
+    return a==b
+
+
+class StaleCache(ValueError):
+    """A cached state no longer matches the object; it is dropped before anything is written."""
+
+
+type TopologySignature = tuple[tuple[tuple[int, ...], int, tuple[tuple[int, ...], ...]], ...]
+
+
+@dataclass
+class CheckpointReplay:
+    token: str
+    options: dict[str, Json]
+    reason: str
+    directory: Path | None = None
+    error: Exception | None = None
+    restored: bool = False
+
+
+checkpoint_replay: CheckpointReplay | None = None
+
+
+def checkpoint_retained(operator: 'DiagnosticOperator', context: Context) -> Path:
+    """Capture during native adjustment replay, then restore the retained result without search.
+
+    Invoke outside an operator callback, after the redo popup has finished its own replay.
+    """
+    global checkpoint_replay
+    if checkpoint_replay is not None:
+        raise RuntimeError('Another retained-result checkpoint is already running')
+    manager = context.window_manager
+    if (manager is None or not manager.operators
+            or manager.operators[-1] != operator):
+        raise RuntimeError('The operation to checkpoint is no longer the last operation')
+    completed = STORE.completed
+    if completed is None or completed.token != operator.recovery_token:
+        raise RuntimeError('The retained result is no longer available for checkpointing')
+    # The replay compares the complete RNA property set of whichever operator class this is.
+    options = keywords(operator)
+    key = STORE.last_requested
+    if key is not None and key[0] == operator.recovery_token:
+        refusal = STORE.last_refusal
+        if refusal is not None:
+            requested = read_json(refusal.capture_settings)
+            assert decoded_object(requested)
+            for name, value in requested.items():
+                # Recovery identity also records the engine, outside Blender RNA.
+                assert value is None or isinstance(value, (str, int, float))
+                if name != 'native_analysis':
+                    options[name] = value
+    request = CheckpointReplay(operator.recovery_token, options, operator.retained_note)
+    checkpoint_replay = request
+    try:
+        result = bpy.ops.ed.undo_redo('EXEC_DEFAULT', True)
+    finally:
+        checkpoint_replay = None
+    if result != {'FINISHED'} or not request.restored:
+        raise RuntimeError('Blender could not replay and restore the retained result')
+    if request.error is not None:
+        raise request.error
+    if request.directory is None:
+        raise RuntimeError('The adjustment replay did not save a checkpoint')
+    return request.directory
+
+
+@dataclass
+class Completed:
+    """Own a successful state independently of the live edit mesh and undo storage."""
+    token: str
+    baseline: bytes
+    settings: str
+    layers: int
+    capture_path: str
+    coordinates: array[float]
+    selection: SavedSelectionState | None  # Only coordinate results; `topology` carries its own.
+    topology: recovery_mesh.MeshState | None = None
+    search_limited: bool = False
+    note: str = ''
+    repair_note: str = ''
+    quality: result_quality.ResultQuality | None = None
+    retained_note: str = ''
+    time_limit: float | None = None
+    base_patch: patch_result.BasePatch | None = None
+    # The input selection a coordinate restore starts from: every restore of this result
+    # happens on the verified input phase, so only differing rows are written.
+    input_flags: Mapping[str, Flags] | None = None
+    coordinate_delta: tuple[int, CoordinatePlan] | None = None
+    publication: Publication | None = None
+    result_warning: str = ''
+    adjustment_note: str = ''
+    retry_note: str = ''
+    topology_signature: TopologySignature | None = None
+
+    density_fit: 'DensityFit | None' = None
+    # Vertex, edge and face counts of the input an archived publication was planned on.
+    input_counts: tuple[int,int,int] | None = None
+
+    def restore_density(self, operator: 'DiagnosticOperator') -> None:
+        if self.density_fit is not None:
+            operator.restore_density_fit(self.density_fit)
+
+    def connectivity(self) -> TopologySignature | None:
+        if self.topology_signature is not None:
+            return self.topology_signature
+        if self.publication is None:
+            return None
+        try:
+            self.topology_signature = tuple(
+                (record.ring, len(record.layout.points),
+                 boundary_topology(record.layout.boundary, record.layout.faces))
+                for record in self.publication.records if record.layout is not None)
+        except ValueError:
+            return None  # Unsupported connectivity cannot establish a match.
+        return self.topology_signature
+
+    def description(self, operator: 'DiagnosticOperator', requested_settings: str,
+                    requested_layers: int) -> str:
+        """Name the visible result using its own settings and the operator's UI labels."""
+        settings, requested = read_json(self.settings), read_json(requested_settings)
+        assert decoded_object(settings) and decoded_object(requested)
+
+        def enum_name(key: str, fallback: str) -> str:
+            value = settings.get(key)
+            prop = operator.properties.bl_rna.properties.get(key)
+            if isinstance(value, str) and isinstance(prop, bpy.types.EnumProperty):
+                item = prop.enum_items.get(value)
+                if item is not None:
+                    return item.name
+            return fallback
+
+        name = enum_name('interior', operator.bl_label)
+        interior = settings.get('interior')
+        options: list[str] = []
+        if interior == 'ADAPTIVE':
+            coarse = settings.get('coarse_spacing', 1)
+            if coarse == 0:
+                name = 'Simple Fill'
+            options.append('coarseness Auto' if coarse == -1 else f'coarseness {coarse}')
+        elif interior == 'INSET_DENSITY' and self.density_fit is not None:
+            options.append(f'fitted density {self.density_fit.station:.3f}x')
+            target = requested.get('density')
+            if (requested.get('interior') == interior and not requested.get('density_scan')
+                    and isinstance(target, (int, float)) and target != settings.get('density')):
+                options.append(f'requested {target:.4g}x')
+        elif interior in ('DENSITY', 'INSET_DENSITY'):
+            density = settings.get('density', 1)
+            if isinstance(density, (int, float)):
+                options.append(f'density {density:.4g}x')
+        if settings.get('goal_shape') != requested.get('goal_shape'):
+            options.append(enum_name('goal_shape', ''))
+        for key, label in (('controls', 'Control Points'), ('loops', 'Loops'),
+                           ('relax_interior', 'Relax Interior'), ('relax_boundary', 'Relax Boundary'),
+                           ('even_spacing', 'Even Spacing'), ('angle_regularity', 'Angle Regularity'),
+                           ('equal_sides', 'Equal Sides')):
+            value = settings.get(key)
+            if value != requested.get(key) and isinstance(value, (int, float)):
+                if isinstance(value, bool):
+                    options.append(f'{label} ' + ('on' if value else 'off'))
+                else:
+                    options.append(f'{label} {value:g}' if value >= 0 else f'{label} Auto')
+        if self.layers != requested_layers:
+            unit = 'layer' if self.layers == 1 else 'layers'
+            options.append(f'{self.layers} surrounding {unit}')
+        return f'{name} ({", ".join(options)})' if options else name
+
+    def restore(self, context: Context) -> None:
+        """Write the saved state; every mismatch check runs before the first write."""
+        self.check(context)
+        mesh = edit_mesh(context)
+        live = bmesh.from_edit_mesh(mesh)
+        if self.publication is not None:
+            _ = self.publication.apply(live)
+        elif self.topology is not None:
+            restored = self.topology.copy()
+            try:
+                interiors.publish(restored, live)
+            finally:
+                restored.free()
+        else:
+            if self.coordinate_delta is None:
+                for index, vertex in enumerate(live.verts):
+                    vertex.co = tuple(self.coordinates[3*index:3*index+3])
+            else:
+                _, delta = self.coordinate_delta
+                live.verts.ensure_lookup_table()
+                for i, row in enumerate(integer_list(delta.indices)):
+                    live.verts[row].co = tuple(delta.positions.item(i, axis) for axis in range(3))
+            assert self.selection is not None
+            self.selection.restore(context, reference=self.input_flags)
+            live.normal_update()
+        bmesh.update_edit_mesh(mesh, loop_triangles=True, destructive=self.publication is not None or self.topology is not None)
+
+    def check(self, context: Context) -> None:
+        """The mismatch checks `restore` runs before writing, without writing."""
+        live = bmesh.from_edit_mesh(edit_mesh(context))
+        if self.publication is not None:
+            # Callers drop a stale entry and replan; the publication's own refusal is untyped.
+            if not self.publication.fits(live):
+                raise StaleCache('Cached topology does not match the original mesh.')
+        elif self.topology is not None:
+            if self.input_counts not in (None,(len(live.verts),len(live.edges),len(live.faces))):
+                raise StaleCache('Archived topology does not match the original mesh.')
+        else:
+            actual = len(live.verts)
+            matches = (len(self.coordinates) == 3*actual if self.coordinate_delta is None
+                       else self.coordinate_delta[0] == actual)
+            if not matches:
+                raise StaleCache('Cached coordinates do not match the original mesh.')
+
+    def free(self) -> None:
+        if self.publication is not None:
+            self.publication.free()
+            self.publication = None
+        if self.topology is not None:
+            self.topology.free()
+        if self.base_patch is not None:
+            self.base_patch.free()
+
+
+type ResultKey = tuple[str, bytes, str, int]
+type Signature = tuple[int, int, int, str, str, tuple[bool, ...], tuple[tuple[str, int], ...]]
+RESULT_LIMIT = 4
+# Operator properties that choose the result: together with the baseline they identify it.
+SETTING_PROPERTIES = frozenset({
+    'allow_boundary_adaptation', 'allow_cleanse_border', 'allow_ignore_symmetry',
+    'allow_tris', 'allow_cross_mirror', 'allow_repair_intersections', 'surface_tolerance',
+    'allow_material_changes', 'angle_regularity', 'coarse_spacing', 'controls', 'density', 'loops', 'density_scan',
+    'density_station',
+    'equal_sides', 'even_spacing',
+    'goal_shape', 'interior', 'relax_boundary', 'relax_interior', 'use_largest_patch'})
+# Reports, transient state and settings keyed separately (layers, budget, recovery choice).
+# `coarse_auto` is a view of `coarse_spacing` < 0, which the settings key already holds.
+# The settings key excludes exactly these, so an unclassified property only prevents reuse;
+# recovery_identity_checks requires every operator property to appear in one of the two sets.
+UNKEYED_PROPERTIES = frozenset({
+    "all_allowances",
+    'allow_partial_projection', 'surrounding_layers', 'layers', 'time_limit', 'allowances', 'search_longer', 'result_warning', 'retry_note', 'adjustment_note',
+    'failure_reason', 'shape_note', 'show_problem_vertices', 'problem_selected',
+    'problem_reference', 'capture_path', 'checkpoint_path', 'retained_note', 'recovery_token',
+    'timed_out', 'search_limited', 'boundary_changed', 'repair_note', 'reused_result',
+    'adjusting_last', 'looser', 'denser', 'coarse_auto', 'input_symmetry'})
+
+
+@dataclass(frozen=True)
+class Refusal:
+    reason: str
+    reference: str
+    requested_settings: str
+    timed_out: bool
+    capture_path: str
+    checkpoint_path: str
+    retry_note: str = ''
+    capture_settings: str = ''
+
+
+@dataclass
+class RecoveryStore:
+    """Own bounded completed results, refusal metadata and undo-verified input identities."""
+    completed: Completed | None = None
+    cache: dict[ResultKey, Completed] = field(default_factory=dict)
+    density_history: dict[ResultKey,Completed] = field(default_factory=dict)
+    traversed: set[tuple[ResultKey,float,float]] = field(default_factory=set)
+    last_requested: ResultKey | None = None
+    last_budget: float | None = None
+    density_intervals: tuple[ResultKey,float | None,density_policy.Intervals] | None = None
+    # A directional step displays its fitted station, even when the retained mesh
+    # was originally built for a different numeric target. This alias owns no mesh.
+    density_replay: ResultKey | None = None
+    last_refusal: Refusal | None = None
+    # Tokens are trusted only for a marked ALO replay after an undo, with matching counts/names.
+    fingerprints: dict[str, tuple[Signature, bytes, int]] = field(default_factory=dict)
+    undo_count: int = 0
+
+    @staticmethod
+    def density_family(key: ResultKey) -> ResultKey:
+        token,baseline,settings,layers = key
+        row = read_json(settings)
+        assert decoded_object(row)
+        for k in ('density','density_station','density_scan','extended_fill_search'):
+            _ = row.pop(k,None)
+        return token,baseline,json.dumps(row,sort_keys=True),layers
+
+    def density_step(self,key: ResultKey) -> Completed | None:
+        token,baseline,settings,layers = key
+        request = read_json(settings)
+        assert decoded_object(request)
+        scan = request.get('density_scan')
+        if request.get('interior')!='INSET_DENSITY' or scan not in (-1,1):
+            return None
+        origin = request.get('density_station') or request.get('density')
+        if not isinstance(origin,(float,int)) or origin<=0:
+            return None
+        required = self.density_family(key)
+        best: Completed | None = None
+        distance = float('inf')
+        for result in (*reversed(self.cache.values()),*reversed(self.density_history.values())):
+            fit = result.density_fit
+            if (fit is None or fit.station<=0 or result.token!=token or result.baseline!=baseline
+                    or result.layers!=layers):
+                continue
+            cost = density_policy.distance(fit.station,origin,scan)
+            if cost is None or cost>=distance:
+                continue
+            if self.density_family((token,baseline,result.settings,layers))==required:
+                distance,best = cost,result
+        return best
+
+    def coarseness_note(self, completed: Completed) -> str:
+        """Describe only observed matches under otherwise identical operation settings."""
+        settings = read_json(completed.settings)
+        if not decoded_object(settings) or settings.get('interior') != 'ADAPTIVE':
+            return completed.note
+        current = settings.pop('coarse_spacing', None)
+        if not isinstance(current, int) or current < 1:
+            return completed.note
+        matches: list[int] = []
+        for cached in self.cache.values():
+            if (cached is completed or cached.token != completed.token
+                    or cached.baseline != completed.baseline or cached.layers != completed.layers
+                    or cached.time_limit != completed.time_limit):
+                continue
+            other = read_json(cached.settings)
+            if not decoded_object(other):
+                continue
+            level = other.pop('coarse_spacing', None)
+            if (not isinstance(level, int) or level < 1 or level == current or other != settings):
+                continue
+            topology = completed.connectivity()
+            if topology and topology == cached.connectivity():
+                matches.append(level)
+        if not matches:
+            return completed.note
+        return ' '.join(part for part in (
+            completed.note, f'Same topology as coarseness {min(matches)}.') if part)
+
+    def drop_results(self) -> None:
+        self.completed = None
+        self.density_intervals = None
+        for old in self.density_history.values():
+            old.free()
+        self.density_history.clear()
+        self.traversed.clear()
+        self.density_replay = None
+        self.last_requested = None
+        self.last_refusal = None
+        for completed in self.cache.values():
+            completed.free()
+        self.cache.clear()
+
+    def remember(self, completed: Completed) -> None:
+        """Retain four recent results and only the active result's optional unrelaxed fill.
+
+        Older results remain restorable without their fill snapshot. Adjusting their
+        surrounding layers may rebuild the fill instead of retaining another whole mesh.
+        A fill serves every layer count of its settings and budget, so it follows the
+        active result among those; only a different configuration releases it.
+        """
+        key = (completed.token, completed.baseline, completed.settings, completed.layers)
+        self.density_replay = None
+        archived = self.density_history.pop(key,None)
+        if archived is not None and archived is not completed:
+            archived.free()
+        previous = self.cache.pop(key, None)
+        if previous is not None and previous is not completed:
+            previous.free()
+        for cached in self.cache.values():
+            base = cached.base_patch
+            if base is None or cached is completed:
+                continue
+            cached.base_patch = None
+            if (completed.base_patch is None and cached.token == completed.token
+                    and cached.baseline == completed.baseline
+                    and cached.settings == completed.settings
+                    and cached.time_limit == completed.time_limit):
+                completed.base_patch = base
+            else:
+                base.free()
+        self.cache[key] = completed
+        self.completed = completed
+        while len(self.cache) > RESULT_LIMIT:
+            old_key = next(iter(self.cache))
+            old = self.cache.pop(old_key)
+            if old.density_fit is None:
+                old.free()
+                continue
+            if old.publication is not None:
+                counts = old.publication.source.counts
+                old.input_counts = counts[0],counts[1],counts[3]
+                old.topology = old.publication.state.clone()
+                old.publication.free()
+                old.publication = None
+            self.density_history[old_key] = old
+            while (len(self.density_history)>64 or sum(r.topology.stored_bytes
+                   for r in self.density_history.values() if r.topology is not None)>96*1024**2):
+                self.density_history.pop(next(iter(self.density_history))).free()
+
+    def clear(self) -> None:
+        batch_input.clear()
+        self.drop_results()
+        self.fingerprints.clear()
+
+STORE = RecoveryStore()
+
+
+def checkpoint_saved(token: str, previous: str, directory: str) -> None:
+    """A promoted capture remains addressable when redo restores the recorded refusal."""
+    key, refusal = STORE.last_requested, STORE.last_refusal
+    if key is not None and key[0] == token and refusal is not None and refusal.capture_path == previous:
+        STORE.last_refusal = replace(refusal, capture_path=directory, checkpoint_path=directory)
+
+
+def cached_capture(operator: 'DiagnosticOperator', context: Context) -> str | None:
+    """A verified identical refusal replay reuses its capture instead of writing another mesh."""
+    if not operator.adjusting_last:
+        return None
+    layers = operator.recovery_layers()
+    if layers is None:
+        return None
+    session = RecoverySession(operator, context, layers, True, '', False)
+    settings, budget = session.current_settings(), operator.search_seconds()
+    key = STORE.last_requested
+    if (key is None or key[0] != operator.recovery_token or key[2:] != (settings, layers)
+            or budget != STORE.last_budget):
+        return None
+    refusal = STORE.last_refusal
+    if (refusal is None or refusal.capture_settings != session.current_settings(effective=False)
+            or not refusal.capture_path
+            or not (Path(refusal.capture_path) / 'input.blend').is_file()):
+        return None
+    try:
+        original = baseline(context, operator.recovery_token, adjusting=True, remember=False)
+    except recovery_identity.UnsupportedCacheData:
+        return None
+    return refusal.capture_path if original == key[1] else None
+
+
+def remember(completed: Completed) -> None:
+    STORE.remember(completed)
+
+
+def clear() -> None:
+    STORE.clear()
+
+
+@persistent
+def count_undo(*_: object) -> None:
+    STORE.undo_count += 1
+
+
+@persistent
+def before_load(*_: object) -> None:
+    # A file load changes the operation/input identity; release the previous file's cache.
+    clear()
+
+
+def install() -> None:
+    """Count undo steps for fingerprint trust."""
+    uninstall()
+    bpy.app.handlers.undo_post.append(count_undo)
+    bpy.app.handlers.load_pre.append(before_load)
+
+
+def uninstall() -> None:
+    for handlers, handler in ((bpy.app.handlers.undo_post, count_undo),
+                              (bpy.app.handlers.load_pre, before_load)):
+        if handler in handlers:
+            handlers.remove(handler)
+
+
+def baseline(context: Context, token: str = '', *, adjusting: bool = False,
+             capture: Callable[[Object, BMesh, Mesh], mesh_snapshot.Snapshot | None] | None = None,
+             remember: bool = True) -> bytes:
+    """Fingerprint the edit mesh; an Adjust Last Operation replay reuses its token's."""
+    mesh = edit_mesh(context)
+    bm = bmesh.from_edit_mesh(mesh)
+    obj = context.object
+    assert obj is not None
+    signature: Signature = (
+        len(bm.verts), len(bm.edges), len(bm.faces), obj.name, mesh.name,
+        tuple(context.tool_settings.mesh_select_mode),
+        tuple((type(element).__name__, element.index) for element in bm.select_history))
+    known = STORE.fingerprints.get(token) if token != '' and adjusting else None
+    if known is not None and known[0] == signature and known[2] != STORE.undo_count:
+        digest = known[1]
+    else:
+        digest = fingerprint(bm, obj, mesh, signature, capture=capture)
+    if remember and token != '':
+        STORE.fingerprints[token] = (signature, digest, STORE.undo_count)
+        while len(STORE.fingerprints) > 32:
+            del STORE.fingerprints[next(iter(STORE.fingerprints))]
+    return digest
+
+
+def fingerprint(bm: BMesh, obj: Object, mesh: Mesh, signature: Signature, *,
+                capture: Callable[[Object, BMesh, Mesh], mesh_snapshot.Snapshot | None] | None = None) -> bytes:
+    """Hash the whole input; the two geometry paths are not byte-compatible with each other.
+
+    The bulk path exports the current BMesh once and reads its Mesh arrays; the
+    per-element path handles intrinsic custom names that prevent safe conversion. A mesh
+    hashed by different paths would
+    miss its cache, which only costs the solve again.
+    """
+    if not recovery_identity.intrinsic_collision(bm):
+        geometry_identity, attribute_identity = recovery_identity.complete(
+            mesh, bm, capture=None if capture is None else lambda owned: capture(obj, bm, owned))
+        digest = recovery_identity.digest_of(b'bulk' + geometry_identity)
+    else:
+        digest = recovery_identity.digest_of(b'elements' + _element_geometry(bm))
+        attribute_identity = recovery_identity.attributes(bm)
+    digest.update(str((*signature, obj.use_mesh_mirror_x, obj.use_mesh_mirror_y,
+                       obj.use_mesh_mirror_z, mesh.use_mirror_topology)).encode())
+    digest.update(str(
+        [ (group.name, group.index, group.lock_weight) for group in obj.vertex_groups]).encode())
+    digest.update(attribute_identity)
+    return digest.digest()
+
+
+def _element_geometry(bm: BMesh) -> bytes:
+    """Per-element digest of coordinates, connectivity and flags, for an unsynced mesh."""
+    bm.verts.index_update()
+    digest = recovery_identity.digest_of(
+        array('f', (value for v in bm.verts for value in v.co)).tobytes())
+    digest.update(array('i', (v.index for e in bm.edges for v in e.verts)).tobytes())
+    digest.update(array(
+        'i', ( i for f in bm.faces for i in [len(f.verts), *(v.index for v in f.verts)])).tobytes())
+    digest.update(bytes(int(e.select) | int(e.hide) << 1
+                        for elements in (bm.verts, bm.edges, bm.faces) for e in elements))
+    digest.update(array('i', (face.material_index for face in bm.faces)).tobytes())
+    digest.update(bytes(int(face.smooth) for face in bm.faces))
+    digest.update(bytes(int(edge.seam) | int(edge.smooth) << 1 for edge in bm.edges))
+    return digest.digest()
+
+
+def _coordinates(obj: Object | None, mesh: Mesh, bm: BMesh) -> array[float]:
+    """The result's coordinates for later restoration, in bulk where the sync works."""
+    if obj is not None and recovery_identity.sync_edit_mesh(obj, mesh, bm):
+        return recovery_identity.coordinates(mesh)
+    return array('f', (value for v in bm.verts for value in v.co))
+
+
+def sparse_coordinates(original: Floats, points: Floats,
+                       rows: Integers | None = None) -> CoordinatePlan | None:
+    """Keep changed rows when their packed payload is smaller than the full result."""
+    before = original if rows is None else original[rows]
+    # Signed zero is part of the stored coordinate bits.
+    changed = np.not_equal(before.view(np.uint32), points.view(np.uint32)).any(axis=1)
+    count = int(np.count_nonzero(changed))
+    if count * (np.dtype(np.int32).itemsize + 3*np.dtype(np.float32).itemsize) >= original.nbytes:
+        return None
+    indices = (np.flatnonzero(changed).astype(np.int32) if rows is None else rows[changed])
+    return CoordinatePlan(indices, points[changed])
+
+
+@dataclass
+class RecoverySession[T: 'DiagnosticOperator']:
+    """One invocation's identity, reuse, publication admission and result retention phases."""
+    operator: T
+    context: Context
+    layers: int
+    adjusting: bool
+    prior_note: str
+    prior_timeout: bool
+    prior_reused: bool = False
+    original: bytes = b''
+    settings: str = ''
+    budget: float | None = None
+    incumbent: Completed | None = None
+    reused_fill: Completed | None = None
+    retained_topology: recovery_mesh.MeshState | None = None
+    quality: result_quality.ResultQuality | None = None
+
+    @property
+    def key(self) -> ResultKey:
+        return self.operator.recovery_token, self.original, self.settings, self.layers
+
+    def capture_input(self, obj: Object, _bm: BMesh, owned: Mesh) -> mesh_snapshot.Snapshot:
+        assert isinstance(obj.data, Mesh)
+        snapshot = mesh_snapshot.read_owned(owned, obj.data.session_uid)
+        self.operator.planning_input = snapshot
+        if self.operator.recovery_topology() and len(_bm.verts.layers.shape.keys()) == 0:
+            self.operator.planning_attributes = recovery_mesh.MeshState.capture(
+                _bm, geometry=snapshot, compress=False, captured_mesh=owned)
+        return snapshot
+
+    def identify(self) -> bool:
+        try:
+            self.original = baseline(
+                self.context, self.operator.recovery_token, adjusting=self.adjusting,
+                capture=self.capture_input if self.operator.capture_planning_input else None)
+            self.operator.input_baseline = self.original
+        except recovery_identity.UnsupportedCacheData as error:
+            event('recovery_cache_unavailable', reason=str(error))
+            return False
+        if (STORE.completed is not None and
+                (STORE.completed.token != self.operator.recovery_token
+                 or STORE.completed.baseline != self.original)):
+            # Keep the fingerprints: the entry just taken serves this token's replays.
+            STORE.drop_results()
+        self.settings = self.current_settings()
+        self.budget = self.operator.search_seconds()
+        return True
+
+    def current_settings(self, *, effective: bool = True) -> str:
+        """Serialize the planner settings for reuse, or the full request for capture identity."""
+        properties = keywords(self.operator)
+        settings = {k: v for k, v in properties.items()
+                    if k not in UNKEYED_PROPERTIES}
+        if effective:
+            interior = settings.get('interior')
+            if interior == 'DENSITY':
+                _ = settings.pop('allow_cleanse_border', None)
+            if interior in ('DENSITY', 'INSET_DENSITY'):
+                _ = settings.pop('allow_boundary_adaptation', None)
+            if interior == 'INSET_DENSITY' and not settings.get('density_scan'):
+                _ = settings.pop('density_station', None)
+        if not effective:
+            longer = properties.get('search_longer')
+            if isinstance(longer, bool):
+                settings['search_longer'] = longer
+        elif 'interior' in settings and (
+                properties.get('search_longer') or properties.get('allowances') == 'OPTIONS_127'):
+            settings['extended_fill_search'] = 'first_valid'
+        settings['native_analysis'] = using_native()
+        return json.dumps(settings, sort_keys=True)
+
+    def reuse_refusal(self) -> bool:
+        key = self.key
+        refusal = STORE.last_refusal
+        if (self.adjusting and key == STORE.last_requested and self.budget == STORE.last_budget
+                and refusal is not None):
+            self.operator.planning_input = None
+            self.operator.failure_reason = refusal.reason
+            self.operator.retry_note = refusal.retry_note
+            self.operator.problem_reference = refusal.reference
+            capture_path = refusal.capture_path
+            checkpoint_path = refusal.checkpoint_path
+            capture_settings = self.current_settings(effective=False)
+            if capture_settings != refusal.capture_settings:
+                capture_path = self.operator.capture_path
+                checkpoint_path = ''
+            if checkpoint_path and not Path(checkpoint_path).is_dir():
+                checkpoint_path = ''
+            if capture_path and not (Path(capture_path) / 'input.blend').is_file():
+                capture_path = ''
+            if not capture_path and self.settings == refusal.requested_settings:
+                capture_path = self.operator.capture_path
+            refusal = replace(refusal, capture_path=capture_path, checkpoint_path=checkpoint_path,
+                              capture_settings=capture_settings)
+            STORE.last_refusal = refusal
+            self.operator.capture_path = refusal.capture_path
+            self.operator.checkpoint_path = refusal.checkpoint_path
+            if refusal.timed_out:
+                self.operator.mark_timed_out()
+            self.operator.problem_selected = False
+            if STORE.completed is not None and not (self.operator.show_problem_vertices and refusal.reference):
+                _ = self.retain_refusal(STORE.completed, refusal.requested_settings)
+                self.memoize_refusal(refusal)
+            event('reused_refusal', problem_vertices=self.operator.show_problem_vertices)
+            return True
+        return False
+
+    def restore_station(self,known: Completed) -> bool:
+        self.operator.planning_input = None
+        try:
+            self.operator.publication_started = True
+            known.restore(self.context)
+        except StaleCache:
+            self.operator.publication_started = False
+            STORE.drop_results()
+        else:
+            assert known.density_fit is not None
+            self.operator.failure_reason = ''
+            self.operator.problem_reference = ''
+            self.operator.problem_selected = False
+            self.operator.restore_density_step(known.density_fit)
+            self.operator.result_warning = known.result_warning
+            self.operator.retry_note = known.retry_note
+            self.operator.adjustment_note = ''
+            self.operator.capture_path = known.capture_path
+            self.operator.checkpoint_path = ''
+            self.operator.cached_result(self.context,search_limited=known.search_limited,
+                                        note=known.note,repair_note=known.repair_note)
+            remember(known)
+            STORE.last_refusal = None
+            STORE.last_budget = self.budget
+            STORE.last_requested = STORE.density_replay = (
+                known.token,known.baseline,self.current_settings(),known.layers)
+            event('cached_density_step',station=known.density_fit.station)
+            return True
+        return False
+
+    def reuse_result(self) -> bool:
+        key = self.key
+        repeated = key == STORE.last_requested and self.budget == STORE.last_budget
+        STORE.last_budget = self.budget
+        STORE.last_requested = key
+        STORE.last_refusal = None
+        replay = repeated and STORE.density_replay == key
+        cached = STORE.completed if replay else STORE.cache.get(key)
+        STORE.density_replay = None
+        if cached is not None and (repeated or cached.time_limit == self.budget):
+            self.operator.planning_input = None
+            previously_started = self.operator.publication_started
+            try:
+                self.operator.publication_started = True
+                cached.restore(self.context)
+            except StaleCache as error:
+                self.operator.publication_started = previously_started
+                # A stale entry (the object changed under its token) is dropped, not fatal.
+                event('cached_result_unavailable', reason=str(error))
+                _ = STORE.cache.pop((cached.token,cached.baseline,cached.settings,cached.layers))
+                cached.free()
+                if STORE.completed is cached:
+                    STORE.completed = None
+                cached = None
+        if cached is not None and (repeated or cached.time_limit == self.budget):
+            cached.restore_density(self.operator)
+            self.operator.result_warning = cached.result_warning
+            # The old request was clamped. Explicitly choosing its valid fitted settings
+            # restores the geometry without carrying that earlier adjustment forward.
+            if not (cached is STORE.completed and repeated):
+                cached.adjustment_note = ''
+            self.operator.adjustment_note = cached.adjustment_note
+            self.operator.retry_note = cached.retry_note
+            self.operator.cached_result(self.context, search_limited=cached.search_limited,
+                                        note=STORE.coarseness_note(cached), repair_note=cached.repair_note)
+            if cached is STORE.completed and repeated:
+                self.operator.retained_note = self.prior_note or cached.retained_note
+                self.operator.reused_result = self.prior_reused
+                if self.prior_timeout:
+                    self.operator.mark_timed_out()
+            else:
+                self.operator.retained_note = (
+                    f'Reused the completed result with {self.layers} surrounding layers. '
+                    + self.operator.retained_note).rstrip(' \t\r\n\v\f')
+            remember(cached)
+            if replay:
+                STORE.density_replay = key
+            event('cached_result', layers=self.layers, completed_capture=cached.capture_path)
+            return True
+        return False
+
+    def reuse_fill(self) -> None:
+        incumbent = self.incumbent = STORE.completed
+        self.reused_fill = None
+        if incumbent is not None and incumbent.base_patch is not None and incumbent.layers==self.layers:
+            previous,current=read_json(incumbent.settings),read_json(self.settings)
+            assert decoded_object(previous) and decoded_object(current)
+            base=incumbent.base_patch
+            if (previous.pop('relax_interior',None) is False and current.pop('relax_interior',None) is True
+                    and previous==current and current.get('interior')=='ADAPTIVE'
+                    and current.get('goal_shape')=='ORIGINAL'
+                    and base.publication is not None
+                    and incumbent.publication is not None and len(base.publication.records)==1 and not base.status.seam_axes
+                    and not base.status.original_disabled and base.status.density_factor is None):
+                record=base.publication.records[0]
+                if record.layout is not None and record.faces and len(set(record.materials or ()))<=1:
+                    self.operator.base_patch=base.copy()
+                    self.operator.prior_relax_publication=incumbent.publication
+                    return
+        if (incumbent is not None and incumbent.settings == self.settings
+                and incumbent.layers != self.layers
+                and incumbent.time_limit == self.budget and incumbent.base_patch is not None
+                # Moving the rim changes the density measurement and can invalidate the fit.
+                and (incumbent.base_patch.status.density_factor is None
+                     or self.operator.as_keywords().get('relax_boundary') is not True)):
+            self.operator.base_patch = incumbent.base_patch.copy()
+            self.reused_fill = incumbent
+            event('reused_patch_fill', layers=self.layers, previous_layers=incumbent.layers)
+
+    def allow_publication(self, publication: Publication) -> bool:
+        incumbent = self.incumbent
+        faces = tuple(row for created, chosen in zip(publication.phase.created_faces,
+                                                     publication.selected,
+                                                     strict=True) if chosen for row in created)
+        self.quality = result_quality.measure_plan(publication.phase.data,
+                                                   publication.snapshot.positions, faces)
+        if self.operator.compares_grid_quality():
+            self.quality = result_quality.publication_grid_quality(self.quality, publication)
+        if (incumbent is None or (incumbent.publication is None and incumbent.topology is None)
+                or incumbent.layers != self.layers):
+            return True
+        if incumbent.settings != self.settings and not same_fill_request(incumbent.settings,self.settings):
+            return True
+        previous = incumbent.quality
+        if previous is not None and self.quality.improves(previous):
+            return True
+        self.operator.publication_started = True
+        incumbent.restore(self.context)
+        incumbent.restore_density(self.operator)
+        self.operator.result_warning = incumbent.result_warning
+        self.operator.retry_note = incumbent.retry_note
+        if self.operator.base_patch is not None:
+            self.operator.base_patch.free()
+        self.operator.base_patch = (None if incumbent.base_patch is None else
+                                    incumbent.base_patch.copy())
+        self.operator.result_publication = (
+            None if incumbent.publication is None else incumbent.publication.clone())
+        self.operator.cached_result(self.context,
+                                    search_limited=self.operator.search_was_limited(),
+                                    note=incumbent.note, repair_note=incumbent.repair_note)
+        self.operator.reused_result = False
+        self.operator.retained_note = (
+            'Further search found no better balance of face shapes, edge bends and loop continuity.'
+            if previous is not None else
+            'Kept the previous result because the layouts could not be compared reliably.')
+        self.quality = previous
+        self.retained_topology = incumbent.topology
+        return False
+
+    def admit(self) -> None:
+        mesh = edit_mesh(self.context)
+        live = bmesh.from_edit_mesh(mesh)
+        current_quality = self.quality
+        # Accepted settings include any resolved automatic layout parameters.
+        self.settings = self.current_settings()
+        input_flags = batch_input.retained_flags(self.operator.recovery_token, self.original)
+        selection: SavedSelectionState | None = None
+        if not self.operator.recovery_topology():
+            # Scanning every element for its flags costs about 50 ms per 400k vertices;
+            # the operator knows its result selection, or kept the input's, far cheaper.
+            if self.operator.result_selection is not None:
+                selection = self.operator.result_selection
+            elif self.operator.keeps_input_selection() and input_flags is not None:
+                selection = SavedSelectionState.from_flags(self.context, input_flags, live)
+            else:
+                selection = SavedSelectionState.from_context(self.context)
+        input_positions = batch_input.retained_positions(self.operator.recovery_token, self.original)
+        coordinates = array('f')
+        delta: CoordinatePlan | None = None
+        if not self.operator.recovery_topology():
+            plan = self.operator.result_coordinates
+            if plan is not None and input_positions is not None:
+                delta = sparse_coordinates(input_positions, plan.positions, plan.indices)
+                if delta is None:
+                    points = input_positions.copy()
+                    points[plan.indices] = plan.positions
+                    coordinates.frombytes(points.tobytes())
+            else:
+                coordinates = _coordinates(self.context.object, mesh, live)
+                if input_positions is not None:
+                    points = np.frombuffer(coordinates, dtype=np.float32).reshape(-1, 3)
+                    delta = sparse_coordinates(input_positions, points)
+                    if delta is not None:
+                        coordinates = array('f')
+        completed = Completed(
+            self.operator.recovery_token, self.original, self.settings, self.layers,
+            self.operator.capture_path,
+            coordinates,
+            selection,
+            None, self.operator.search_was_limited(), self.operator.result_note(),
+            self.operator.repair_result_note(), current_quality, self.operator.retained_note, self.budget,
+            input_flags=input_flags,
+            coordinate_delta=((len(input_positions), delta)
+                              if input_positions is not None and delta is not None else None),
+            result_warning=self.operator.result_warning, retry_note=self.operator.retry_note,
+            adjustment_note=self.operator.adjustment_note, density_fit=self.operator.density_fit())
+        try:
+            if self.operator.recovery_topology():
+                if self.operator.result_publication is not None:
+                    completed.publication = self.operator.result_publication.clone()
+                elif self.retained_topology is not None:
+                    completed.topology = self.retained_topology.clone()
+                else:
+                    raise ValueError('A topology operation did not retain its owned publication')
+            if self.reused_fill is not None and self.reused_fill.base_patch is not None:
+                # Relaxation worked on a copy, so the compressed fill is still exact.
+                completed.base_patch = self.reused_fill.base_patch
+                self.reused_fill.base_patch = None
+            elif self.operator.base_patch is not None:
+                completed.base_patch = self.operator.base_patch.copy()
+        except BaseException:
+            completed.free()
+            raise
+        STORE.completed = completed
+        if self.operator.base_patch is not None:
+            self.operator.base_patch.free()
+        self.operator.base_patch = None
+        key = (self.operator.recovery_token, self.original, self.settings, self.layers)
+        STORE.last_requested = key
+        STORE.last_refusal = None
+        remember(STORE.completed)
+        self.operator.note_result(STORE.coarseness_note(completed), completed.repair_note)
+
+    def retain_refusal(self, completed: Completed, requested_settings: str) -> bool:
+        reason = self.operator.failure_reason
+        previously_started = self.operator.publication_started
+        try:
+            self.operator.publication_started = True
+            completed.restore(self.context)
+        except StaleCache as error:
+            self.operator.publication_started = previously_started
+            # The failure stands as reported; the stale entry is not offered again.
+            event('cached_result_unavailable', reason=str(error))
+            STORE.drop_results()
+            return False
+        completed.restore_density(self.operator)
+        self.operator.note_result(completed.note, completed.repair_note)
+        self.operator.result_warning = completed.result_warning
+        self.operator.failure_reason = ''
+        self.operator.problem_selected = False
+        if completed.settings == requested_settings and completed.layers != self.layers:
+            unit = 'layer' if completed.layers == 1 else 'layers'
+            kept = f'Kept {completed.layers} surrounding {unit} (requested {self.layers}).'
+        else:
+            kept = f'Showing {completed.description(self.operator, requested_settings, self.layers)}.'
+        reason = reason.rstrip()
+        separator = ' ' if reason.endswith(('.', '!', '?')) else '. '
+        self.operator.retained_note = reason + separator + kept
+        event('retained_result', requested=self.layers, applied=completed.layers, reason=reason,
+              completed_capture=completed.capture_path)
+        return True
+
+    def memoize_refusal(self, refusal: Refusal) -> None:
+        # A fitted density control can snap back when restoring the visible mesh. Redo
+        # sees those displayed values, while the checkpoint needs the original request.
+        resolved_settings = self.current_settings()
+        STORE.last_refusal = refusal
+        STORE.last_requested = (self.operator.recovery_token, self.original,
+                                resolved_settings, self.layers)
+        STORE.last_budget = self.budget
+
+    def run(self, execute: Callable[[T, Context], OperatorResult]) -> OperatorResult:
+        request = checkpoint_replay
+        if request is not None:
+            completed = STORE.completed
+            original = baseline(self.context, self.operator.recovery_token, adjusting=True)
+            if (request.token != self.operator.recovery_token or completed is None
+                    or completed.token != request.token or completed.baseline != original):
+                raise RuntimeError('The retained checkpoint no longer matches the operation input')
+            try:
+                request.directory = checkpoint(self.context, self.operator.bl_idname,
+                    request.options, capture_path='', failure=request.reason, retained_result=True)
+            except (OSError, RuntimeError, TypeError) as error:
+                request.error = error
+            finally:
+                self.operator.publication_started = True
+                completed.restore(self.context)
+            self.operator.retained_note = self.prior_note
+            self.operator.result_warning = completed.result_warning
+            retry_note = request.options.get('retry_note')
+            if isinstance(retry_note, str):
+                self.operator.retry_note = retry_note
+            problem_reference = request.options.get('problem_reference')
+            if isinstance(problem_reference, str):
+                self.operator.problem_reference = problem_reference
+            self.operator.failure_reason = ''
+            if self.prior_timeout:
+                self.operator.mark_timed_out()
+            request.restored = True
+            return {'FINISHED'}
+        if not self.identify():
+            return execute(self.operator, self.context)
+        known = STORE.density_step(self.key) if self.adjusting else None
+        step = read_json(self.settings)
+        previous = STORE.completed
+        previous_settings = read_json(previous.settings) if previous is not None else None
+        switching_to_adaptive = (self.adjusting and previous is not None
+            and previous.token == self.operator.recovery_token and previous.baseline == self.original
+            and decoded_object(previous_settings) and previous_settings.get('interior') == 'INSET_DENSITY'
+            and decoded_object(step) and step.get('interior') == 'ADAPTIVE')
+        origin = step.get('density_station') or step.get('density') if decoded_object(step) else None
+        scan = step.get('density_scan') if decoded_object(step) else None
+        family = STORE.density_family(self.key) if scan in (-1,1) else None
+        if known is not None and known.density_fit is not None and isinstance(origin,(int,float)) and scan in (-1,1):
+            station = known.density_fit.station
+            lo,hi = sorted((station,origin))
+            visited = any(key==family and a<=lo and hi<=b for key,a,b in STORE.traversed)
+            if visited:
+                if self.restore_station(known):
+                    return {'FINISHED'}
+                # The failed restore freed every retained result, this one included.
+                known = None
+        if not switching_to_adaptive and ((known is None and self.reuse_refusal()) or self.reuse_result()):
+            return {'FINISHED'}
+        self.reuse_fill()
+        capture_settings = self.current_settings(effective=False)
+        self.operator.allow_publication = self.allow_publication
+        station_token = density_policy.known_station.set(
+            known.density_fit.station if known is not None and known.density_fit is not None else None)
+        intervals = None
+        if family is not None and decoded_object(step):
+            # Density and direction vary across clicks. Effort and budget affect
+            # which fits actually complete and must distinguish retained evidence.
+            configuration = step.copy()
+            for name in ('density','density_scan','density_station'):
+                _ = configuration.pop(name,None)
+            interval_key = family[0],family[1],json.dumps(configuration,sort_keys=True),family[3]
+            saved_intervals = STORE.density_intervals
+            if saved_intervals is None or saved_intervals[:2]!=(interval_key,self.budget) or not self.adjusting:
+                saved_intervals = STORE.density_intervals = (interval_key,self.budget,density_policy.Intervals())
+            intervals = saved_intervals[2]
+        interval_token = density_policy.visited_intervals.set(intervals)
+        try:
+            try:
+                result = execute(self.operator, self.context)
+            except density_policy.ReachedKnownStation:
+                assert known is not None and known.density_fit is not None and isinstance(origin,(float,int))
+                station = known.density_fit.station
+                if self.restore_station(known):
+                    if family is not None:
+                        STORE.traversed.add((family,min(origin,station),max(origin,station)))
+                    return {'FINISHED'}
+                # The retained mesh went stale and was freed: plan the step without that bound.
+                known = None
+                # The incumbent and its reusable fill were freed with the other results.
+                self.incumbent = self.reused_fill = None
+                if self.operator.base_patch is not None:
+                    self.operator.base_patch.free()
+                    self.operator.base_patch = None
+                _ = density_policy.known_station.set(None)
+                _ = density_policy.visited_intervals.set(None)
+                result = execute(self.operator, self.context)
+        finally:
+            density_policy.visited_intervals.reset(interval_token)
+            density_policy.known_station.reset(station_token)
+            self.operator.planning_input = None
+            self.operator.allow_publication = None
+        if self.operator.failure_reason == '' and result == {'FINISHED'}:
+            self.admit()
+            fit = self.operator.density_fit()
+            if family is not None and isinstance(origin,(int,float)) and fit is not None:
+                STORE.traversed.add((family,min(fit.station,origin),max(fit.station,origin)))
+        elif self.operator.failure_reason and not self.operator.internal_error:
+            inspecting = self.operator.show_problem_vertices and self.operator.problem_reference
+            if known is not None and not inspecting and not self.operator.search_timed_out():
+                # Planning failed before publication. A previous completed mesh
+                # is evidence of an attainable step on this verified input.
+                if self.restore_station(known):
+                    return {'FINISHED'}
+            refusal = Refusal(self.operator.failure_reason, self.operator.problem_reference,
+                              self.settings, self.operator.search_timed_out(), self.operator.capture_path,
+                              self.operator.checkpoint_path, self.operator.retry_note,
+                              capture_settings)
+            completed = STORE.completed
+            if (not switching_to_adaptive and not inspecting and completed is not None
+                    and completed.token == self.operator.recovery_token
+                    and completed.baseline == self.original):
+                _ = self.retain_refusal(completed, self.settings)
+            self.memoize_refusal(refusal)
+        return result
+
+
+def retain_relaxation[T: 'DiagnosticOperator'](
+        execute: Callable[[T, Context], OperatorResult]) -> Callable[[T, Context], OperatorResult]:
+    def attempt(operator: T, context: Context) -> OperatorResult:
+        obj = context.object
+        operator.ignoring_symmetry = (
+            operator.disables_symmetry() and obj is not None
+            and (obj.use_mesh_mirror_x or obj.use_mesh_mirror_y or obj.use_mesh_mirror_z))
+        try:
+            if operator.ignoring_symmetry:
+                event('symmetry_ignored')
+            result = execute(operator, context)
+            if (operator.ignoring_symmetry and result == {'FINISHED'}
+                    and operator.failure_reason == '' and operator.publication_started
+                    and not operator.result_warning.startswith('Symmetry was ignored.')):
+                operator.result_warning = ' '.join(part for part in (
+                    'Symmetry was ignored.', operator.result_warning) if part)
+            return result
+        finally:
+            operator.ignoring_symmetry = False
+
+    @wraps(execute)
+    def run(operator: T, context: Context) -> OperatorResult:
+        batch_input.discard_other(operator.recovery_token)
+        operator.input_baseline = None
+        operator.planning_input = None
+        operator.planning_attributes = None
+        operator.result_publication = None
+        operator.publication_started = False
+        operator.internal_error = False
+        operator.allow_publication = None
+        operator.base_patch = None
+        operator.prior_relax_publication = None
+        operator.result_selection = None
+        operator.result_coordinates = None
+        try:
+            prior_note = operator.retained_note
+            prior_timeout = operator.search_timed_out()
+            prior_reused = operator.reused_result
+            operator.retained_note = ''
+            operator.reused_result = False
+            adjusting = operator.adjusting_last
+            operator.adjusting_last = False
+            layers = operator.recovery_layers()
+            if layers is None:
+                return attempt(operator, context)
+            if operator.recovery_token == '':
+                operator.recovery_token = uuid4().hex
+            return RecoverySession(operator, context, layers, adjusting, prior_note,
+                                   prior_timeout, prior_reused).run(attempt)
+        finally:
+            operator.input_baseline = None
+            operator.planning_input = None
+            if operator.planning_attributes is not None:
+                operator.planning_attributes.free()
+                operator.planning_attributes = None
+            if operator.result_publication is not None:
+                operator.result_publication.free()
+                operator.result_publication = None
+            operator.result_selection = None
+            operator.result_coordinates = None
+            if operator.base_patch is not None:
+                operator.base_patch.free()
+                operator.base_patch = None
+            operator.prior_relax_publication = None
+    return run

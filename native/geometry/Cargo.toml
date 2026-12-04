@@ -1,0 +1,8 @@
+[package]
+name = "topopatch-geometry"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "CC0-1.0"
+description = "Fixed-rim disk quadrangulation using existing vertices"
+include = ["src/lib.rs", "README.md", "LICENSE", "Cargo.toml"]

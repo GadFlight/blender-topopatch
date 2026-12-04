@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.pyd -text
+*.zip -text
+# Preserve the upstream toolchain attribution report verbatim.
+licenses/RUST-STANDARD-LIBRARY.html -whitespace

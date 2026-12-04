@@ -1,0 +1,39 @@
+[package]
+name = "topopatch-analysis"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+edition = "2024"
+rust-version = "1.88"
+
+[lib]
+name = "_analysis"
+crate-type = ["cdylib"]
+
+[dependencies]
+topopatch-geometry = { path = "geometry" }
+# Input identity for the result cache; `rayon` hashes large buffers in parallel.
+blake3 = { version = "1.8", features = ["rayon"] }
+nalgebra = { version = "0.34", default-features = false, features = ["std"] }
+pyo3 = { version = "0.29", features = ["abi3-py313"] }
+rayon = "1.11"
+
+[features]
+# Instrumented builds are for allocation accounting, never latency comparisons.
+allocation-profile = []
+
+# This is the local production profile: favor short build/deploy cycles. build.ps1 adds
+# `-C target-cpu=native`, so its binary runs only on CPUs like the build machine's.
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 16
+incremental = true
+
+# The distribution profile: full optimization for a binary built once per release, with
+# a generic x86-64-v3 target set by `build.ps1 -Distribution` instead of the native CPU.
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+incremental = false
