@@ -2,21 +2,21 @@
 from contextlib import contextmanager
 from collections.abc import Callable, Generator
 from .analysis_engine import current_engine,using_native
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from collections import Counter, deque
 from heapq import heapify, heappop, heappush
 from math import floor, isfinite, log, sqrt, tau
-from time import monotonic
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 from . import geometry_core, batch_surface_bridge, batch_patch, batch_boundary, batch_face_checks, physical_relax
 from . import density_band, density_quality, source_repair
+from . import batch_transverse_rows
 from .batch_surface_coordinates import harmonic
 from .adaptive_topology import Patch, Point, template
+from .batch_face_checks import check_cells as check_cells
 from .batch_arrays import integer_list
-from .batch_band_layout import sector_template
 from .batch_data import MeshData, Surface
 from .candidate_symmetry import invariant
 from .geometry_core import CalculationLimit, NO_REASON, CircleRetry, Reason, check_deadline, triangle_indices
@@ -143,6 +143,56 @@ def cap(row: list[int], points: list[Vector], faces: list[tuple[int,...]], width
 def build(data: MeshData, rim: tuple[int,...], members: set[int], center: Vector, normal: Vector,
           slots: list[int], masks: tuple[int,...], axes: tuple[int,...], factor: float | None,
           spacing: int, relax: bool, deadline: float | None) -> tuple[Patch,tuple[int,...]] | None:
+    relax_seed=relax and (factor is not None or spacing<=1)
+    try:
+        result=build_rows(data,rim,members,center,normal,slots,masks,axes,factor,spacing,relax_seed,deadline)
+    except CircleRetry:
+        if factor is None or factor<=1. or len(set(slots))>1:
+            raise
+        target = len(members)*factor
+        vertices = [*rim,*sorted({v for f in members for v in integer_list(data.corners(f))}-set(rim))]
+        source = triangle_source(data,members,vertices)
+        for seed_factor in (.98,.9,.8):
+            try:
+                seed = build_rows(data,rim,members,center,normal,slots,masks,axes,seed_factor,
+                                  spacing,False,deadline)
+            except CircleRetry:
+                continue
+            if seed is None:
+                continue
+            for count in (target,target*1.2):
+                fitted = refine_generated_rows(seed[0],source,masks,axes,relax,count,deadline)
+                if (fitted is not None and len(fitted.faces)>len(members)
+                        and source_repair.layout_clear(data,rim,members,fitted,deadline)):
+                    return fitted,(slots[0] if slots else 0,)*len(fitted.faces)
+        raise
+    reduction=1/spacing**2 if factor is None and spacing>1 else factor
+    if result is None:
+        return None
+    layout=result[0]
+    if reduction is not None and reduction<1. and len(set(slots))<=1:
+        target=len(members)*reduction
+        if len(layout.faces)>target+.5 and all(len(face)==4 for face in layout.faces):
+            vertices=sorted({v for f in members for v in integer_list(data.corners(f))})
+            source=triangle_source(data,members,vertices)
+            try:
+                reduced=coarsen_rows(layout,source,slots,masks,axes,relax,target,deadline,True)
+                if reduced is not None and source_repair.layout_clear(data,rim,members,reduced[0],deadline):
+                    return reduced
+            except CalculationLimit:
+                pass
+    if relax and not relax_seed:
+        try:
+            return build_rows(data,rim,members,center,normal,slots,masks,axes,factor,spacing,
+                              True,deadline) or result
+        except (CalculationLimit,CircleRetry):
+            pass
+    return result
+
+
+def build_rows(data: MeshData, rim: tuple[int,...], members: set[int], center: Vector, normal: Vector,
+          slots: list[int], masks: tuple[int,...], axes: tuple[int,...], factor: float | None,
+          spacing: int, relax: bool, deadline: float | None) -> tuple[Patch,tuple[int,...]] | None:
     n=len(rim)
     if not members or n<4 or n%2:
         return None
@@ -158,17 +208,31 @@ def build(data: MeshData, rim: tuple[int,...], members: set[int], center: Vector
     depth=max(abs((data.point(v)-center).dot(normal)) for v in facts.vertices)
     circumference=perimeter(first)
     deep=depth>circumference/tau
-    if deep or factor is not None and factor<1 and len(members)>n*n:
-        corners={f:integer_list(data.corners(f)) for f in members}
-        for by_shape in (False,True):
-            result=candidate(data,rim,members,center,normal,slots,masks,axes,factor,spacing,relax,
-                             deadline,by_shape,first,corners,sorted(facts.vertices),depth,circumference,deep)
-            if result is not None:
-                return result
+    if not mixed and (deep or not single_sheet(data,rim,frozenset(members),deadline)):
+        source=triangle_source(data,members,[*rim,*sorted(facts.vertices.difference(rim))])
+        target=(len(members)*factor if factor is not None else
+                source.area/(spacing*circumference/n)**2)
+        fitted_rows=batch_transverse_rows.build(source,n,target,masks,axes,relax,deadline,cap,verify,
+            clear=lambda layout:source_repair.layout_clear(data,rim,members,layout,deadline))
+        if fitted_rows is not None:
+            layout=fitted_rows[0]
+            return layout,(slots[0] if slots else 0,)*len(layout.faces)
+    if deep and not mixed:
+        # The terminal support plane is a geometric feature on a flat-ended sweep.
+        heights={v:(data.point(v)-center).dot(normal) for v in facts.vertices}
+        tip=max(heights.values(),key=abs)
+        end=[int(all(abs(heights[v]-tip)<=depth*1e-5 for v in integer_list(data.corners(f))))
+             for f in sorted(members)]
+        if any(end) and not all(end):
+            fitted=material_sections(data,rim,members,end,masks,axes,factor,spacing,relax,deadline)
+            if fitted is not None:
+                layout=fitted[0]
+                return layout,(slots[0] if slots else 0,)*len(layout.faces)
     if mixed:
         return material_sections(data,rim,members,slots,masks,axes,factor,spacing,relax,deadline)
-    if factor is not None or spacing==1 and not single_sheet(data,rim,frozenset(members),deadline):
-        fitted=intrinsic_rows(data,rim,members,slots,masks,axes,factor,relax,deadline)
+    if factor is not None or not single_sheet(data,rim,frozenset(members),deadline):
+        grid_factor=1/spacing**2 if factor is None and spacing>1 else factor
+        fitted=intrinsic_rows(data,rim,members,slots,masks,axes,grid_factor,relax,deadline)
         if fitted is not None:
             return fitted
     if depth>circumference/tau*.5:
@@ -179,33 +243,8 @@ def build(data: MeshData, rim: tuple[int,...], members: set[int], center: Vector
     if (n//4)*(n//2-n//4)>65536:
         return None
     wanted=len(members)*(factor if factor is not None else 1/spacing**2)
-    quads=all(len(data.corners(f))==4 for f in members)
-    reduction=wanted<len(members) and quads
-    now=monotonic()
-    stop=(now+max(0.,deadline-now)/2 if reduction and factor is not None and deadline is not None
-          else deadline)
-    try:
-        layout=inset_density_layout(data,rim,members,masks,axes,relax,wanted,stop,
-                                    center_pole=factor is not None)
-    except CalculationLimit:
-        if stop==deadline:
-            raise
-        stepped=coarsen_source_quads(data,rim,members,slots,masks,axes,relax,wanted,deadline,
-                                    retain_partial=True)
-        if stepped is not None:
-            return stepped
-        # Give the inset its remaining time when changing existing quads cannot help.
-        layout=inset_density_layout(data,rim,members,masks,axes,relax,wanted,deadline)
-    except CircleRetry:
-        if wanted==len(members) or not quads:
-            raise
-        if wanted>len(members):
-            return refine_source_rows(data,rim,members,slots,masks,axes,relax,wanted,deadline)
-        stepped=coarsen_source_quads(data,rim,members,slots,masks,axes,relax,wanted,deadline,
-                                    retain_partial=factor is not None)
-        if stepped is None:
-            raise
-        return stepped
+    layout=inset_density_layout(data,rim,members,masks,axes,relax,wanted,deadline,
+                                center_pole=factor is not None)
     return layout,(slots[0] if slots else 0,)*len(layout.faces)
 
 
@@ -247,21 +286,17 @@ def fit_inset_density(n: int,wanted: float,fit: Callable[[int],Patch]) -> Patch:
     return layout
 
 
-def refine_source_rows(data: MeshData,rim: tuple[int,...],members: set[int],slots: list[int],
-                       masks: tuple[int,...],axes: tuple[int,...],relax: bool,wanted: float,
-                       deadline: float | None) -> tuple[Patch,tuple[int,...]] | None:
-    corners={f:integer_list(data.corners(f)) for f in sorted(members)}
-    vertices=[*rim,*sorted({v for face in corners.values() for v in face}-set(rim))]
-    index={v:i for i,v in enumerate(vertices)}
-    original=[data.point(v) for v in vertices]
-    polygons=[tuple(index[v] for v in face) for face in corners.values()]
+def refine_generated_rows(layout: Patch,source: Surface,masks: tuple[int,...],axes: tuple[int,...],
+                          relax: bool,wanted: float,deadline: float | None) -> Patch | None:
+    original=[Vector(p) for p in layout.points]
+    polygons=layout.faces
     neighbors=[set[int]() for _ in original]
     for q in polygons:
         for a,b in zip(q,q[1:]+q[:1],strict=True):
             neighbors[a].add(b)
             neighbors[b].add(a)
-    depth=[-1]*len(vertices)
-    queue=deque(range(len(rim)))
+    depth=[-1]*len(original)
+    queue=deque(range(layout.boundary))
     for v in queue:
         depth[v]=0
     while queue:
@@ -338,29 +373,34 @@ def refine_source_rows(data: MeshData,rim: tuple[int,...],members: set[int],slot
     if best is None:
         return None
     points,faces=best
-    source=triangle_source(data,corners,vertices)
-    return verify(len(rim),points,faces,[slots[0] if slots else 0]*count,masks,axes,
-                  relax,[],surface_area(source),source,deadline)
+    for v in range(len(original),len(points)):
+        hit=source.tree.find_nearest(points[v])[0]
+        if hit is None:
+            return None
+        points[v]=hit
+    checked=verify(layout.boundary,points,faces,[],masks,axes,relax,[],source.area,source,deadline)
+    return checked[0] if checked is not None else None
 
 
 def coarsen_source_quads(data: MeshData,rim: tuple[int,...],members: set[int],slots: list[int],
                          masks: tuple[int,...],axes: tuple[int,...],relax: bool,wanted: float,
                          deadline: float | None, *, retain_partial: bool
                          ) -> tuple[Patch,tuple[int,...]] | None:
-    """Step the face count down inside the source's own quads, matching the engine.
-
-    Merging the two ends of one quad diagonal removes that quad and leaves every other
-    vertex in place; the rim never moves. Each round applies the best-ranked collapses
-    whose neighborhoods do not overlap, so their admission tests stay independent.
-    """
-    n=len(rim)
     corners={f:integer_list(data.corners(f)) for f in sorted(members)}
     if any(len(face)!=4 for face in corners.values()):
         return None
-    vertices=[*rim,*sorted({v for face in corners.values() for v in face}-set(rim))]
-    index={v:i for i,v in enumerate(vertices)}
-    points=[data.point(v) for v in vertices]
-    quads: list[tuple[int,...] | None]=[tuple(index[v] for v in face) for face in corners.values()]
+    vertices,points,cells=quad_source(data,rim,corners)
+    source=triangle_source(data,corners,list(vertices))
+    patch=Patch.from_geometry(len(rim),[xyz(p) for p in points],cells)
+    return coarsen_rows(patch,source,slots,masks,axes,relax,wanted,deadline,retain_partial)
+
+
+def coarsen_rows(layout: Patch,source: Surface,slots: list[int],masks: tuple[int,...],
+                 axes: tuple[int,...],relax: bool,wanted: float,deadline: float | None,
+                 retain_partial: bool) -> tuple[Patch,tuple[int,...]] | None:
+    n=layout.boundary
+    points=[Vector(p) for p in layout.points]
+    quads: list[tuple[int,...] | None]=list(layout.faces)
     alive=len(quads)
     remove=round(alive-wanted)
     if remove<1:
@@ -374,7 +414,6 @@ def coarsen_source_quads(data: MeshData,rim: tuple[int,...],members: set[int],sl
                 rows[v].append(f)
         return rows
     ideal=[len(faces) if v<n else 4 for v,faces in enumerate(incident())]
-    source=triangle_source(data,corners,vertices)
     area=surface_area(source)
     history: list[tuple[list[tuple[int,Vector]],list[tuple[int,tuple[int,...]]]]]=[]
     def sound(faces: list[tuple[int,...]]) -> bool:
@@ -477,18 +516,29 @@ def coarsen_source_quads(data: MeshData,rim: tuple[int,...],members: set[int],sl
                 orbit.append((g,member[1],image[kept],image[gone],m))
             if not paired or len(orbit)>alive-target:
                 continue
-            around: dict[int,int]={}
-            clear=True
-            for g,e,_,_,_ in orbit:
-                face=quads[g]
-                if face is None or touched[face[e]] or touched[face[e+2]]:
-                    clear=False
+            around: set[int] = set()
+            edited: set[int] = set()
+            removed: dict[int,int] = {}
+            clear = True
+            for g,_,keep,lose,_ in orbit:
+                face = quads[g]
+                if face is None or touched[keep] or touched[lose]:
+                    clear = False
                     break
-                for h in (*faces[face[e]],*faces[face[e+2]]):
-                    for v in corners_of(h):
-                        # Overlapping neighborhoods would make one merge change another's test.
-                        if touched[v] or around.setdefault(v,g)!=g:
-                            clear=False
+                changed = face_sets[keep] | face_sets[lose]
+                neighborhood = {v for h in changed for v in corners_of(h)}
+                if changed & edited or any(touched[v] for v in neighborhood):
+                    clear = False
+                    break
+                edited.update(changed)
+                around.update(neighborhood)
+                for v in face:
+                    if v in (keep,lose):
+                        continue
+                    removed[v] = removed.get(v,0)+1
+                    if len(faces[v]) < removed[v]+(1 if v<n else 3):
+                        clear = False
+                        break
                 if not clear:
                     break
             if not clear:
@@ -533,7 +583,7 @@ def coarsen_source_quads(data: MeshData,rim: tuple[int,...],members: set[int],sl
                 touched[v]=True
         if alive==start:
             break
-    if alive==len(members):
+    if alive==len(layout.faces):
         return None
     # A Density request can keep a smaller step when the full reduction fails.
     while True:
@@ -561,164 +611,6 @@ def coarsen_source_quads(data: MeshData,rim: tuple[int,...],members: set[int],sl
         for h,quad in replaced:
             quads[h]=quad
 
-
-
-def candidate(data: MeshData, rim: tuple[int,...], members: set[int], center: Vector, normal: Vector,
-              slots: list[int], masks: tuple[int,...], axes: tuple[int,...], factor: float | None,
-              spacing: int, relax: bool, deadline: float | None, by_shape: bool,first: list[Vector],
-              corners: dict[int,list[int]],vertices: list[int],depth: float,circumference: float,
-              deep: bool) -> tuple[Patch,tuple[int,...]] | None:
-    n=len(rim)
-    labels=dict(zip(sorted(members),slots))
-    remaining=members.copy()
-    original=list(rim)
-    original_set=set(original)
-    edges: set[int]={e for f in members for e in integer_list(data.face_edges(f))
-           if all(v in original_set for v in batch_boundary.ends(data,e))
-           and sum(k in members for k in integer_list(data.edge_faces.at(e)))==1}
-    sections=[first]
-    distances=[0.]
-    areas: list[float]=[]
-    materials: list[int]=[]
-    anchors=[0]
-    prior: list[Vector]=[]
-    end: set[int] | None=None
-    if by_shape:
-        heights={v:(data.point(v)-center).dot(normal) for v in vertices}
-        # Equal extremes on both sides of the rim plane resolve to the last vertex, as in the engine.
-        tip=max(reversed(heights.values()),key=abs)
-        end={f for f,vs in corners.items() if all(abs(heights[v]-tip)<=depth*1e-5 for v in vs)}
-        if not end or end==members or len({labels.get(f,0) for f in end})!=1:
-            return None
-    while remaining and remaining!=end:
-        check_deadline(deadline,'spacing surface rows')
-        cut=(remaining-end if end is not None else
-             {f for e in edges for f in integer_list(data.edge_faces.at(e)) if f in remaining})
-        if not cut or cut==remaining:
-            break
-        label=labels.get(min(cut),0)
-        if any(labels.get(f,0)!=label for f in cut):
-            break
-        face_edges: set[int]={e for f in cut for e in integer_list(data.face_edges(f))}
-        edges={e for e in face_edges if any(f in remaining and f not in cut
-                                             for f in integer_list(data.edge_faces.at(e)))}
-        loops,branches=batch_boundary.trace_rings(data,edges)
-        if branches or len(loops)!=1:
-            break
-        ring=loops[0]
-        inside=set(ring)
-        if (len(ring)<4 or len(ring)%2 or inside.intersection(original)
-                or not by_shape and not {v for f in cut for v in corners[f]}<=inside.union(original)
-                or areas and len(ring)!=len(original) and all(len(corners[f])==4 for f in remaining)):
-            break
-        winding=set(zip(ring,ring[1:]+ring[:1]))
-        if not any((p,vs[(i+1)%len(vs)]) in winding for f in integer_list(data.edge_faces.at(min(edges)))
-                   if f in remaining and f not in cut for vs in [corners[f]] for i,p in enumerate(vs)):
-            ring.reverse()
-        last=sections[-1]
-        current=[data.point(v) for v in ring]
-        linked={b for e in face_edges for pair in [batch_boundary.ends(data,e)]
-                for a,b in (pair,pair[::-1]) if a==original[0] and b in inside}
-        samples=min(32,len(last))
-        start=(ring.index(next(iter(linked))) if not by_shape and len(linked)==1 and len(ring)==len(original)
-               else min(range(len(ring)),key=lambda i:sum((along(last,j/samples)-
-                        along(current,j/samples+i/len(ring))).length_squared for j in range(samples))))
-        current=current[start:]+current[:start]
-        steps=[along(current,j/len(last))-p for j,p in enumerate(last)]
-        travel=sum(s.length for s in steps)/len(last)
-        if not travel:
-            break
-        original=ring[start:]+ring[:start]
-        index=len(areas)
-        turned=len(prior)==len(steps) and 2*sum(a.dot(b)<.8*a.length*b.length
-                                               for a,b in zip(prior,steps))>=len(steps)
-        if index and (turned or materials[-1]!=label or len(sections[-2])!=len(last)
-                      or len(current)!=len(last)):
-            anchors.append(index)
-        areas.append(.5*(perimeter(last)+perimeter(current))*travel)
-        materials.append(label)
-        sections.append(current)
-        distances.append(distances[-1]+travel)
-        remaining.difference_update(cut)
-        prior=steps
-    if not areas or not deep and len(areas)<n:
-        return None
-    single=by_shape or len(remaining)==1
-    k=len(original)
-    if (not by_shape and single and len(corners[min(remaining)])!=k or
-            not single and any(len(corners[f])!=4 for f in remaining)):
-        return None
-    core=k//4*(k//2-k//4) if single else len(remaining)
-    # A density factor leaves the generated cap out of `target`; bound it here.
-    if single and core>65536:
-        return None
-    area=sum(areas)
-    target=len(members)*factor if factor is not None else core+area/(spacing*circumference/n)**2
-    if not isfinite(target) or target>65536:
-        return None
-    anchors.append(len(areas))
-    spans=list(zip(anchors,anchors[1:]))
-    while spans:
-        check_deadline(deadline,'spacing surface rows')
-        a,b=spans.pop()
-        if b<=a+1 or len(sections[a])!=len(sections[b]):
-            continue
-        worst=.2*sqrt(area/max(1,target))
-        split=0
-        for j in range(a+1,b):
-            t=(distances[j]-distances[a])/(distances[b]-distances[a])
-            deviation=max((mix(p,q,t)-r).length for p,q,r in zip(sections[a],sections[b],sections[j]))
-            if deviation>worst:
-                worst,split=deviation,j
-        if split:
-            anchors.append(split)
-            spans.extend(((a,split),(split,b)))
-    anchors.sort()
-    points=first.copy()
-    faces: list[tuple[int,...]]=[]
-    output_slots: list[int]=[]
-    fixed: list[int]=[]
-    lower=list(range(n))
-    for a,b in zip(anchors,anchors[1:]):
-        upper=list(range(len(points),len(points)+len(sections[b])))
-        points.extend(sections[b])
-        fixed.extend(upper)
-        # The share is exactly 1 for a single span; keep the engine's operation order so
-        # a half-row request rounds the same way in both.
-        height=max(1,floor(.5+(target-core)*(sum(areas[a:b])/area)/len(upper)))
-        uv,polys,_=sector_template(len(lower),len(upper),height,0,True,deadline)
-        ids: list[int]=[]
-        for lo,hi,v in uv:
-            if v==0 or v==1:
-                row,u=(lower,lo) if v==0 else (upper,hi)
-                ids.append(row[round(u*len(row))%len(row)])
-            else:
-                dist=distances[a]*(1-v)+distances[b]*v
-                j=max(a,bisect_right(distances,dist,a,b)-1)
-                u=lo*(1-v)+hi*v
-                ids.append(len(points))
-                points.append(mix(along(sections[j],u),along(sections[j+1],u),
-                              (dist-distances[j])/(distances[j+1]-distances[j])))
-        faces.extend(tuple(ids[i] for i in f) for f in polys)
-        output_slots.extend([materials[a]]*len(polys))
-        lower=upper
-    strips=len(faces)
-    if single:
-        _=cap(lower,points,faces)
-        output_slots.extend([labels.get(min(remaining),0)]*core)
-    else:
-        remap=dict(zip(original,lower))
-        for f in sorted(remaining):
-            for v in corners[f]:
-                if v not in remap:
-                    remap[v]=len(points)
-                    points.append(data.point(v))
-            faces.append(tuple(remap[v] for v in corners[f]))
-            output_slots.append(labels.get(f,0))
-    if any((1,0) in zip(f,f[1:]+f[:1]) for f in faces[:strips]):
-        faces[:strips]=[f[::-1] for f in faces[:strips]]
-    source=triangle_source(data,corners,vertices)
-    return verify(n,points,faces,output_slots,masks,axes,relax,fixed,area,source,deadline)
 
 
 def single_sheet(data: MeshData,ring: tuple[int,...],members: frozenset[int],deadline: float | None) -> bool:
@@ -771,20 +663,6 @@ def cells_sound(points: list[Vector],faces: list[tuple[int,...]],deadline: float
     ids={v:i for i,v in enumerate(local)}
     return check_cells(np.asarray([points[v] for v in local],dtype=np.float32),
                        [tuple(ids[v] for v in face) for face in faces],deadline)
-
-
-def check_cells(coords: np.ndarray[tuple[int,...],np.dtype[np.float32]],faces: list[tuple[int,...]],
-                deadline: float | None) -> bool:
-    offsets=np.asarray([0,*np.cumsum([len(f) for f in faces])],dtype=np.int32)
-    invalid=batch_face_checks.failures(coords[[v for f in faces for v in f]],offsets,deadline)
-    for i in invalid:
-        faces[i]=faces[i][1:]+faces[i][:1]
-    if invalid:
-        repaired=[faces[i] for i in invalid]
-        ends=np.asarray([0,*np.cumsum([len(f) for f in repaired])],dtype=np.int32)
-        if batch_face_checks.failures(coords[[v for f in repaired for v in f]],ends,deadline):
-            return False
-    return True
 
 
 def verify(n: int,points: list[Vector],faces: list[tuple[int,...]],output_slots: list[int],
@@ -952,6 +830,36 @@ def material_sections(data: MeshData,rim: tuple[int,...],members: set[int],slots
     except CircleRetry:
         return None
     target=len(members)*factor if factor is not None else full_area/(spacing*perimeter(outside)/len(rim))**2
+    n=len(outside)
+    core=(n//4)*(n//2-n//4)
+    separated=any(abs((p-center).dot(normal))>1e-5*perimeter(outside) for p in outside)
+    if n==len(inside) and (separated or factor is not None) and core+n<=65536 and target<=65536:
+        # Match only the two required contours. Interior edge directions play no role.
+        start=min(range(n),key=lambda i:(outside[0]-inside[i]).length_squared)
+        order=min(([(start+step*i)%n for i in range(n)] for step in (1,-1)),key=lambda row:sum(
+                       (outside[i]-inside[j]).length_squared for i,j in enumerate(row)))
+        layers=max(1,round((target-core)/n))
+        points=outside.copy()
+        faces: list[tuple[int,...]]=[]
+        for k in range(1,layers+1):
+            check_deadline(deadline,'fitting rows between material contours')
+            for i,j in enumerate(order):
+                p=inside[j] if k==layers else band_source.tree.find_nearest(
+                    mix(outside[i],inside[j],k/layers))[0]
+                if p is None:
+                    return None
+                points.append(p)
+            for i in range(n):
+                a=(k-1)*n+i
+                b=(k-1)*n+(i+1)%n
+                faces.append((a,b,b+n,a+n))
+        seam=list(range(layers*n,(layers+1)*n))
+        side_count=len(faces)
+        _=cap(seam,points,faces)
+        labels=[slots[side[0]]]*side_count+[slots[end[0]]]*(len(faces)-side_count)
+        fitted=verify(n,points,faces,labels,masks,axes,relax,seam,full_area,full_source,deadline)
+        if fitted is not None:
+            return fitted
     caps: dict[int,tuple[Patch,tuple[int,...]] | None]={}
     for points,faces in batch_surface_bridge.bridge(outside,inside,band_source.tree,masks,deadline):
         count=len(faces)
@@ -1065,11 +973,6 @@ def odd_inset(data: MeshData,rim: tuple[int,...],members: set[int],loops: int,ma
     even rim that remains. Sharper corners are tried first. On a three-edge rim the rest
     is one edge, so the triangle is the whole fill.
     """
-    face_sizes={len(data.corners(f)) for f in members}
-    if wanted is not None and wanted>len(members) and face_sizes=={3,4}:
-        fitted=refine_source_rows(data,rim,members,[],masks,axes,relax,wanted,deadline)
-        if fitted is not None and source_repair.layout_clear(data,rim,members,fitted[0],deadline):
-            return fitted[0],0,False
     n=len(rim)
     border=[data.point(v) for v in rim]
     def turn(i: int) -> float:
@@ -1094,6 +997,8 @@ def odd_inset(data: MeshData,rim: tuple[int,...],members: set[int],loops: int,ma
                     inner=inset_density_layout(data,even,members,masks,axes,relax,max(1.,wanted-1.),deadline)
                 points.extend(Vector(p) for p in inner.points[n-1:])
                 faces.extend(tuple(v if v<k else v+1 for v in face) for face in inner.faces)
+            if wanted is not None and wanted>len(members) and faces and len(faces)+3<wanted<=65536:
+                faces=inset_largest_faces(points,faces,round(wanted)-1,deadline)
             faces.append(((k-1)%n,k,(k+1)%n))
             result=verify(n,points,faces,[],masks,axes,False,[],size,source,deadline,required=True)
             assert result is not None
@@ -1122,6 +1027,18 @@ def manual_inset(data: MeshData,rim: tuple[int,...],members: set[int],grid: bool
     if grid and allow_tris and len(rim)%2:
         layout,used,_=odd_inset(data,rim,members,loops,masks,axes,relax,deadline)
         return layout,used
+    if members and len(rim)>=4 and len(rim)%2==0:
+        facts=batch_boundary.Facts.capture(data,members)
+        if (len(facts.vertices)+len(members)==len(facts.edges)+1 and
+                batch_boundary.ring_edges(data,list(rim),facts.boundary)==facts.boundary):
+            source=triangle_source(data,members,[*rim,*sorted(facts.vertices.difference(rim))])
+            spacing=perimeter([data.point(v) for v in rim])/len(rim)
+            if spacing>0:
+                fitted=batch_transverse_rows.build(source,len(rim),source.area/spacing**2,
+                    masks,axes,relax,deadline,cap,verify,(grid,loops),
+                    clear=lambda layout:source_repair.layout_clear(data,rim,members,layout,deadline))
+                if fitted is not None:
+                    return fitted
     try:
         return inset_counted(data,rim,members,grid,loops,masks,axes,relax,deadline)
     except CircleRetry as refusal:
@@ -1136,7 +1053,7 @@ def manual_inset(data: MeshData,rim: tuple[int,...],members: set[int],grid: bool
     _,_,bends=grid_corners(border)
     for _,corner,width in grid_partitions(border,bends,deadline):
         candidate=intrinsic_rows(data,rim,members,[],masks,axes,None,relax,deadline,
-                                 peel=False,fixed_corners=(corner,width))
+                                 fixed_corners=(corner,width))
         if candidate is not None:
             return candidate[0],0
     # A mirror-plane refusal names its own remedy; keep it over the general report.
@@ -1147,23 +1064,33 @@ def manual_inset(data: MeshData,rim: tuple[int,...],members: set[int],grid: bool
 
 def intrinsic_rows(data: MeshData,rim: tuple[int,...],members: set[int],slots: list[int],
                    masks: tuple[int,...],axes: tuple[int,...],factor: float | None,
-                   relax: bool,deadline: float | None, *, peel: bool=True,
+                   relax: bool,deadline: float | None, *,
                    fixed_corners: tuple[int,int] | None=None) -> tuple[Patch,tuple[int,...]] | None:
     border=[data.point(v) for v in rim]
     corner,w,bends=grid_corners(border)
     n=len(rim)
     manual_core=w*(n//2-w)
     corners={f:integer_list(data.corners(f)) for f in sorted(members)}
-    counts=Counter(v for face in corners.values() for v in face) if factor is not None and all(
-            len(f)==4 for f in corners.values()) else Counter[int]()
-    ends=[i for i,v in enumerate(rim) if counts.get(v)==1]
+    if fixed_corners is None and factor is not None:
+        target=len(members)*factor
+        _,c,width=grid_partitions(border,bends,deadline)[0]
+        best_grid=None
+        for pair in dict.fromkeys(((corner,w),(c,width))):
+            try:
+                grid=intrinsic_rows(data,rim,members,slots,masks,axes,factor,relax,deadline,
+                                    fixed_corners=pair)
+            except CalculationLimit:
+                if best_grid is not None:
+                    return best_grid
+                raise
+            if grid is not None and (best_grid is None or
+                    abs(len(grid[0].faces)-target)<abs(len(best_grid[0].faces)-target)):
+                best_grid=grid
+                if abs(len(grid[0].faces)-target)<=max(.5,.01*target):
+                    break
+        return best_grid
     if fixed_corners is not None:
         corner,w=fixed_corners
-    elif len(ends)==4 and ends[2]-ends[0]==ends[3]-ends[1]==n//2:
-        corner,w=ends[0],ends[1]-ends[0]
-    elif factor is not None:
-        _,corner,w=grid_partitions(border,bends,deadline)[0]
-
     h=n//2-w
     target=w*h if factor is None else len(members)*factor
     if target>65536 or w*h>65536:
@@ -1181,7 +1108,7 @@ def intrinsic_rows(data: MeshData,rim: tuple[int,...],members: set[int],slots: l
         if factor is not None and target!=len(members) and (count-len(members))*(target-len(members))<=0:
             return
         rating=density_quality.measure(layout,area/target).cost+4*abs(log(count/target))
-        if rating<score:
+        if rating<score and source_repair.layout_clear(data,rim,members,layout,deadline):
             score=rating
             best=layout,(slots[0] if slots else 0,)*count
     try:
@@ -1193,35 +1120,6 @@ def intrinsic_rows(data: MeshData,rim: tuple[int,...],members: set[int],slots: l
                         offer(inset(data,rim,members,True,k,masks,axes,relax,deadline))
                     except CircleRetry:
                         pass
-        if peel and factor is not None:
-            outer=set(rim)
-            collar={f for f,face in corners.items() if not outer.isdisjoint(face)}
-            core=members-collar
-            if len(core)>=2 and 0<len(collar)<target and all(len(corners[f])==4 for f in collar):
-                try:
-                    seam=tuple(batch_boundary.region_boundary(data,core,deadline=deadline,expand=False))
-                    fixed=[*rim,*sorted({v for f in collar for v in corners[f]}-outer)]
-                    local_fixed={v:i for i,v in enumerate(fixed)}
-                    facts=batch_boundary.Facts.capture(data,core)
-                    if (len(seam)>=4 and len(seam)%2==0 and all(v in local_fixed for v in seam)
-                            and len(facts.boundary)==len(seam) and len(facts.vertices)+len(core)==len(facts.edges)+1):
-                        inside=intrinsic_rows(data,seam,core,[],masks,axes,(target-len(collar))/len(core),
-                                              relax,deadline,peel=False)
-                        if inside is not None:
-                            inner=inside[0]
-                            indices=[*(local_fixed[v] for v in seam),
-                                     *range(len(fixed),len(fixed)+len(inner.points)-len(seam))]
-                            assembled=[tuple(local_fixed[v] for v in corners[f]) for f in sorted(collar)]
-                            def forward(faces: list[tuple[int,...]] | tuple[tuple[int,...],...],a: int,b: int) -> bool:
-                                return any((a,b) in zip(f,f[1:]+f[:1]) for f in faces)
-                            flip=forward(assembled,indices[0],indices[1])==forward(inner.faces,0,1)
-                            assembled.extend(tuple(indices[v] for v in (f[::-1] if flip else f)) for f in inner.faces)
-                            positioned=[*(data.point(v) for v in fixed),*(Vector(p) for p in inner.points[len(seam):])]
-                            fitted=verify(n,positioned,assembled,[],masks,axes,False,[],area,source,deadline)
-                            if fitted is not None:
-                                offer(fitted[0])
-                except CircleRetry:
-                    pass
         local={v:i for i,v in enumerate(vertices)}
         physical=[data.point(v) for v in vertices]
         polygons=tuple(tuple(local[v] for v in face) for face in corners.values())
@@ -1236,8 +1134,8 @@ def intrinsic_rows(data: MeshData,rim: tuple[int,...],members: set[int],slots: l
         if not triangles:
             return best
         tree=BVHTree.FromPolygons(uv,triangles,all_triangles=True)
-        specs: list[tuple[float,int,int,int]]=[]
-        specs.append((w*h-target,0,0,0))
+        specs: list[tuple[float,int,int,int,bool]]=[]
+        specs.append((w*h-target,0,0,0,True))
         if factor is not None:
             for xp in range(min(3,w//2)+1):
                 for yp in range(min(3,h//2)+1):
@@ -1248,10 +1146,20 @@ def intrinsic_rows(data: MeshData,rim: tuple[int,...],members: set[int],slots: l
                     for k in range(max(1,near-1),near+2):
                         count=first+(k-1)*stride
                         if count<=65536:
-                            specs.append((count-target,xp,yp,k))
+                            specs.append((count-target,xp,yp,k,True))
+            for xp in range(min(w//2,12)+1):
+                for yp in range(min(h//2,12)+1):
+                    for k,count in enumerate(density_band.counts(w,h,xp,yp),1):
+                        if k>1:
+                            specs.append((count-target,xp,yp,k,False))
+                        if count>=target:
+                            break
         specs.sort(key=lambda s:(abs(s[0]),s[1]+s[2],s[3]))
-        for _,xp,yp,k in specs[:8]:
-            layout=(density_band.template(w,h,xp,yp,k,uniform=True) if k else template(w,h))
+        chosen=specs[:8]
+        if factor is not None and w*h<target and not any(k==0 for _,_,_,k,_ in chosen):
+            chosen.append((w*h-target,0,0,0,True))
+        for _,xp,yp,k,uniform in chosen:
+            layout=(density_band.template(w,h,xp,yp,k,uniform=uniform) if k else template(w,h))
             points=border.copy()
             for u,v in layout.uv[n:]:
                 check_deadline(deadline,'placing inset rows on the source')
@@ -1269,6 +1177,10 @@ def intrinsic_rows(data: MeshData,rim: tuple[int,...],members: set[int],slots: l
                 fitted=verify(n,points,faces,[],masks,axes,relax,[],area,source,deadline)
                 if fitted is not None:
                     offer(fitted[0])
+                    if not k and w*h<target:
+                        refined=refine_generated_rows(fitted[0],source,masks,axes,relax,target,deadline)
+                        if refined is not None:
+                            offer(refined)
     except CircleRetry:
         pass
     except geometry_core.CalculationLimit:

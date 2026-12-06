@@ -224,6 +224,49 @@ def geometric_maps(data: MeshData, axes: tuple[int, ...], tolerance: float,
     return tuple(result)
 
 
+def complete_topology(data: MeshData, axis: int, topology: Integers, tolerance: float,
+                      deadline: float | None) -> Integers:
+    """Fill undecoded reciprocal pairs only when every incident edge and face corresponds."""
+    hidden=data.source.flags['.hide_vert']
+    if not np.any((topology<0)&~hidden.astype(bool)):
+        return frozen(topology)
+    geometric=geometric_maps(data,(axis,),tolerance,deadline)[0][1]
+    ids=np.arange(len(topology),dtype=np.int32)
+    other=np.maximum(0,geometric)
+    agreed=(geometric>=0)&np.equal(geometric[other],ids)&((topology<0)|np.equal(topology,geometric))
+    proof=np.where(agreed & agreed[other],geometric,-1).astype(np.int32)
+    missing=(topology<0)&(topology[other]<0)&(proof>=0)&~hidden.astype(bool)&~hidden[other].astype(bool)
+    candidates=integer_list(ids[missing & (ids<=other)])
+    result=topology.copy()
+    native=data.native_input() if using_native() else None
+    accepted: list[int]
+    if native is not None:
+        with native_call('checking local topology mirror pairs'):
+            accepted=native.local_mirror_pairs(proof,candidates,remaining_seconds(deadline))
+    else:
+        data.index()
+        def star(v: int, reflect: bool) -> list[tuple[int,...]]:
+            def mapped(i: int) -> int:
+                return proof.item(i) if reflect else i
+            rows: list[tuple[int,...]]=[(mapped(i),) for i in integer_list(data.neighbors(v))]
+            for f in integer_list(data.vertex_faces.at(v)):
+                ring=integer_list(data.corners(f))
+                if reflect:
+                    ring.reverse()
+                k=ring.index(v)
+                rows.append(tuple(mapped(i) for i in ring[k:]+ring[:k]))
+            return sorted(rows)
+        accepted=[]
+        for v in candidates:
+            check_deadline(deadline,'checking local topology mirror pairs')
+            if star(v,True)==star(proof.item(v),False):
+                accepted.append(v)
+    for v in accepted:
+        partner=proof.item(v)
+        result[v],result[partner]=partner,v
+    return frozen(result)
+
+
 def exact_maps(data: MeshData, axes: tuple[int, ...], tolerance: float,
                deadline: float | None) -> dict[int, Integers | None]:
     """None means this axis needs Blender's topology correspondence, never a partial proof."""

@@ -45,64 +45,6 @@ pub(super) fn eligible_quads(
     Ok(!polygons.is_empty() && crate::band_intersection::valid(&points, &polygons, budget)?)
 }
 
-/// A source can compete with a symmetric replacement only if keeping it respects
-/// the same mapped geometry and winding on every image.
-pub(super) fn mirrored_source(
-    ctx: &RegionContext,
-    faces: &BTreeSet<usize>,
-    maps: &crate::source_constraints::Maps,
-    axes: &[usize],
-    budget: &Budget,
-) -> Result<bool, Error> {
-    let cycle = |mut rows: Vec<usize>| {
-        if let Some(first) = (0..rows.len()).min_by_key(|&i| rows[i]) {
-            rows.rotate_left(first);
-        }
-        rows
-    };
-    let cycles: BTreeSet<_> = faces
-        .iter()
-        .map(|&f| cycle(ctx.corners(f).iter().map(|&v| v as usize).collect()))
-        .collect();
-    let tolerance = crate::reflection::MIRROR_DISTANCE;
-    for vertices in &cycles {
-        budget.check()?;
-        if axes.iter().any(|&axis| {
-            vertices
-                .iter()
-                .any(|&v| f64::from(ctx.point(v)[axis]) < -tolerance)
-                && vertices
-                    .iter()
-                    .any(|&v| f64::from(ctx.point(v)[axis]) > tolerance)
-        }) {
-            return Ok(false);
-        }
-        for (axis, map) in maps.iter() {
-            let mut reflected = Vec::with_capacity(vertices.len());
-            for &v in vertices.iter().rev() {
-                let Ok(other) = usize::try_from(map[v]) else {
-                    return Ok(false);
-                };
-                let mut expected = ctx.point(v);
-                expected[*axis] = -expected[*axis];
-                let distance: f64 = expected
-                    .into_iter()
-                    .zip(ctx.point(other))
-                    .map(|(a, b)| (f64::from(a) - f64::from(b)).powi(2))
-                    .sum();
-                if distance > tolerance * tolerance {
-                    return Ok(false);
-                }
-                reflected.push(other);
-            }
-            if !cycles.contains(&cycle(reflected)) {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-
 fn crop(
     ctx: &RegionContext,
     chosen: &BTreeSet<usize>,

@@ -2,6 +2,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from mathutils import Vector
+from mathutils.geometry import normal as polygon_normal
 from .analysis_engine import Engine, NativeRegion
 from .batch_reflection import Projector
 
@@ -71,6 +72,7 @@ class Repair:
     order: list[int]
     screening: Screening
     reflection: Projector | None = None
+    intrinsic: bool = False
 
     def run(self, polygons: set[int], folds: set[int], valid: Valid,
             check: Callable[[], None]) -> bool:
@@ -79,6 +81,17 @@ class Repair:
             for v in face.corners:
                 incident[v].add(i)
         dirty: set[int] = polygons.copy()
+        def folded_normal(face: Face) -> Vector | None:
+            if self.intrinsic:
+                def point(v: int) -> Vector:
+                    return self.positions.get(v, self.source[v])
+                normal = polygon_normal([point(v) for v in face.corners])
+                for a, b, c in face.tessellation(self.positions, self.source):
+                    if normal.dot((point(b)-point(a)).cross(point(c)-point(a))) <= 0:
+                        return normal
+            return None
+        if self.intrinsic:
+            dirty.update(range(len(self.faces)))
         dirty.update(i for i in folds if self.faces[i].folded(
             self.positions, self.source, self.fixed))
         def failed(face: Face) -> bool:
@@ -92,10 +105,12 @@ class Repair:
                 if i not in dirty:
                     continue
                 dirty.discard(i)
-                if not failed(face) and not face.folded(self.positions, self.source, self.fixed):
+                normal = folded_normal(face)
+                if normal is None and not failed(face) and not face.folded(self.positions, self.source, self.fixed):
                     continue
                 dirty.add(i)
-                normal = face.normal
+                if normal is None:
+                    normal = face.normal
                 for triangle in face.tessellation(self.positions, self.source):
                     a, b, c = triangle
                     minimum = abs(normal.dot((self.source[b]-self.source[a]).cross(
@@ -124,7 +139,7 @@ class Repair:
             polygons, folds = self.screening.candidates(self.faces,
                 [i for i in range(len(self.faces)) if i in dirty], self.positions,
                 self.source, self.fixed)
-            dirty = {i for i in dirty if (i in polygons and failed(self.faces[i])) or
+            dirty = {i for i in dirty if folded_normal(self.faces[i]) is not None or (i in polygons and failed(self.faces[i])) or
                      (i in folds and self.faces[i].folded(self.positions, self.source, self.fixed))}
             if not dirty:
                 return True

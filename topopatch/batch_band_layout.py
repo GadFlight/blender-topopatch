@@ -21,7 +21,7 @@ from .attributes import Donor
 from .patch_application import Region
 from . import batch_region_input as region_input
 from . import batch_boundary as boundary
-from . import batch_band_rows, density_policy, geometry
+from . import density_policy, geometry
 from . import batch_band_surface as band_surface
 from . import batch_trials as trials
 from . import batch_diffusion as diffusion
@@ -794,19 +794,6 @@ def replacement(data: MeshData, rings: tuple[tuple[int, ...], ...], faces: froze
                     status.search_limited = True
                     break
                 if proposal is None:
-                    if trial==0 and faces and not masks:
-                        requested = target if density!=1. or scan or status.inset_density else None
-                        rows_layout=batch_band_rows.rebuild(original,deadline,requested,scan)
-                        if rows_layout is not None and density_policy.distance(
-                                len(rows_layout.faces)/len(faces),density,scan) is not None:
-                            try:
-                                projected=captured.project(rows_layout,tree,deadline)
-                                if accept(projected,deadline):
-                                    result.layout=projected
-                                    break
-                                failures.add('The band would worsen a crossing with an unselected face.')
-                            except geometry.CircleRetry as refused:
-                                failures.add(str(refused))
                     longest=max(longest,monotonic()-now)
                     continue
                 count = len(proposal.faces)

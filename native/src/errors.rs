@@ -69,8 +69,6 @@ pub(crate) mod reason {
     pub(crate) const LISTS_LAYOUTS: u8 = 16;
 
     pub(crate) const RELAX_INTERSECTS: &str = "The relaxed patch intersects itself.";
-    pub(crate) const DENSITY_MISSES: &str =
-        "The density fallback misses the selected surface at its fitted spacing.";
     pub(crate) const SPANS_TOO_FAR: &str =
         "The generated faces span too far from the selected surface at this row spacing.";
     pub(crate) const CROSSES_SEAM: &str = "An inset face crosses a protected mirror plane.";

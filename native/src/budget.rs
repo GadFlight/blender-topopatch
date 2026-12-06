@@ -234,45 +234,6 @@ impl Drop for PythonWorkers<'_, '_> {
     }
 }
 
-/// Run `preferred` on this thread and `alternative` alongside it, each with the whole
-/// remaining budget, instead of running the alternative after the preferred work fails
-/// and handing each a share of the deadline. Once `needs` finds the preferred result
-/// sufficient, the alternative is cancelled and its result dropped. When `replaces` holds
-/// for the alternative's result, the preferred work gets the refinement window, as the
-/// families still running do after a fill's first usable candidate. The alternative must
-/// not attach to Python: the caller may hold it while waiting.
-pub(crate) fn prefer<A, B: Send>(
-    budget: &Budget,
-    preferred: impl FnOnce(&Budget) -> A,
-    needs: impl FnOnce(&A) -> bool,
-    alternative: impl FnOnce(&Budget) -> B + Send,
-    replaces: impl FnOnce(&B) -> bool + Send,
-) -> (A, Option<B>) {
-    let own = budget.nested_stop();
-    let other = budget.nested_stop();
-    let window = alternative_window();
-    std::thread::scope(|scope| {
-        let cut = own.clone();
-        let handle = spawn_under(scope, budget, &other, move |budget| {
-            let result = alternative(budget);
-            if let Some(window) = window
-                && replaces(&result)
-            {
-                cut.shorten(window);
-            }
-            result
-        });
-        let mine = budget.clone().with_stop(&own);
-        let result = with_search_stop(own.clone(), || preferred(&mine));
-        let needed = needs(&result);
-        if !needed {
-            other.cancel();
-        }
-        let alternative = joined(handle);
-        (result, needed.then_some(alternative))
-    })
-}
-
 /// One of the independent jobs [`together`] runs.
 pub(crate) type Job<'a, T> = Box<dyn FnOnce(&Budget) -> T + Send + 'a>;
 

@@ -555,7 +555,7 @@ pub(crate) fn plan(
             Vec::new(),
             pinned.into_iter().collect(),
             limit,
-            if constrained { "INTRINSIC" } else { "NONE" },
+            "INTRINSIC",
             0,
             false,
             budget.remaining(),

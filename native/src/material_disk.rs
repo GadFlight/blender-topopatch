@@ -1,9 +1,7 @@
 //! Fill planning across connected material domains and the independent whole-disk challenger.
 use super::*;
 use crate::material_crossings::Layout;
-use crate::material_layout::{
-    connected_domains, material_assemble, material_choices, material_reflect,
-};
+use crate::material_layout::{connected_domains, material_assemble, material_reflect};
 use std::collections::BTreeMap;
 
 type Piece = (Vec<usize>, Vec<crate::Point64>, Vec<Vec<usize>>);
@@ -146,7 +144,7 @@ impl DiskInput {
                 Err(_) => break disk,
             }
         };
-        let spacing = fit.spacing.max(1);
+        let spacing = fit.row_spacing();
         let factor = fit.density.map(|_| fit.trial_factor);
         if let Some((layout, _)) = py.detach(|| {
             surface_rows::build(
@@ -174,7 +172,6 @@ impl DiskInput {
         maps: &crate::source_constraints::Maps,
         selected: Option<HashSet<usize>>,
         options: &Options,
-        allow_tris: bool,
         budget: &Budget,
     ) -> PyResult<Prepared> {
         let ids: Vec<_> = self.faces.iter().copied().collect();
@@ -183,32 +180,23 @@ impl DiskInput {
             .map(|&f| self.source.corners(f).iter().map(|&v| v as usize).collect())
             .collect();
         let point = |v: usize| self.source.point(v).map(f64::from);
-        let density = options.fit.density;
         // A domain with an inadmissible source face must be rebuilt before a
         // separately valid proposal can change the density of another domain.
-        let unusable = |row: &Vec<usize>| {
-            let corners: Vec<_> = row.iter().map(|&v| self.source.point(v)).collect();
-            !(row.len() == 4 || allow_tris && row.len() == 3)
-                || !crate::face_checks::valid_indexed(&corners, &(0..row.len()).collect::<Vec<_>>())
-        };
-        let mut failed = Vec::new();
-        let mut families = BTreeMap::<usize, Vec<usize>>::new();
+        let mut complete = true;
+
         let mut copies = BTreeMap::<(i32, BTreeSet<usize>), (usize, Piece)>::new();
         let mut pieces = Vec::new();
         let mut odd = None;
         let mut levels = Vec::new();
         let mut built = false;
         let mut limited = false;
-        let mut total_area = None;
+
         // An Inset has no fill that keeps some source domains: every domain is refilled.
         let require_all = matches!(options.fit.mode.as_str(), "CONCENTRIC" | "CONCENTRIC_GRID");
 
         let domains = py.detach(|| connected_domains(&rows, &slots, budget))?;
-        for (members, mut border) in domains {
+        for (members, border) in domains {
             budget.check()?;
-            if members.iter().any(|&i| unusable(&rows[i])) {
-                failed.push(pieces.len());
-            }
             let mut vertices = Vec::new();
             let mut indices = BTreeMap::new();
             let mut old_faces = Vec::new();
@@ -235,38 +223,10 @@ impl DiskInput {
             let mut proposal = old.clone();
             let mut level = None;
             let faces: Vec<_> = members.iter().map(|&i| ids[i]).collect();
-            let mut multiring = None;
-            if border.is_empty()
-                && density.is_some_and(|(factor, scan)| factor > 1. && scan == 0)
-                && members
-                    .iter()
-                    .all(|&i| rows[i].len() == 4 || allow_tris && rows[i].len() == 3)
-            {
-                let faces: BTreeSet<_> = faces.iter().copied().collect();
-                let facts = report(py, py.detach(|| self.source.facts(&faces, budget)))?;
-                let (rings, branches) = crate::region_context::boundary::trace(
-                    &self.source.mesh.topology,
-                    &facts.boundary,
-                );
-                if branches.is_empty()
-                    && rings.len() > 1
-                    && facts.vertices.len() + faces.len() + rings.len() - 2 == facts.edges.len()
-                    && facts.edges.iter().all(|&e| {
-                        self.source
-                            .linked(e)
-                            .iter()
-                            .filter(|&&f| faces.contains(&(f as usize)))
-                            .count()
-                            <= 2
-                    })
-                {
-                    border = rings.into_iter().flatten().collect();
-                    multiring = Some((faces, facts.vertices));
-                }
-            }
-            if multiring.is_none() && odd.is_none() && border.len() % 2 == 1 {
+            if odd.is_none() && border.len() % 2 == 1 {
                 odd = Some((slot, border.len()));
             }
+            let border_missing = border.len() < 3;
             let key = (slot, border.iter().copied().collect::<BTreeSet<_>>());
             // A reflected copy shares its parent's fit, whose coarseness is counted once.
             if let Some((parent, copy)) = copies.get(&key) {
@@ -295,128 +255,27 @@ impl DiskInput {
                         images.push((mask, image));
                     }
                 }
-                let fit = if let Some((members, vertices)) = multiring {
-                    // The existing face count underallocates sparse material regions.
-                    let measure = |f| -> Result<f64, Error> {
-                        budget.check()?;
-                        Ok(f64::from(crate::mesh_input::displayed_area_by(
-                            self.source.corners(f),
-                            |v| self.source.point(v),
-                        )))
-                    };
-                    let area = match total_area {
-                        Some(area) => area,
-                        None => {
-                            let area = ids.iter().copied().map(measure).sum::<Result<f64, _>>()?;
-                            total_area = Some(area);
-                            area
-                        }
-                    };
-                    let share = if area > 0. {
-                        members
-                            .iter()
-                            .copied()
-                            .map(measure)
-                            .sum::<Result<f64, _>>()?
-                            / area
-                    } else {
-                        members.len() as f64 / ids.len() as f64
-                    };
-                    let wanted = share * ids.len() as f64 * options.fit.trial_factor;
-                    py.detach(|| {
-                        surface_rows::refine_source_rows(
-                            &self.source,
-                            &members,
-                            &vertices,
-                            &border,
-                            &fixed,
-                            &options.fit.axes,
-                            options.fit.relax,
-                            wanted,
-                            budget,
-                        )
-                    })?
-                    .map(|layout| (layout, None, false))
-                    .ok_or_else(|| {
-                        Error::Solve("No connected rows fit the material region.", 0).into()
-                    })
-                } else {
-                    // An Inset Density increase also fits connected rows alongside the
-                    // ordinary fit; they replace it when they come closer to the target.
-                    let wanted = faces.len() as f64 * options.fit.trial_factor;
-                    let rows_eligible = options.fit.inset
-                        && matches!(density, Some((factor, 0)) if factor > 1.)
-                        && faces.iter().all(|&f| {
-                            let n = self.source.corners(f).len();
-                            n == 4 || allow_tris && n == 3
-                        });
-                    let miss = |ordinary: &PyResult<DiskFit>| {
-                        let made = ordinary
-                            .as_ref()
-                            .map_or(faces.len(), |fit| fit.0.input.2.len());
-                        (made as f64 - wanted).abs()
-                    };
-                    let rows = |stop: &Budget| -> Result<Option<Expanded>, Error> {
-                        let members = faces.iter().copied().collect();
-                        let vertices = faces
-                            .iter()
-                            .flat_map(|&f| self.source.corners(f))
-                            .map(|&v| v as usize)
-                            .collect();
-                        let Some(rows) = surface_rows::refine_source_rows(
-                            &self.source,
-                            &members,
-                            &vertices,
-                            &border,
-                            &fixed,
-                            &options.fit.axes,
-                            options.fit.relax,
-                            wanted,
-                            stop,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        let clear = crate::region_context::untangle::layout_clear(
-                            &self.source,
-                            &border,
-                            &members,
-                            &rows.input.1,
-                            &rows.input.2,
-                            stop,
-                        )?;
-                        Ok(clear.then_some(rows))
-                    };
-                    let (ordinary, alternative) = if rows_eligible {
-                        crate::budget::prefer(
-                            budget,
-                            |budget| {
-                                self.material_fit(
-                                    py, &border, &faces, &fixed, &selected, options, budget,
-                                )
-                            },
-                            |ordinary| {
-                                ordinary.as_ref().err().is_none_or(|e| {
-                                    e.is_instance_of::<crate::errors::SolveError>(py)
-                                }) && miss(ordinary) > 0.5
-                            },
-                            rows,
-                            |_| false,
-                        )
-                    } else {
-                        let ordinary = self
-                            .material_fit(py, &border, &faces, &fixed, &selected, options, budget);
-                        (ordinary, None)
-                    };
-                    let closer = |rows: &Expanded| {
-                        (rows.input.2.len() as f64 - wanted).abs() < miss(&ordinary)
-                    };
-                    match alternative {
-                        Some(Ok(Some(rows))) if closer(&rows) => Ok((rows, None, false)),
-                        Some(Ok(_) | Err(Error::Timeout)) | None => ordinary,
-                        Some(Err(e)) => Err(e.into()),
+                let started = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW")
+                    .is_some()
+                    .then(std::time::Instant::now);
+                let fit =
+                    self.material_fit(py, &border, &faces, &fixed, &selected, options, budget);
+                if let Some(started) = started {
+                    let elapsed = started.elapsed().as_secs_f64() * 1000.;
+                    match &fit {
+                        Ok((layout, ..)) => eprintln!(
+                            "material slot={slot} rim={} source={} made={} elapsed_ms={elapsed:.3}",
+                            border.len(),
+                            faces.len(),
+                            layout.input.2.len(),
+                        ),
+                        Err(error) => eprintln!(
+                            "material slot={slot} rim={} source={} elapsed_ms={elapsed:.3} {error}",
+                            border.len(),
+                            faces.len(),
+                        ),
                     }
-                };
+                }
                 match fit {
                     Ok((layout, used, cut)) => {
                         limited |= cut;
@@ -434,6 +293,7 @@ impl DiskInput {
                         built = true;
                     }
                     Err(e) if !require_all && e.is_instance_of::<crate::errors::SolveError>(py) => {
+                        complete = false;
                     }
                     Err(e) => return Err(e),
                 }
@@ -442,42 +302,16 @@ impl DiskInput {
                     "Material slot {slot} has no single closed rim for Inset."
                 )));
             }
-            families.entry(family).or_default().push(pieces.len());
+            if border_missing {
+                complete = false;
+            }
             pieces.push((old, proposal, slot));
             levels.push(level);
         }
-        let choices = if require_all {
-            vec![Vec::new(), (0..pieces.len()).collect()]
-        } else {
-            let mut choices = material_choices(
-                families.values().cloned().collect(),
-                failed.clone(),
-                pieces.len(),
-                density.is_some_and(|(_, scan)| scan != 0),
-                density.is_some(),
-            );
-            // A material can have a valid fit that moves away from the requested
-            // density. Compare the useful refinements together without that piece.
-            if let Some((factor, 0)) = density.filter(|&(factor, _)| factor != 1.) {
-                let mut directional = Vec::new();
-                for family in families.values() {
-                    let change: isize = family
-                        .iter()
-                        .map(|&i| (pieces[i].1.2.len() as isize) - (pieces[i].0.2.len() as isize))
-                        .sum();
-                    if family.iter().any(|i| failed.contains(i))
-                        || (change as f64) * (factor - 1.) > 0.
-                    {
-                        directional.extend(family);
-                    }
-                }
-                directional.sort_unstable();
-                if !choices.contains(&directional) {
-                    choices.push(directional);
-                }
-            }
-            choices
-        };
+        let mut choices = vec![Vec::new()];
+        if complete {
+            choices.push((0..pieces.len()).collect());
+        }
         let positions = self
             .ring
             .iter()
@@ -499,7 +333,7 @@ impl DiskInput {
     /// Choose the fill of a disk with several materials.
     ///
     /// Each material domain is refilled inside its own border, so the material curves
-    /// keep their samples; combinations of refilled and retained domains compete with a
+    /// keep their samples; the assembled set of generated domains competes with a
     /// fill of the whole disk whose curves are re-traced across it, and for Density with
     /// strip layouts. One joint ranking picks the winner against the fan outside the rim.
     #[allow(clippy::too_many_arguments)]
@@ -510,6 +344,54 @@ impl DiskInput {
         masks: Vec<u8>,
         maps: &crate::source_constraints::Maps,
         selected: Option<HashSet<usize>>,
+        options: &Options,
+        budget: &Budget,
+        allow_tris: bool,
+    ) -> PyResult<Chosen> {
+        let result = self.contest_at(
+            py, &slots, &masks, maps, &selected, options, budget, allow_tris,
+        );
+        if options.fit.mode != "ADAPTIVE"
+            || options.fit.density.is_some()
+            || options.fit.automatic
+            || !result
+                .as_ref()
+                .is_err_and(|e| e.is_instance_of::<crate::errors::SolveError>(py))
+        {
+            return result;
+        }
+        // A domain fit can pass on its own and fail once joined. Regenerate the complete
+        // layout at the next coarseness while retaining the original request's deadline.
+        let Some(spacing) = options.fit.spacing.checked_add(1) else {
+            return result;
+        };
+        let next = Options {
+            fit: recovery::Options {
+                spacing,
+                ..options.fit.clone()
+            },
+            joint_relax: options.joint_relax,
+        };
+        self.contest_at(
+            py, &slots, &masks, maps, &selected, &next, budget, allow_tris,
+        )
+        .or_else(|error| {
+            if error.is_instance_of::<crate::errors::SolveError>(py) {
+                result
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn contest_at(
+        &self,
+        py: Python<'_>,
+        slots: &[i32],
+        masks: &[u8],
+        maps: &crate::source_constraints::Maps,
+        selected: &Option<HashSet<usize>>,
         options: &Options,
         budget: &Budget,
         allow_tris: bool,
@@ -534,12 +416,11 @@ impl DiskInput {
         let mut provenance: Vec<Vec<usize>> = Vec::new();
         let prepared = self.prepare_materials(
             py,
-            slots,
-            masks.clone(),
+            slots.to_vec(),
+            masks.to_vec(),
             maps,
             selected.clone(),
             options,
-            allow_tris,
             budget,
         )?;
         let mut limited = prepared.limited;
@@ -551,7 +432,7 @@ impl DiskInput {
         for (layout, choice) in prepared.layouts.into_iter().zip(prepared.choices) {
             let reproduced =
                 publish_fill && layout == original && choice.iter().any(|&i| levels[i].is_some());
-            if require_all || !layouts.contains(&layout) || reproduced {
+            if !choice.is_empty() || layouts.is_empty() || reproduced {
                 layouts.push(layout);
                 provenance.push(choice);
             }
@@ -562,22 +443,6 @@ impl DiskInput {
         // in this order. Once one has produced a candidate, the others get the refinement
         // window, so ranking keeps its time.
         let mut jobs: Vec<crate::budget::Job<'_, Produced>> = Vec::new();
-        if let Some(target) = target {
-            let (original, masks) = (&original, &masks);
-            jobs.push(Box::new(
-                move |stop| match crate::material_strips::crossing_rows(
-                    original,
-                    masks,
-                    &options.fit.axes,
-                    target,
-                    stop,
-                ) {
-                    Ok((rows, stopped)) => Ok((rows, stopped, None)),
-                    Err(Error::Timeout) => Ok((Vec::new(), true, None)),
-                    Err(error) => Err(error.into()),
-                },
-            ));
-        }
         if let Some(target) = target
             && target <= 6. * rim as f64
         {
@@ -588,7 +453,7 @@ impl DiskInput {
                         py,
                         rim,
                         original.clone(),
-                        masks.clone(),
+                        masks.to_vec(),
                         target,
                         stop.remaining(),
                         Some(exterior),
@@ -696,7 +561,7 @@ impl DiskInput {
             let mut sources = Vec::new();
             let mut fitting = Vec::new();
             for (i, layout) in layouts.iter().enumerate() {
-                if (require_all || publish_fill) && i == 0 && !fitted.contains(&0) {
+                if i == 0 && !fitted.contains(&0) {
                     continue;
                 }
                 if layout
@@ -740,7 +605,7 @@ impl DiskInput {
                 valid,
                 outside.clone(),
                 budget.remaining(),
-                masks.clone(),
+                masks.to_vec(),
                 crate::reflection::MIRROR_DISTANCE,
                 target,
                 guide.clone(),

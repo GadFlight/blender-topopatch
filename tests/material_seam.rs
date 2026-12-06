@@ -1,8 +1,9 @@
-use crate::{budget::Budget, material_strips::crossing_rows};
+use crate::material_layout::material_assemble;
+use pyo3::Python;
 use std::collections::BTreeMap;
 
 #[test]
-fn split_a_closed_quad_row_across_two_material_seams() {
+fn join_generated_rows_across_two_material_seams() {
     let sides = 8;
     let points: Vec<_> = [0., 2.]
         .into_iter()
@@ -21,9 +22,50 @@ fn split_a_closed_quad_row_across_two_material_seams() {
         .collect();
     let slots: Vec<i32> = (0..sides).map(|i| i32::from(i >= sides / 2)).collect();
     let source = (points, faces, slots);
-    let budget = Budget::start(None);
-    let (layouts, limited) = crossing_rows(&source, &[], &[], 16., &budget).unwrap();
-    assert!(!limited);
+    // Independently generated half-cylinder patches share seam vertex identities.
+    let mut positions: BTreeMap<_, _> = source.0.iter().copied().enumerate().collect();
+    for i in 0..sides {
+        positions.insert(2 * sides + i, [source.0[i][0], source.0[i][1], 1.]);
+    }
+    let pieces = (0..2)
+        .map(|slot| {
+            let mut ids = Vec::new();
+            let mut quads = Vec::new();
+            for i in slot * sides / 2..(slot + 1) * sides / 2 {
+                let j = (i + 1) % sides;
+                for face in [
+                    [i, j, 2 * sides + j, 2 * sides + i],
+                    [2 * sides + i, 2 * sides + j, sides + j, sides + i],
+                ] {
+                    quads.push(
+                        face.map(|v| {
+                            if let Some(row) = ids.iter().position(|&id| id == v) {
+                                row
+                            } else {
+                                ids.push(v);
+                                ids.len() - 1
+                            }
+                        })
+                        .to_vec(),
+                    );
+                }
+            }
+            let points = ids.iter().map(|v| positions[v]).collect();
+            let piece = (ids, points, quads);
+            (piece.clone(), piece, slot as i32)
+        })
+        .collect();
+    Python::initialize();
+    let layouts = Python::attach(|py| {
+        material_assemble(
+            py,
+            (0..2 * sides).collect(),
+            positions,
+            pieces,
+            vec![vec![0, 1]],
+        )
+    })
+    .unwrap();
     assert_eq!(layouts.len(), 1);
     let (points, faces, labels) = &layouts[0];
     assert_eq!(&points[..16], &source.0);

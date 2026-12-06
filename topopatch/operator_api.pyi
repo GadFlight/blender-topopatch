@@ -65,7 +65,7 @@ class _TopopatchExact(OperatorFunction, Protocol):
     def __call__(self, context: ExecutionContext = ..., undo: int = ..., /, *,
                  density: float = ..., relax_interior: bool = ..., allowances: str = ..., time_limit: float = ...,
                  surrounding_layers: int = ..., goal_shape: Literal['FLAT', 'ORIGINAL', 'DOME'] = ...,
-                 allow_partial_projection: bool = ...,
+                 allow_ignore_symmetry: bool = ..., allow_partial_projection: bool = ...,
                  coarse_spacing: int = ..., allow_tris: bool = ...,
                  interior: Literal['CIRCULARIZE', 'SMOOTH', 'ADAPTIVE', 'DENSITY', 'INSET_DENSITY', 'CONCENTRIC',
                                    'CONCENTRIC_GRID'] = ...) -> OperatorResult: ...

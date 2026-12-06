@@ -228,6 +228,69 @@ pub(super) fn material_sections(
         || full_area / (spacing as f64 * perimeter(&outer) / n as f64).powi(2),
         |d| d * ids.len() as f64,
     );
+    let core = (n / 4) * (n / 2 - n / 4);
+    let separation = 1e-5 * perimeter(&outer);
+    let separated = outer
+        .iter()
+        .any(|&p| f64::from(dot(sub(p, center), normal)).abs() > separation);
+    if n == m && (separated || factor.is_some()) && core + n <= 65536 && target <= 65536. {
+        let mut order = Vec::new();
+        let mut best = f64::INFINITY;
+        let start = (0..n)
+            .min_by(|&i, &j| {
+                length(outer[0], inner_pts[i]).total_cmp(&length(outer[0], inner_pts[j]))
+            })
+            .unwrap();
+        for reverse in [false, true] {
+            budget.check()?;
+            let row: Vec<_> = (0..n)
+                .map(|i| (start + if reverse { n - i } else { i }) % n)
+                .collect();
+            let cost: f64 = row
+                .iter()
+                .enumerate()
+                .map(|(i, &j)| length(outer[i], inner_pts[j]).powi(2))
+                .sum();
+            if cost < best {
+                best = cost;
+                order = row;
+            }
+        }
+        let layers = ((target - core as f64) / n as f64)
+            .round_ties_even()
+            .max(1.) as usize;
+        let mut pts = outer.clone();
+        let mut faces = Vec::new();
+        for k in 1..=layers {
+            budget.check()?;
+            for (i, &j) in order.iter().enumerate() {
+                pts.push(if k == layers {
+                    inner_pts[j]
+                } else {
+                    band_tree
+                        .nearest(
+                            mix(outer[i], inner_pts[j], k as f64 / layers as f64),
+                            budget,
+                        )?
+                        .0
+                });
+            }
+            for i in 0..n {
+                let a = (k - 1) * n + i;
+                let b = (k - 1) * n + (i + 1) % n;
+                faces.push(vec![a, b, b + n, a + n]);
+            }
+        }
+        let seam: Vec<_> = (layers * n..(layers + 1) * n).collect();
+        let mut labels = vec![slots[side[0]]; faces.len()];
+        cap(&seam, n / 4, &mut pts, &mut faces, None, |_, _| Ok(()))?;
+        labels.resize(faces.len(), slots[end[0]]);
+        if let Some(result) = verify(
+            n, pts, faces, labels, masks, axes, relax, &seam, full_area, &full, budget,
+        )? {
+            return Ok(Some(result));
+        }
+    }
     let mut caps = BTreeMap::new();
     for fraction in [0.5, 0.3, 0.7] {
         let mut base = initial.clone();

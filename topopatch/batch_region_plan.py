@@ -18,7 +18,7 @@ from .attributes import Donor
 from .patch_application import Region
 from .adaptive_topology import Patch, Point, Outside
 from .candidate_symmetry import invariant, reflection_maps
-from .geometry_core import PatchProblem, area as polygon_area, check_deadline, remaining_seconds
+from .geometry_core import PatchProblem, check_deadline, remaining_seconds
 from .batch_arrays import Floats, Integers
 from .symmetry import MIRROR_DISTANCE
 from .symmetry import SymmetryMismatch
@@ -84,7 +84,6 @@ class Request:
     # instead of with surface rows: the disk chart of a surface that wraps, otherwise the
     # working plane. Both rank layouts by their physical cells on the source faces.
     planned: bool = False
-    source_refinement: Literal['face_insets'] | None = None
     # The remaining fields are read only by `batch_rebuild`: surroundings and recovery.
     surrounding_layers: int = 0
     relax_boundary: bool = False
@@ -513,27 +512,18 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
         inset=(True,0,finish_relax,allow_tris)
     row_options: RowOptions | None = None
     fitted: tuple[Patch,tuple[int,...] | None] | None = None
-    if request.source_refinement is not None:
-        if status.density_factor is None or goal!='ORIGINAL':
-            raise geometry.CircleRetry('Source refinement needs an Original Surface Density request.')
-        prepared = data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()}) if positions else data
-        refine = batch_surface_rows.face_insets
-        fitted = refine(
-            prepared,ring,faces,status.density_search_target(status.density_factor),
-            masks,seam_axes,finish_relax,deadline),None
     inset_loops: int | None = None
     density_wanted: float | None = None
     if request.odd_density(status,len(ring)) and faces and not mixed and not planned:
         assert status.density_factor is not None
         density_wanted=len(faces)*status.density_search_target(status.density_factor)
     if (goal=='ORIGINAL' and mode=='ADAPTIVE' and guide is None and faces and not planned
-            and len(ring)%2==0 and capture is not None and not protected
-            and request.source_refinement is None):
+            and len(ring)%2==0 and capture is not None and not protected):
         slots=request.material_slots
         labels=() if slots is None else tuple(slots.item(f) for f in sorted(faces))
         factor=None if status.density_factor is None else status.density_search_target(status.density_factor)
         row_options=RowOptions(labels,factor,
-                     max(1,status.coarse_spacing),
+                     1 if status.coarse_auto else max(1,status.coarse_spacing),
                      finish_relax or status.relax_surface is not None)
     if mode=='RELAX' and guide is None and faces and goal=='ORIGINAL':
         context=data.native_regions(deadline)
@@ -585,7 +575,7 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
         data.index()
         boundary = {v: placed(data, v, positions).copy() for v in ring}
         try:
-            if (inset or request.source_refinement is not None) and all(
+            if inset and all(
                     data.source.flags['.select_poly'].item(f) if selected is None else f in selected
                     for f in faces):
                 center, normal = Vector(), Vector()
@@ -822,20 +812,6 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
             result.coordinates = {rows[i]: (p.x, p.y, p.z) for i, p in projected.items()}
             return result
         density = None
-        if (status.density_factor is not None and
-                (owned.all_quads() if owned is not None else
-                 all(len(data.corners(f)) == 4 for f in faces))):
-            if owned is not None:
-                density = owned.density_source({v:(p.x,p.y,p.z) for v,p in flat.items()},
-                                               remaining_seconds(deadline))
-            else:
-                rows = list(ring)+sorted(interior)
-                indices = {v: i for i, v in enumerate(rows)}
-                density = Patch(len(ring), tuple(
-                    (p.x, p.y, p.z) for v in rows
-                    for p in (flat[v] if v in flat else placed(data, v, positions),)),
-                    tuple(tuple(indices[v] for v in integer_list(data.corners(f)))
-                          for f in sorted(faces)))
         graph_positions = {v:(p.x,p.y,p.z) for v,p in (positions|flat).items()}
         graph = (adaptive_input.Graph.from_disk(owned,graph_positions,deadline) if owned is not None
                  else adaptive_input.Graph.from_data(data,ring,deadline).prepared(
@@ -856,10 +832,7 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
                                 coordinates.keys),
             accept=None if coordinates is None else
             lambda patch: coordinates.valid(patch, deadline),
-            owned_accept=coordinates is not None and coordinates.chart is not None,
-            low_quad_count=mode=='CONCENTRIC_GRID' and 0 < len(faces) <= len(ring)
-                and (owned.all_quads() if owned is not None else
-                     all(len(data.corners(f)) == 4 for f in faces)))
+            owned_accept=coordinates is not None and coordinates.chart is not None)
         if isinstance(constructed.layout, Patch):
             result.layout = constructed.layout
         result.relaxed = (None if constructed.relaxed is None else
@@ -913,53 +886,17 @@ def plan_material(data: MeshData, ring: tuple[int,...], faces: set[int], request
     density = status.density_factor
     scan = status.density_scan
     joint_relax = finish_relax and mode in ('ADAPTIVE','GRID') and density is None
-    total_area: float | None = None
-    def area(members: set[int], stop: float | None) -> float:
-        result = 0.
-        for f in sorted(members):
-            geometry.check_deadline(stop,'measuring material areas')
-            result += polygon_area([data.point(v) for v in integer_list(data.corners(f))])
-        return result
+    spacing = status.coarse_spacing
     def build_material_part(border: tuple[int,...], members: set[int], stop: float | None,
                             part_masks: tuple[int,...],whole: bool = False,
                             multiring: bool = False) -> Patch:
         part = replace(request,material_slots=None,finish_relax=finish_relax and not joint_relax)
         wanted = None if density is None else len(members)*status.density_search_target(density)
-        if multiring and wanted is not None:
-            nonlocal total_area
-            if total_area is None:
-                total_area = area(faces,stop)
-            if total_area>0.:
-                wanted *= area(members,stop)*len(faces)/(total_area*len(members))
-        def connected(current: Patch | None) -> Patch | None:
-            if wanted is None or (not multiring and (whole or not status.inset_density
-                    or scan or wanted<=len(members))):
-                return None
-            miss = abs(len(members)-wanted) if current is None else abs(len(current.faces)-wanted)
-            if miss<=.5 or any(len(data.corners(f)) not in ((3,4) if allow_tris else (4,))
-                               for f in members):
-                return None
-            now = monotonic()
-            cutoff = stop if stop is None or multiring else now+max(0.,stop-now)*.25
-            try:
-                rows = batch_surface_rows.refine_source_rows(data,border,members,[],part_masks,
-                    status.seam_axes,part.finish_relax,wanted,cutoff)
-                if rows is not None and abs(len(rows[0].faces)-wanted)<miss and (
-                        multiring or source_repair.layout_clear(data,border,members,rows[0],cutoff)):
-                    return rows[0]
-            except geometry.CalculationLimit:
-                if multiring:
-                    raise
-                # The layout kept without these rows is a time-limited result.
-                domain_report.limited = True
-            return None
         if multiring:
-            rows = connected(None)
-            if rows is None:
-                raise geometry.CircleRetry('No connected rows fit the material region.')
-            return rows
+            raise geometry.CircleRetry('Material region has multiple borders.')
         def fit(planned: bool) -> tuple[Region,ProjectionStatus]:
             state = status.snapshot()
+            state.coarse_spacing = spacing
             state.coarse_used.clear()
             # A reduction trial settles the count only after the pieces join.
             reductions = wanted is not None and wanted<len(members)
@@ -977,15 +914,11 @@ def plan_material(data: MeshData, ring: tuple[int,...], faces: set[int], request
             else:
                 record,substatus = fit(False)
         except geometry.CircleRetry:
-            if (rows:=connected(None)) is not None:
-                return rows
             raise
         try:
             built = record.relaxed or record.layout
             assert built is not None
             domain_report.limited |= substatus.search_limited
-            if (rows:=connected(built)) is not None:
-                return rows
             if substatus.coarse_used:
                 levels[-1 if whole else min(members)] = tuple(substatus.coarse_used)
             return built
@@ -1000,14 +933,25 @@ def plan_material(data: MeshData, ring: tuple[int,...], faces: set[int], request
             owned,ring,labels,masks,request.material_maps,selected,status,
             finish_relax and not joint_relax,joint_relax,allow_tris,density,scan,deadline)
     else:
-        result.layout,result.materials,used,limited = material_plan.joined(data,ring,ordered,labels,
-            lambda border,members,part_masks,multiring: build_material_part(
-                border,members,deadline,part_masks,multiring=multiring),deadline,
-            whole=(lambda stop:build_material_part(ring,faces,stop,masks,True)) if mode in ('ADAPTIVE','GRID') else None,
-            allow_tris=allow_tris or mode=="CONCENTRIC",masks=masks,maps=request.material_maps,
-            density=density,scan=scan,relax=joint_relax,axes=status.seam_axes,
-            require_all=mode in ("CONCENTRIC","CONCENTRIC_GRID"),
-            publish_fill=mode=='ADAPTIVE' and density is None)
+        def join() -> material_plan.Joined:
+            return material_plan.joined(data,ring,ordered,labels,
+                lambda border,members,part_masks,multiring: build_material_part(
+                    border,members,deadline,part_masks,multiring=multiring),deadline,
+                whole=(lambda stop:build_material_part(ring,faces,stop,masks,True)) if mode in ('ADAPTIVE','GRID') else None,
+                allow_tris=allow_tris or mode=="CONCENTRIC",masks=masks,maps=request.material_maps,
+                density=density,scan=scan,relax=joint_relax,
+                require_all=mode in ("CONCENTRIC","CONCENTRIC_GRID"))
+        try:
+            result.layout,result.materials,used,limited = join()
+        except geometry.CircleRetry as initial:
+            if mode!='ADAPTIVE' or density is not None or status.coarse_auto:
+                raise
+            spacing += 1
+            levels.clear()
+            try:
+                result.layout,result.materials,used,limited = join()
+            except geometry.CircleRetry:
+                raise initial from None
         fitted_levels = tuple(level for key in used for level in levels.get(key,()))
         replaced = bool(used)
         first_level = next(iter(levels.values()))[0] if levels else None
@@ -1090,8 +1034,7 @@ def construct_disk(owned: NativeDiskInput, data: MeshData, result: Region, reque
             status.candidate_projection=None
         status.surface_spacing=guide is not None
     fixed=protected or set()
-    density=(owned.construction_density(goal_owner,fixed,remaining_seconds(deadline))
-             if status.density_factor is not None and owned.all_quads() else None)
+    density=None
     graph=adaptive_input.Graph.constructed(owned,goal_owner,fixed,deadline)
     metric=(None if coordinates is None or coordinates.metric is None else
             grid_quality.Metric(coordinates.metric,coordinates.chart,strength,None))
@@ -1108,9 +1051,7 @@ def construct_disk(owned: NativeDiskInput, data: MeshData, result: Region, reque
         rate=None if rate is None else lambda patch:rate(patch,deadline),
         accept=None if coordinates is None else lambda patch:coordinates.valid(patch,deadline),
         owned_accept=coordinates is not None and coordinates.chart is not None,
-        completion=completion,fallback_boundary=lambda:tuple((p[0],p[1],p[2]) for p in owned.boundary()),
-        low_quad_count=mode=='CONCENTRIC_GRID' and 0 < len(result.faces) <= len(border_ids)
-            and owned.all_quads())
+        completion=completion,fallback_boundary=lambda:tuple((p[0],p[1],p[2]) for p in owned.boundary()))
     result.layout=exported(constructed.layout,len(result.ring))
     result.relaxed=None if constructed.relaxed is None else exported(constructed.relaxed,len(result.ring))
     if coordinates is not None:
@@ -1433,8 +1374,7 @@ def construct(graph: adaptive_input.Graph, source_border: tuple[int, ...], sourc
               metric: grid_quality.Metric | None = None,
               rate: batch_construction.Rate | None = None,
               owned_accept: bool = False, completion: NativeGoalProjection | None = None,
-              fallback_boundary: Callable[[],tuple[Point,...]] | None = None,
-              low_quad_count: bool = False) -> Construction:
+              fallback_boundary: Callable[[],tuple[Point,...]] | None = None) -> Construction:
     """Choose and finish a replacement from acquired geometry, including virtual source phases."""
     assert mode != 'RELAX'
     completed_projection: ProjectedCandidate | None = None
@@ -1465,6 +1405,8 @@ def construct(graph: adaptive_input.Graph, source_border: tuple[int, ...], sourc
         if mode == 'ADAPTIVE':
             if status.density_factor is not None:
                 rim = grid_quality.Rim.from_graph(graph, count, metric)
+                if density_source is None:
+                    density_source=density_layout.lattice_fill(rim.points,normal,deadline)
                 chosen = density_layout.search_owned(rim, grid_quality.graph_hints(graph, tuple(range(count)), deadline),
                                                      normal, source_faces, status.density_search_target(status.density_factor),
                                                      deadline, status, masks, source=density_source)
@@ -1527,7 +1469,6 @@ def construct(graph: adaptive_input.Graph, source_border: tuple[int, ...], sourc
                     None if metric is None else metric.chart,
                     1. if metric is None else metric.strength,deadline,working_seam)
             if (mode == 'CONCENTRIC_GRID' and (count%2==0 or allow_tris) and using_native()
-                    and not (count%2==0 and low_quad_count)
                     and (metric is None or metric.chart is not None)
                     and (unscreened or owned_accept
                          and metric is not None and metric.chart is not None)):
@@ -1552,7 +1493,6 @@ def construct(graph: adaptive_input.Graph, source_border: tuple[int, ...], sourc
                     graph, tuple(range(count)), normal, mode, deadline,
                     allow_tris=allow_tris, masks=masks, accept=accept, metric=metric, rate=rate,
                     grid_exhausted=mode == 'GRID' and supported,
-                    reference=source_faces if low_quad_count else None,
                     auto_grid_rings_exhausted=mode=='CONCENTRIC_GRID' and supported)
             status.alternate_layout |= alternate
         if isinstance(chosen,Patch) and chosen.owner is not None:

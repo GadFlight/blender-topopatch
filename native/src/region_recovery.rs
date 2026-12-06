@@ -73,7 +73,6 @@ pub(crate) struct RecoverySearch {
     faces: BTreeSet<usize>,
     constraints: crate::source_constraints::SourceConstraints,
     original: BTreeSet<usize>,
-    original_regions: Vec<(Vec<usize>, BTreeSet<usize>)>,
     common: BTreeSet<usize>,
     variants: BorderRecoveries,
     odd: bool,
@@ -420,85 +419,6 @@ impl RecoverySearch {
         }
         Ok(None)
     }
-    /// The selected faces as the request's relaxation would leave them.
-    fn relaxed_source(
-        &self,
-        py: Python<'_>,
-        options: &crate::disk_input::recovery::Options,
-    ) -> PyResult<Bar> {
-        let faces: Vec<_> = self.original.iter().copied().collect();
-        let mut bar: Bar = (Vec::new(), 0, 0, false, 0, false);
-        if options.relax {
-            let relaxed = crate::region_relax::run(
-                &self.context,
-                py,
-                self.original_regions.clone(),
-                Vec::new(),
-                self.constraints.maps.clone(),
-                true,
-                "ORIGINAL",
-                None,
-                self.budget.remaining(),
-            )?;
-            bar = (
-                relaxed.coordinates,
-                relaxed.missed,
-                relaxed.outside,
-                relaxed.started,
-                relaxed.conformed,
-                false,
-            );
-        }
-        if options.layers > 0 || options.move_boundary {
-            let rim: Vec<_> = self
-                .original_regions
-                .iter()
-                .flat_map(|(r, _)| r.iter().copied())
-                .collect();
-            let moved = report(
-                py,
-                py.detach(|| {
-                    crate::disk_input::recovery::relaxed_surroundings(
-                        &self.context,
-                        &rim,
-                        &faces,
-                        &bar.0,
-                        self.constraints.maps.clone(),
-                        options.layers,
-                        options.move_boundary,
-                        options.tangent.unwrap_or(true),
-                        &self.budget,
-                    )
-                }),
-            )?;
-            let mut positions: HashMap<_, _> = bar.0.drain(..).collect();
-            positions.extend(moved);
-            bar.0 = positions.into_iter().collect();
-        }
-        if !self.constraints.maps.is_empty() && !bar.0.is_empty() {
-            report(
-                py,
-                py.detach(|| -> Result<(), Problem> {
-                    let posed = self
-                        .context
-                        .with_mesh(&self.context.mesh.updated(&bar.0)?)?;
-                    if !super::quality::mirrored_source(
-                        &posed,
-                        &self.original,
-                        &self.constraints.maps,
-                        &options.axes,
-                        &self.budget,
-                    )? {
-                        return Err(Problem::message(
-                            "The relaxed source does not keep the enabled symmetry.",
-                        ));
-                    }
-                    Ok(())
-                }),
-            )?;
-        }
-        Ok(bar)
-    }
     /// The selected border after one adjacent face made its odd rim even.
     fn adapted_border(&self) -> Result<Candidate, Problem> {
         let (ring, faces) = self.constraints.adapt(
@@ -559,8 +479,7 @@ impl RecoverySearch {
             .collect();
         let mut common = original_faces.clone();
         let mut footprints = BTreeSet::new();
-        let mut original_regions = Vec::new();
-        for (ring, faces, _, _) in resolved {
+        for (_, faces, _, _) in resolved {
             if !footprints.insert(faces.clone()) {
                 continue;
             }
@@ -573,7 +492,6 @@ impl RecoverySearch {
                 )?[0]
                     .iter(),
             );
-            original_regions.push((ring, faces.into_iter().collect()));
         }
         let variants = BorderRecoveries::new(
             &ctx.mesh.topology,
@@ -591,7 +509,6 @@ impl RecoverySearch {
                 ctx, maps, &budget,
             )?,
             original: original_faces,
-            original_regions,
             common,
             variants,
             odd,
@@ -633,14 +550,7 @@ fn trial_quality(
     common: &BTreeSet<usize>,
     context: &RegionContext,
     seconds: Option<f64>,
-    fingerprint: bool,
-) -> Result<
-    (
-        crate::result_quality::Quality,
-        crate::disk_input::recovery::GeometryKey,
-    ),
-    Problem,
-> {
+) -> Result<crate::result_quality::Quality, Problem> {
     let origin = context.origin.as_ref().ok_or(Error::Invalid(
         "Recovery trial has no source correspondence",
     ))?;
@@ -654,34 +564,7 @@ fn trial_quality(
         .filter_map(|&f| (origin.faces[f] >= 0).then_some(origin.faces[f] as usize))
         .collect();
     scored.extend(origin.created.iter().flatten().map(|&f| f as usize));
-    let quality = super::quality::measure(context, scored.iter().copied().collect(), seconds)?;
-    // Only the source comparison needs to detect geometrically identical layouts.
-    let key = if fingerprint {
-        geometry_key(context, scored.into_iter())
-    } else {
-        Default::default()
-    };
-    Ok((quality, key))
-}
-
-/// Faces as corner coordinates rotated to start at their smallest, so equal geometry
-/// compares equal whatever the vertex numbering.
-fn geometry_key(
-    context: &RegionContext,
-    faces: impl Iterator<Item = usize>,
-) -> crate::disk_input::recovery::GeometryKey {
-    faces
-        .map(|face| {
-            let mut corners: Vec<[u32; 3]> = context
-                .corners(face)
-                .iter()
-                .map(|&v| context.point(v as usize).map(|x| (x + 0.).to_bits()))
-                .collect();
-            let first = (0..corners.len()).min_by_key(|&i| corners[i]).unwrap_or(0);
-            corners.rotate_left(first);
-            corners
-        })
-        .collect()
+    super::quality::measure(context, scored.into_iter().collect(), seconds)
 }
 
 fn accept(
@@ -785,9 +668,10 @@ impl RecoverySearch {
         // Every family each disk tried, with the face count of the ones that fitted.
         let mut tried = Vec::new();
         // Distinct layouts compared with the selected source, and whether it was retained.
-        let mut comparison = None;
+        let _ = compare_source; // Accepted for compatibility with older operator callers.
+        let comparison = None;
         // The relaxed source a comparison measures against, computed when first needed.
-        let mut bar: Option<Bar> = None;
+        let bar: Option<Bar> = None;
         self.variants.short_rims = true;
         self.selected_first = selected_first;
         self.changes = changes;
@@ -877,148 +761,35 @@ impl RecoverySearch {
                     finished
                 })
             } else if contested && !options.odd_density(&options.goal, ring.len()) {
-                use crate::disk_input::recovery::{Compared, Finished, contest, source_comparison};
+                use crate::disk_input::recovery::{Finished, contest};
                 let (source, common) = (&self.context, &self.common);
                 // Each trial is measured as the border search measures its winner.
-                let measure = |trial: &Finished, fingerprint| {
+                let mut measure = |trial: &Finished| {
                     report(
                         py,
                         py.detach(|| {
                             if trial.moved.is_empty() {
-                                return trial_quality(
-                                    source,
-                                    common,
-                                    &trial.phase,
-                                    None,
-                                    fingerprint,
-                                );
+                                return trial_quality(source, common, &trial.phase, None);
                             }
                             let moved = trial
                                 .phase
                                 .with_mesh(&trial.phase.mesh.updated(&trial.moved)?)?;
-                            trial_quality(source, common, &moved, None, fingerprint)
+                            trial_quality(source, common, &moved, None)
                         }),
                     )
                 };
-                // A valid all-quad source is the bar an Auto or 1x replacement must beat.
-                let before = rim.0.as_ref().map_or(source, |((ctx, ..), _)| ctx);
-                let eligible = compare_source
-                    && report(
-                        py,
-                        py.detach(|| -> Result<bool, Problem> {
-                            let maps = &self.constraints.maps;
-                            if maps.is_empty() {
-                                super::quality::eligible_quads(
-                                    before,
-                                    faces.clone(),
-                                    true,
-                                    &trial_budget,
-                                )
-                            } else {
-                                Ok(unchanged
-                                    && self
-                                        .faces
-                                        .iter()
-                                        .all(|&f| source.flags.selected_faces[f] != 0)
-                                    && super::quality::mirrored_source(
-                                        source,
-                                        &self.original,
-                                        maps,
-                                        &options.axes,
-                                        &trial_budget,
-                                    )?
-                                    && super::quality::eligible_quads(
-                                        source,
-                                        self.original.iter().copied().collect(),
-                                        false,
-                                        &trial_budget,
-                                    )?)
-                            }
-                        }),
-                    )?;
-                if eligible
-                    && bar.is_none()
-                    && (options.relax || options.layers > 0 || options.move_boundary)
-                {
-                    // A refused relaxation leaves the selected source as the bar.
-                    bar = Some(match self.relaxed_source(py, &options) {
-                        Ok(relaxed) => relaxed,
-                        Err(e)
-                            if e.is_instance_of::<crate::errors::SolveError>(py)
-                                || e.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) =>
-                        {
-                            (Vec::new(), 0, 0, false, 0, true)
-                        }
-                        Err(e) => return Err(e),
-                    });
-                }
-                let baseline: &[(usize, crate::Point)] = bar.as_ref().map_or(&[], |b| &b.0);
-                let baseline = if eligible {
-                    report(
-                        py,
-                        py.detach(|| -> Result<_, Problem> {
-                            let rows: Vec<_> = common.iter().copied().collect();
-                            // With Relax Interior, surroundings or Relax Boundary the bar is
-                            // the source as those would leave it, not as selected.
-                            let relaxed;
-                            let source = if baseline.is_empty() {
-                                before
-                            } else {
-                                relaxed = before.with_mesh(&before.mesh.updated(baseline)?)?;
-                                &relaxed
-                            };
-                            let cost = super::quality::measure(source, rows.clone(), None)?.cost();
-                            Ok(cost
-                                .is_finite()
-                                .then(|| (cost, geometry_key(source, rows.into_iter()))))
-                        }),
-                    )?
-                } else {
-                    None
-                };
-                if let Some(baseline) = baseline {
-                    match source_comparison(
-                        &disk,
-                        py,
-                        &images,
-                        &self.constraints.maps,
-                        &options,
-                        baseline,
-                        &mut |trial| measure(trial, true),
-                        &mut tried,
-                        &trial_budget,
-                    ) {
-                        Ok(Compared::Filled(finished, count)) => {
-                            comparison = Some((count, false, original));
-                            Ok(*finished)
-                        }
-                        Ok(Compared::Retained(count, cut)) => {
-                            // A changed border whose own faces already serve is no change.
-                            if !unchanged {
-                                continue;
-                            }
-                            comparison = Some((count, true, original));
-                            limited |= cut;
-                            break;
-                        }
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    let mut score =
-                        |trial: &Finished| measure(trial, false).map(|(quality, _)| quality);
-                    contest(
-                        &disk,
-                        py,
-                        &images,
-                        &self.constraints.maps,
-                        &options,
-                        density_area,
-                        &mut score,
-                        &mut tried,
-                        &trial_budget,
-                    )
-                    .map(|(finished, _)| finished)
-                }
+                contest(
+                    &disk,
+                    py,
+                    &images,
+                    &self.constraints.maps,
+                    &options,
+                    density_area,
+                    &mut measure,
+                    &mut tried,
+                    &trial_budget,
+                )
+                .map(|(finished, _)| finished)
             } else {
                 crate::disk_input::recovery::finish(
                     disk,
@@ -1232,7 +1003,6 @@ impl RecoverySearch {
                     Family::Plane => "plane",
                     Family::Developed => "developed",
                     Family::Planned => "planned",
-                    Family::FaceInsets => "face_insets",
                 };
                 (name, faces)
             })
@@ -1257,8 +1027,7 @@ impl RecoverySearch {
         report(
             py,
             py.detach(|| {
-                let quality =
-                    trial_quality(&self.context, &self.common, context, seconds, false)?.0;
+                let quality = trial_quality(&self.context, &self.common, context, seconds)?;
                 let accepted = accept(&mut self.incumbent, quality, density);
                 Ok((quality.rows(), accepted))
             }),

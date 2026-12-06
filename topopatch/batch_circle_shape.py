@@ -124,8 +124,7 @@ def plan(data: MeshData, patch: ExactPatch, goal_shape: GoalShape,
                             projection=None if reflecting is None else reflecting.capture,
                             source_orbit=None if reflecting is None else reflecting.orbit,
                             source_constraints=reflecting)
-    result = repair.plan(planner, tuple(ring), tuple(patch.face_indices), shaped, normal, deadline,
-                         mirrored=constraints is not None)
+    result = repair.plan(planner, tuple(ring), tuple(patch.face_indices), shaped, normal, deadline)
     if not repair.valid_surface(planner, result.positions, list(patch.face_indices), deadline):
         raise geometry.CircleRetry('The attempted surface made part of a face turn backward '
             + 'relative to the rest of that face, or gave it zero area.'

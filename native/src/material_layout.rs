@@ -386,6 +386,7 @@ pub(crate) fn admitted_layout(
                 && (!check_exterior
                     || exterior.map_or(Ok(true), |e| e.clear(&points, &g.1, budget))?))
         };
+        let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
         let mut longest_trial = 0.0_f64;
         let mut ranking_limited = false;
         let mut ordered = Vec::with_capacity(layouts.len());
@@ -443,13 +444,20 @@ pub(crate) fn admitted_layout(
                 if let Some(exterior) = exterior
                     && !exterior.join(&mut g.0, &mut g.1, &labels, &masks, &maps, &budget)?
                 {
+                    if trace {
+                        eprintln!("material layout {i} refused at the exterior");
+                    }
                     return Ok(None);
                 }
                 let cost = score(&g, &budget)?;
                 let rank = (error, cost);
-                if best.as_ref().is_some_and(|(old, _, _, _, _)| rank >= *old)
-                    || !valid(&g, false, &budget)?
-                {
+                if best.as_ref().is_some_and(|(old, _, _, _, _)| rank >= *old) {
+                    return Ok(None);
+                }
+                if !valid(&g, false, &budget)? {
+                    if trace {
+                        eprintln!("material layout {i} refused after joining");
+                    }
                     return Ok(None);
                 }
                 Ok(Some((rank, maps)))

@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 from .surface import ProjectionStatus
 from . import recovery_mesh
 if TYPE_CHECKING:
+    from .batch_data import MeshData
     from .publication import Publication
 
 @dataclass
@@ -15,6 +16,7 @@ class BasePatch:
     status: ProjectionStatus
     tangent_surroundings: bool = True
     publication: 'Publication | None' = None
+    repaired_source: 'MeshData | None' = None
 
     @property
     def mesh(self) -> recovery_mesh.MeshState:
@@ -27,9 +29,10 @@ class BasePatch:
     def copy(self) -> 'BasePatch':
         return BasePatch(None if self.captured is None else self.captured.clone(), self.faces, self.count,
                          self.status.snapshot(), self.tangent_surroundings,
-                         None if self.publication is None else self.publication.clone())
+                         None if self.publication is None else self.publication.clone(),self.repaired_source)
 
     def free(self) -> None:
+        self.repaired_source=None
         if self.captured is not None:
             self.captured.free()
             self.captured=None

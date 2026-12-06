@@ -943,57 +943,6 @@ impl DiskInput {
         }
         self.graph(py, self.construction_positions(goal, &protected), seconds)
     }
-    #[pyo3(signature=(goal,protected,seconds))]
-    fn construction_density(
-        &self,
-        goal: Option<&DiskGoal>,
-        protected: HashSet<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<Expanded> {
-        if protected
-            .iter()
-            .any(|&v| v >= self.source.flags.hidden_vertices.len())
-        {
-            return Err(Error::Invalid("Invalid protected source rows").into());
-        }
-        self.density_source(self.construction_positions(goal, &protected), seconds)
-    }
-    fn density_source(
-        &self,
-        mut flat: HashMap<i64, (f64, f64, f64)>,
-        seconds: Option<f64>,
-    ) -> PyResult<Expanded> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid Density source budget").into());
-        }
-        let budget = Budget::start(seconds);
-        budget.check()?;
-        if let Some(chart) = &self.chart {
-            flat.extend(chart.working_positions());
-        }
-        let rows: Vec<_> = self.ring.iter().chain(&self.interior).copied().collect();
-        let indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-        let points = rows
-            .iter()
-            .map(|&v| {
-                flat.get(&(v as i64))
-                    .map(|&(x, y, z)| [x as f32, y as f32, z as f32])
-                    .unwrap_or_else(|| self.source.point(v))
-            })
-            .collect();
-        let faces = self
-            .faces
-            .iter()
-            .map(|&f| {
-                self.source
-                    .corners(f)
-                    .iter()
-                    .map(|&v| indices[&(v as usize)])
-                    .collect()
-            })
-            .collect();
-        Ok(Expanded::mapped(self.ring.len(), points, faces))
-    }
     #[pyo3(signature=(surface,dome,masks,protected,seconds))]
     fn relax(
         &self,
@@ -1042,8 +991,7 @@ impl DiskInput {
     fn fitted_loops(&self) -> Option<usize> {
         self.fitted_loops
     }
-    /// Diagnostic entry to the source-quad step-down. Production reaches it only after
-    /// every ring layout was refused, which few inputs do.
+    /// Diagnostic comparison for the historical source-quad step-down experiment.
     #[allow(clippy::too_many_arguments)]
     fn step_down_rows(
         &self,

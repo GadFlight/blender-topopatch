@@ -297,7 +297,7 @@ impl RepairPlan {
         .map_err(Into::into)
     }
 
-    fn repair(&mut self, py: Python<'_>, seconds: Option<f64>) -> PyResult<bool> {
+    fn repair(&mut self, py: Python<'_>, intrinsic: bool, seconds: Option<f64>) -> PyResult<bool> {
         if !crate::budget::valid_seconds(seconds) {
             return Err(Error::Invalid("Invalid retained repair budget").into());
         }
@@ -326,6 +326,7 @@ impl RepairPlan {
                         tolerance: reflection.tolerance,
                         boundary: boundary.as_deref(),
                     }),
+                    intrinsic,
                     seconds,
                 )?;
                 self.projection_failure = failure.map(|(code, rows, distance)| {
@@ -339,14 +340,17 @@ impl RepairPlan {
                 });
                 valid
             } else {
-                repair::run_owned(
+                repair::run_projected(
                     &self.region,
                     &rows,
                     &mut trial.positions,
                     &trial.active,
                     &trial.fixed,
+                    None,
+                    intrinsic,
                     seconds,
                 )?
+                .0
             };
             if valid {
                 trial.worst = worst_stretch(&trial.positions, &trial.fixed, &trial.edges);
@@ -616,7 +620,10 @@ impl RepairPlan {
             let mut reason = "stalled";
             if !stretch_exceeded {
                 let failed = self.failure(py, budget.remaining())?;
-                let repaired = !failed || self.repair(py, budget.remaining())?;
+                let intrinsic = validation == "INTRINSIC";
+                let needs_repair =
+                    failed || (intrinsic && !self.valid(py, false, true, budget.remaining())?);
+                let repaired = !needs_repair || self.repair(py, intrinsic, budget.remaining())?;
                 if self.projection_failure.is_some() {
                     return Ok((layers, worst, "projection", Vec::new()));
                 }

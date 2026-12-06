@@ -55,44 +55,6 @@ fn worker_budgets_observe_coordinator_stop() {
 }
 
 #[test]
-fn preferred_work_cancels_an_unneeded_alternative_and_yields_to_a_replacement() {
-    use crate::budget::{Budget, prefer, with_refinement};
-    let spin = |budget: &Budget| {
-        let started = std::time::Instant::now();
-        while !budget.expired() {
-            assert!(started.elapsed().as_secs() < 5, "search did not stop");
-            std::thread::yield_now();
-        }
-    };
-    // A sufficient preferred result ends the alternative it no longer needs.
-    let (preferred, alternative) = prefer(
-        &Budget::start(None),
-        |_| 1,
-        |_| false,
-        |budget| {
-            spin(budget);
-            2
-        },
-        |_| false,
-    );
-    assert_eq!((preferred, alternative), (1, None));
-    // Under first-valid refinement, a replacing alternative ends the preferred work.
-    let (preferred, alternative) = with_refinement((None, true), || {
-        prefer(
-            &Budget::start(None),
-            |budget| {
-                spin(budget);
-                1
-            },
-            |_| true,
-            |_| 2,
-            |_| true,
-        )
-    });
-    assert_eq!((preferred, alternative), (1, Some(2)));
-}
-
-#[test]
 fn a_failed_parallel_job_still_joins_its_python_sibling() {
     use crate::budget::{Budget, Job, together};
     use std::sync::atomic::{AtomicBool, Ordering};

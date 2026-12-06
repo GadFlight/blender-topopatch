@@ -22,6 +22,81 @@ pub(crate) use search::run;
 mod prefit_tests;
 type Partition = (usize, usize);
 
+/// Tile an orthogonal unit-step contour using only its boundary coordinates.
+pub(crate) fn lattice_fill(
+    rim: &[Point],
+    normal: Point,
+    budget: &crate::budget::Budget,
+) -> Result<Option<Expanded>, Error> {
+    use crate::vector::{cross, dot, mathutils_normalized, sub};
+    if rim.len() < 4 {
+        return Ok(None);
+    }
+    let u = sub(rim[1], rim[0]);
+    let scale = dot(u, u);
+    if scale <= 0. {
+        return Ok(None);
+    }
+    let v = mathutils_normalized(cross(normal, u)).map(|a| a * scale.sqrt());
+    let point =
+        |x: i32, y: i32| std::array::from_fn(|i| rim[0][i] + u[i] * x as f32 + v[i] * y as f32);
+    let mut keys = Vec::with_capacity(rim.len());
+    let mut ids = BTreeMap::new();
+    for (i, &p) in rim.iter().enumerate() {
+        let d = sub(p, rim[0]);
+        let x = (dot(d, u) / scale).round_ties_even();
+        let y = (dot(d, v) / scale).round_ties_even();
+        if x.abs() > 65536. || y.abs() > 65536. {
+            return Ok(None);
+        }
+        let key = (x as i32, y as i32);
+        let gap = sub(p, point(key.0, key.1));
+        if dot(gap, gap) > scale * 1e-8 || ids.insert(key, i).is_some() {
+            return Ok(None);
+        }
+        keys.push(key);
+    }
+    let mut crossings = BTreeMap::<i32, Vec<i32>>::new();
+    let mut signed = 0i64;
+    for (&(x, y), &(a, b)) in keys.iter().zip(keys.iter().cycle().skip(1)) {
+        if (x - a).abs() + (y - b).abs() != 1 {
+            return Ok(None);
+        }
+        if y != b {
+            crossings.entry(y.min(b)).or_default().push(x);
+        }
+        signed += i64::from(x) * i64::from(b) - i64::from(a) * i64::from(y);
+    }
+    let mut points = rim.to_vec();
+    let mut faces = Vec::new();
+    for (y, mut xs) in crossings {
+        budget.check()?;
+        xs.sort_unstable();
+        if !xs.len().is_multiple_of(2) {
+            return Ok(None);
+        }
+        for pair in xs.as_chunks::<2>().0 {
+            if faces.len() + (pair[1] - pair[0]) as usize > 65536 {
+                return Ok(None);
+            }
+            for x in pair[0]..pair[1] {
+                let mut face = Vec::with_capacity(4);
+                for key in [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)] {
+                    face.push(*ids.entry(key).or_insert_with(|| {
+                        points.push(point(key.0, key.1));
+                        points.len() - 1
+                    }));
+                }
+                if signed < 0 {
+                    face.reverse();
+                }
+                faces.push(face);
+            }
+        }
+    }
+    Ok((!faces.is_empty()).then(|| Expanded::mapped(rim.len(), points, faces)))
+}
+
 /// The quads of a minimum-face fill using only these rim vertices, or None when the rim
 /// is odd, longer than 100 vertices or has no convex subdivision.
 #[pyfunction]

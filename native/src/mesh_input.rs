@@ -442,6 +442,66 @@ impl MeshInput {
 }
 #[pymethods]
 impl MeshInput {
+    fn local_mirror_pairs(
+        &self,
+        py: Python<'_>,
+        mapping: PyBuffer<i32>,
+        candidates: Vec<usize>,
+        seconds: Option<f64>,
+    ) -> PyResult<Vec<usize>> {
+        let mapping = read(py, mapping, 1)?;
+        let n = self.topology.vertices;
+        if mapping.len() != n
+            || candidates
+                .iter()
+                .any(|&v| v >= n || mapping[v] < 0 || mapping[v] as usize >= n)
+        {
+            return Err(Error::Invalid("Invalid local mirror candidates").into());
+        }
+        let budget = crate::budget::Budget::checked(seconds)?;
+        py.detach(|| -> Result<_, Error> {
+            self.prepare_neighborhood(&|| budget.check())?;
+            let star = |v: usize, reflect: bool| {
+                let mapped = |i: i32| if reflect { mapping[i as usize] } else { i };
+                let mut rows = Vec::new();
+                for &e in self.vertex_edge_rows(v) {
+                    let ends = &self.topology.edges[2 * e as usize..][..2];
+                    rows.push(vec![mapped(if ends[0] == v as i32 {
+                        ends[1]
+                    } else {
+                        ends[0]
+                    })]);
+                }
+                for &f in self.vertex_face_rows(v) {
+                    let face = self.topology.face_vertices(f as usize);
+                    let k = face.iter().position(|&i| i == v as i32).unwrap();
+                    rows.push(
+                        (0..face.len())
+                            .map(|i| {
+                                mapped(
+                                    face[(k + if reflect { face.len() - i } else { i })
+                                        % face.len()],
+                                )
+                            })
+                            .collect(),
+                    );
+                }
+                rows.sort_unstable();
+                rows
+            };
+            let mut matches = Vec::new();
+            for v in candidates {
+                budget.check()?;
+                let other = mapping[v] as usize;
+                if mapping[other] == v as i32 && star(v, true) == star(other, false) {
+                    matches.push(v);
+                }
+            }
+            Ok(matches)
+        })
+        .map_err(Into::into)
+    }
+
     fn region_context(
         &self,
         py: Python<'_>,

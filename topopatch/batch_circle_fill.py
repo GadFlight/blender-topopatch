@@ -56,14 +56,12 @@ def project(layout: Patch, guide: SurfaceGuide | DomeGuide | None, strength: flo
 
 
 def repair(planner: adapt.Planner, ring: tuple[int, ...], faces: tuple[int, ...], flat: Patch,
-           shaped: Patch, vertices: tuple[int, ...], deadline: float | None,
-           mirrored: bool) -> adapt.Result:
+           shaped: Patch, vertices: tuple[int, ...], deadline: float | None) -> adapt.Result:
     targets = {v: Vector(point) for v, point in zip(vertices, shaped.points, strict=True)}
     reference = {v: Vector(point) for v, point in zip(vertices, flat.points, strict=True)}
     normal = (Vector(flat.points[1])-Vector(flat.points[0])).cross(
         Vector(flat.points[2])-Vector(flat.points[1])).normalized()
-    return circle_repair.plan(planner, ring, faces, targets, normal, deadline, reference=reference,
-                              mirrored=mirrored)
+    return circle_repair.plan(planner, ring, faces, targets, normal, deadline, reference=reference)
 
 
 def positioned(data: MeshData, positions: dict[int, Vector]) -> MeshData:

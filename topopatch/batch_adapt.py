@@ -276,7 +276,8 @@ class Planner:
         return float(np.max(np.sqrt(changed_squared)/np.maximum(np.sqrt(squared), 1e-30)))
 
     def fix(self, face_ids: list[int], faces: list[repair.Face] | None,
-            positions: dict[int, Vector], fixed: dict[int, Vector], deadline: float | None) -> bool:
+            positions: dict[int, Vector], fixed: dict[int, Vector], deadline: float | None,
+            intrinsic: bool = False) -> bool:
         engine = current_engine() if using_native() else None
         rows: list[int] | None = None
         projector: Projector | None = None
@@ -291,7 +292,7 @@ class Planner:
                          and all(v in self.vertex_rows for v in positions)
                          and all(projector.source_ids[row] in positions
                                  for row in projector.native_rows))
-            if self.projection is None or projected:
+            if not intrinsic and (self.projection is None or projected):
                 moved = [(self.vertex_rows[v], (p.x, p.y, p.z)) for v, p in positions.items()
                          if v in self.vertex_rows]
                 fixed_rows = [self.vertex_rows[v] for v in fixed if v in self.vertex_rows]
@@ -334,7 +335,7 @@ class Planner:
                 current_engine() if using_native() else None, self.native,
                 [self.face_rows[f] for f in face_ids] if self.native is not None else [],
                 {indices[v]: self.vertex_rows[v] for v in rows if v in self.vertex_rows}),
-            projector)
+            projector, intrinsic)
         polygons, folds = state.screening.candidates(records, list(range(len(records))),
                                                      state.positions, state.source, state.fixed)
         result = state.run(polygons, folds, lambda p, n,
@@ -527,8 +528,11 @@ class Planner:
             if not stretch_exceeded:
                 suspect_faces = [f for f in faces if f in suspects]
                 failure = self.failure(suspect_faces,positions,deadline)
-                repaired = failure is None or self.fix(faces,None,positions,fixed,deadline)
-                if repaired and failure is not None:
+                intrinsic = validation == 'INTRINSIC'
+                needs_repair = failure is not None or (intrinsic and not self.valid(
+                    positions, targets, deadline, intrinsic=True))
+                repaired = not needs_repair or self.fix(faces,None,positions,fixed,deadline,intrinsic)
+                if repaired and needs_repair:
                     worst,_ = self.assess(faces,positions,fixed,deadline)
                 if repaired:
                     validated = True

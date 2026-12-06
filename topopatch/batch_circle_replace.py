@@ -206,7 +206,7 @@ def plan(data: MeshData, patch: ExactPatch, mode: construction.Interior, attribu
                                 projection=None if reflected is None else reflected.capture,
                                 phase_constraints=reflected)
         repaired = circle_fill.repair(planner,rim,phase.created_faces[0],flat,shaped,rows,
-                                      deadline,constraints is not None)
+                                      deadline)
         polygons = flat.faces
         positions = repaired.positions
         if surrounding_layers > 0:

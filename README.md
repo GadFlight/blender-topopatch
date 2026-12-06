@@ -8,7 +8,7 @@ AI coding tools wrote most of Topopatch under active human direction. [Read the 
 
 ## Install
 
-From a release, download topopatch.zip for the Python add-on or topopatch-windows-x64.zip for the accelerated Windows x64 build. The accelerated build requires a CPU with x86-64-v3 support. If you are unsure whether your CPU supports it, choose topopatch.zip. Install either ZIP directly from disk in Blender. Developers can download topopatch-source.zip for the buildable release or topopatch-geometry.zip for the standalone CC0 Rust crate. The equivalent standalone Python module is in topopatch-python-geometry.zip.
+From the [GitHub Releases page](https://github.com/GadFlight/blender-topopatch/releases), download topopatch.zip for the Python add-on or topopatch-windows-x64.zip for the accelerated Windows x64 build. The accelerated build requires a CPU with x86-64-v3 support. If you are unsure whether your CPU supports it, choose topopatch.zip. Install either ZIP directly from disk in Blender. Developers can download topopatch-source.zip for the buildable release or topopatch-geometry.zip for the standalone CC0 Rust crate. The equivalent standalone Python module is in topopatch-python-geometry.zip.
 
 Linux, macOS, and other Windows builders are welcome to contribute accelerated builds. See [Build for your platform](MAINTAINING.md#build-for-your-platform) for instructions, including ARM64 Linux on a DGX Spark.
 

@@ -437,10 +437,6 @@ class NativeDiskInput(Protocol):
                    partial: bool) -> 'NativeGoalProjection': ...
     def construction_graph(self, goal: 'NativeDiskGoal | None', protected: set[int],
                            seconds: float | None) -> NativeGraphContext: ...
-    def construction_density(self, goal: 'NativeDiskGoal | None', protected: set[int],
-                             seconds: float | None) -> NativeExpansion: ...
-    def density_source(self, flat: dict[int,Coordinates], seconds: float | None
-                       ) -> NativeExpansion: ...
     def relax(self, surface: 'NativeSurfaceProjector | None', dome: 'NativeDomeProjector | None',
               masks: tuple[int,...], protected: set[int] | None,
               seconds: float | None) -> 'NativeDiskRelaxed': ...
@@ -836,9 +832,7 @@ class NativeRecoverySearch(Protocol):
         border ends the search; without `changes` only that
         border is tried. Also returned: whether the search was time-limited, the trials
         assessed, the selected border's refusal and each layout family tried with its
-        fitted face count, if any. With `compare_source` a replacement must beat the valid
-        all-quad source. The comparison reports the number of distinct layouts, whether
-        the source was retained, and its face count. `relax_winner` smooths only the winner.
+        fitted face count, if any. The legacy `compare_source` argument is ignored. `relax_winner` smooths only the winner.
         """
         ...
 
@@ -1067,6 +1061,8 @@ class NativeSurfaceCoordinates(Protocol):
 
 class NativeMesh(Protocol):
     """Owned input buffers and lazily constructed incidence in source edge order."""
+    def local_mirror_pairs(self, mapping: Buffer, candidates: list[int],
+                           seconds: float | None) -> list[int]: ...
     def __init__(self, positions: Buffer, edges: Buffer, offsets: Buffer, corners: Buffer,
                  corner_edges: Buffer) -> None: ...
     def with_updates(self, updates: list[tuple[int,Coordinates]]) -> tuple['NativeMesh',Buffer]: ...

@@ -37,6 +37,55 @@ class DensityLayout:
             return density_band.template(self.width,self.height,*self.band)
         return template(self.width,self.height,self.transitions)
 
+def lattice_fill(rim: list[Vector],normal: Vector,deadline: float | None) -> Patch | None:
+    """Tile the inside of an orthogonal unit-step contour in its own plane."""
+    if len(rim)<4:
+        return None
+    u=rim[1]-rim[0]
+    step=u.length
+    if step==0:
+        return None
+    v=normal.cross(u).normalized()*step
+    scale=step*step
+    keys: list[tuple[int,int]]=[]
+    for p in rim:
+        delta=p-rim[0]
+        x,y=round(delta.dot(u)/scale),round(delta.dot(v)/scale)
+        if (delta-u*x-v*y).length>step*1e-4:
+            return None
+        keys.append((x,y))
+    index={key:i for i,key in enumerate(keys)}
+    if len(index)!=len(keys):
+        return None
+    crossings: dict[int,list[int]]={}
+    for (x,y),(a,b) in zip(keys,keys[1:]+keys[:1]):
+        if abs(x-a)+abs(y-b)!=1:
+            return None
+        if y!=b:
+            crossings.setdefault(min(y,b),[]).append(x)
+    points=[(p.x,p.y,p.z) for p in rim]
+    cells: list[tuple[int,...]]=[]
+    forward=sum(x*b-a*y for (x,y),(a,b) in zip(keys,keys[1:]+keys[:1]))>0
+    for y,xs in sorted(crossings.items()):
+        check_deadline(deadline,'tiling a rectilinear boundary')
+        xs.sort()
+        if len(xs)%2:
+            return None
+        for lo,hi in zip(xs[::2],xs[1::2]):
+            if len(cells)+hi-lo>65536:
+                return None
+            for x in range(lo,hi):
+                face: list[int]=[]
+                for key in ((x,y),(x+1,y),(x+1,y+1),(x,y+1)):
+                    if key not in index:
+                        index[key]=len(points)
+                        p=rim[0]+u*key[0]+v*key[1]
+                        points.append((p.x,p.y,p.z))
+                    face.append(index[key])
+                cells.append(tuple(face if forward else reversed(face)))
+    return Patch.from_geometry(len(rim),points,cells) if cells else None
+
+
 def schedule(width: int, height: int, direction: int, steps: int, padding: int,
              phase: int) -> tuple[Transition, ...] | None:
     """Opposite row transitions restoring the starting width; None when too narrow to place."""

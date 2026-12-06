@@ -44,7 +44,7 @@ def has_other_material_use(holder: ID, material: Material, slot_count: int) -> b
 
 
 def patch_faces(data: MeshData, maps: tuple[tuple[int, Integers], ...], *,
-                face_mode: bool, unmatched: list[int] | None = None) -> set[int]:
+                unmatched: list[int] | None = None) -> set[int]:
     """Resolve faces or rims; reflect face connectivity, never incident outside faces.
 
     Each unique visible counterpart is assigned. Record a source in `unmatched`
@@ -53,7 +53,8 @@ def patch_faces(data: MeshData, maps: tuple[tuple[int, Integers], ...], *,
     source = data.source
     faces = set(integer_list(np.flatnonzero(source.flags['.select_poly']
                                             & ~source.flags['.hide_poly']).astype(np.int32)))
-    if not face_mode or not faces:
+    # Edit-mode selection flushing already marks complete faces in edge and vertex modes.
+    if not faces:
         selection = Selection(data)
         selected_bands = bands(selection, None)
         selected = ([(rings[0], region) for rings, region in selected_bands]
@@ -443,7 +444,6 @@ class PatchToMaterial(ModelessOperator):
                     geometric_maps(data, axes, MIRROR_DISTANCE, None))
             unmatched: list[int] = []
             indices = patch_faces(data, maps,
-                face_mode=context.tool_settings.mesh_select_mode[2],
                 unmatched=unmatched)
             # Correspondence capture can replace live wrappers; bind only for attributes.
             bm = bmesh.from_edit_mesh(edit_mesh(context))

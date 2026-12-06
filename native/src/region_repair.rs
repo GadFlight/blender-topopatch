@@ -133,7 +133,7 @@ pub(super) fn run_owned(
     fixed: &[bool],
     seconds: Option<f64>,
 ) -> Result<bool, Error> {
-    Ok(run_projected(region, rows, points, active, fixed, None, seconds)?.0)
+    Ok(run_projected(region, rows, points, active, fixed, None, false, seconds)?.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -174,6 +174,7 @@ pub(super) fn run_reflected(
         &active,
         fixed,
         Some(&reflection),
+        false,
         budget.remaining(),
     )?;
     Ok((
@@ -191,6 +192,7 @@ pub(super) fn run_projected(
     active: &[bool],
     fixed: &[bool],
     reflection: Option<&Reflection<'_>>,
+    intrinsic: bool,
     seconds: Option<f64>,
 ) -> Result<(bool, Option<Failure>), Error> {
     let budget = Budget::start(seconds);
@@ -214,6 +216,21 @@ pub(super) fn run_projected(
     let mut scratch = crate::validation::PolygonCheck::default();
     let mut polygon = Vec::new();
     let mut dirty = vec![true; rows.len()];
+    let intrinsic_normal =
+        |polygon: &[Point], corners: &[usize], points: &[Point], triangles: &[[usize; 3]]| {
+            if !intrinsic {
+                return None;
+            }
+            let normal = crate::validation::polygon_normal(polygon);
+            let invalid = triangles.iter().any(|&[a, b, c]| {
+                dot(
+                    normal,
+                    cross(sub(points[b], points[a]), sub(points[c], points[a])),
+                ) <= 0.
+            });
+            debug_assert_eq!(polygon.len(), corners.len());
+            invalid.then_some(normal)
+        };
     let mut valid = false;
     for _ in 0..128 {
         budget.check()?;
@@ -227,18 +244,21 @@ pub(super) fn run_projected(
             polygon.clear();
             polygon.extend(region.corners[f].iter().map(|&v| points[v]));
             let current = triangles(&region.corners[f], points, &source_triangles[i]);
-            if crate::validation::canonical_polygon(
-                &polygon,
-                region.normals[f],
-                region.areas[f],
-                &mut scratch,
-                &|| budget.check(),
-            )? && !folded(region, f, &current, points, fixed)
+            let folded_normal = intrinsic_normal(&polygon, &region.corners[f], points, &current);
+            if folded_normal.is_none()
+                && crate::validation::canonical_polygon(
+                    &polygon,
+                    region.normals[f],
+                    region.areas[f],
+                    &mut scratch,
+                    &|| budget.check(),
+                )?
+                && !folded(region, f, &current, points, fixed)
             {
                 continue;
             }
             dirty[i] = true;
-            let normal = region.normals[f];
+            let normal = folded_normal.unwrap_or(region.normals[f]);
             for [a, b, c] in current {
                 budget.check()?;
                 let minimum = dot(
@@ -311,19 +331,16 @@ pub(super) fn run_projected(
             budget.check()?;
             polygon.clear();
             polygon.extend(region.corners[f].iter().map(|&v| points[v]));
-            dirty[i] = !crate::validation::canonical_polygon(
-                &polygon,
-                region.normals[f],
-                region.areas[f],
-                &mut scratch,
-                &|| budget.check(),
-            )? || folded(
-                region,
-                f,
-                &triangles(&region.corners[f], points, &source_triangles[i]),
-                points,
-                fixed,
-            );
+            let current = triangles(&region.corners[f], points, &source_triangles[i]);
+            dirty[i] = intrinsic_normal(&polygon, &region.corners[f], points, &current).is_some()
+                || !crate::validation::canonical_polygon(
+                    &polygon,
+                    region.normals[f],
+                    region.areas[f],
+                    &mut scratch,
+                    &|| budget.check(),
+                )?
+                || folded(region, f, &current, points, fixed);
         }
         if !dirty.iter().any(|&on| on) {
             valid = true;

@@ -20,7 +20,6 @@ pub(crate) fn repair(
     shaped: &Expanded,
     maps: &[(usize, Vec<i32>)],
     excluded: HashSet<usize>,
-    mirrored: bool,
     seconds: Option<f64>,
 ) -> PyResult<Outcome> {
     if !crate::budget::valid_seconds(seconds)
@@ -196,7 +195,7 @@ pub(crate) fn repair(
         Vec::new(),
         pinned.into_iter().collect(),
         limit,
-        if mirrored { "INTRINSIC" } else { "NONE" },
+        "INTRINSIC",
         0,
         false,
         budget.remaining(),

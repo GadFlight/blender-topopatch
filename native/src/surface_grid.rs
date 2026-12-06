@@ -135,7 +135,6 @@ fn partitions(
 #[derive(Default)]
 struct GridProgress {
     inset: usize,
-    peeled: bool,
     mapped: usize,
     best: Option<Expanded>,
     score: Option<f64>,
@@ -157,33 +156,47 @@ pub(super) fn fit(
     let border: Vec<_> = disk.ring.iter().map(|&v| disk.source.point(v)).collect();
     let (corner, w, bends) = inset::corners(&border);
     let manual_core = w * (n / 2 - w);
-    let mut counts = BTreeMap::new();
-    if factor.is_some() && disk.all_quads() {
-        for &f in &disk.faces {
-            budget.check()?;
-            for &v in disk.source.corners(f) {
-                *counts.entry(v as usize).or_insert(0usize) += 1;
+    if let Some(factor) = factor
+        && fixed_corners.is_none()
+    {
+        let target = disk.faces.len() as f64 * factor;
+        let (_, c, width) = partitions(&border, &bends, budget)?[0];
+        let mut pairs = vec![(corner, w)];
+        if (c, width) != (corner, w) {
+            pairs.push((c, width));
+        }
+        let mut best = None;
+        let mut error = f64::INFINITY;
+        for pair in pairs {
+            match fit(
+                disk,
+                slots,
+                masks,
+                axes,
+                Some(factor),
+                relax,
+                peel,
+                Some(pair),
+                budget,
+            ) {
+                Ok(Some(candidate)) => {
+                    let miss = (candidate.0.input.2.len() as f64 - target).abs();
+                    if miss < error {
+                        error = miss;
+                        best = Some(candidate);
+                        if miss <= (0.01 * target).max(0.5) {
+                            break;
+                        }
+                    }
+                }
+                Err(Error::Timeout) if best.is_some() => break,
+                Err(e) => return Err(e),
+                Ok(None) => (),
             }
         }
+        return Ok(best);
     }
-    let corners = disk
-        .ring
-        .iter()
-        .enumerate()
-        .filter_map(|(i, v)| (counts.get(v) == Some(&1)).then_some(i))
-        .collect::<Vec<_>>();
-    let (corner, w) = if let Some(pair) = fixed_corners {
-        pair
-    } else {
-        match corners.as_slice() {
-            &[a, b, c, d] if c - a == n / 2 && d - b == n / 2 => (a, b - a),
-            _ if factor.is_some() => {
-                let (_, c, w) = partitions(&border, &bends, budget)?[0];
-                (c, w)
-            }
-            _ => (corner, w),
-        }
-    };
+    let (corner, w) = fixed_corners.unwrap_or((corner, w));
     let h = n / 2 - w;
     let target = factor.map_or((w * h) as f64, |f| f * disk.faces.len() as f64);
     let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
@@ -237,6 +250,20 @@ pub(super) fn fit(
             );
         }
         if rating < progress.score.unwrap_or(f64::INFINITY) {
+            let clear = crate::region_context::untangle::layout_clear(
+                &disk.source,
+                &disk.ring,
+                &disk.faces,
+                &layout.input.1,
+                &layout.input.2,
+                budget,
+            )?;
+            if trace {
+                eprintln!("fill rows count={} exterior_clear={clear}", faces.len());
+            }
+            if !clear {
+                return Ok(());
+            }
             progress.score = Some(rating);
             progress.best = Some(layout);
         }
@@ -267,15 +294,6 @@ pub(super) fn fit(
         }
     }
     let mapped = (|| -> Result<(), Error> {
-        if !progress.peeled {
-            if peel
-                && let Some(density) = factor
-                && let Some(layout) = inner_grid(disk, density, masks, axes, relax, budget)?
-            {
-                offer(progress, layout)?;
-            }
-            progress.peeled = true;
-        }
         let key = (
             disk.ring.clone(),
             disk.faces.iter().copied().collect(),
@@ -286,7 +304,7 @@ pub(super) fn fit(
             Map::new(disk, corner, w, budget).map(Arc::new)
         })?;
         let mut specs = Vec::new();
-        specs.push(((w * h) as f64 - target, 0, 0, 0));
+        specs.push(((w * h) as f64 - target, 0, 0, 0, true));
         if factor.is_some() {
             for x in 0..=3.min(w / 2) {
                 for y in 0..=3.min(h / 2) {
@@ -300,7 +318,35 @@ pub(super) fn fit(
                     for k in near.saturating_sub(1).max(1)..=near + 1 {
                         let count = first + (k - 1) * stride;
                         if count <= 65536 {
-                            specs.push((count as f64 - target, x, y, k));
+                            specs.push((count as f64 - target, x, y, k, true));
+                        }
+                    }
+                }
+            }
+        }
+        if factor.is_some() {
+            for xp in 0..=(w / 2).min(12) {
+                for yp in 0..=(h / 2).min(12) {
+                    let (mut cw, mut ch, mut x, mut y) = (w, h, xp, yp);
+                    let mut bands = 0;
+                    for k in 1.. {
+                        bands += 2 * (cw + ch + x + y);
+                        cw += 2 * x;
+                        ch += 2 * y;
+                        let count = bands + cw * ch;
+                        if count > 65536 {
+                            break;
+                        }
+                        if k > 1 {
+                            specs.push((count as f64 - target, xp, yp, k, false));
+                        }
+                        if count as f64 >= target {
+                            break;
+                        }
+                        x = cw / 2;
+                        y = ch / 2;
+                        if x == 0 && y == 0 {
+                            break;
                         }
                     }
                 }
@@ -311,12 +357,16 @@ pub(super) fn fit(
                 .total_cmp(&b.0.abs())
                 .then((a.1 + a.2, a.3).cmp(&(b.1 + b.2, b.3)))
         });
-        for (index, (_, x, y, k)) in specs.into_iter().take(8).enumerate().skip(progress.mapped) {
+        specs.truncate(8);
+        if factor.is_some() && ((w * h) as f64) < target && !specs.iter().any(|s| s.3 == 0) {
+            specs.push(((w * h) as f64 - target, 0, 0, 0, true));
+        }
+        for (index, (_, x, y, k, uniform)) in specs.into_iter().enumerate().skip(progress.mapped) {
             let spec = (w, h, Vec::new(), 0);
             let (_, _, _, uv, mut faces, _) = if k == 0 {
                 crate::layout::generate(&spec, n, || budget.check())?
             } else {
-                crate::density_plan::band::fitted(&spec, [x, y, k], true, || budget.check())?
+                crate::density_plan::band::fitted(&spec, [x, y, k], uniform, || budget.check())?
             };
             let mut points = border.clone();
             let stations = &uv[n..];
@@ -335,7 +385,12 @@ pub(super) fn fit(
             };
             match interior {
                 Ok(interior) => points.extend(interior),
-                Err(Error::Solve(..)) => {
+                Err(error @ Error::Solve(..)) => {
+                    if trace {
+                        eprintln!(
+                            "fill rows growth=({x},{y},{k}) surface mapping refused: {error:?}"
+                        );
+                    }
                     progress.mapped = index + 1;
                     continue;
                 }
@@ -346,7 +401,8 @@ pub(super) fn fit(
                     *v = (*v + corner) % n;
                 }
             }
-            if let Some((layout, _)) = verify(
+            let count = faces.len();
+            let fitted = match verified(
                 n,
                 points,
                 faces,
@@ -358,7 +414,26 @@ pub(super) fn fit(
                 area,
                 &source,
                 budget,
-            )? {
+            ) {
+                Ok((layout, _)) => Some(layout),
+                Err(error @ Error::Solve(..)) => {
+                    if trace {
+                        eprintln!(
+                            "fill rows growth=({x},{y},{k}) count={count} mapped geometry refused: {error:?}"
+                        );
+                    }
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(layout) = fitted {
+                if k == 0
+                    && ((w * h) as f64) < target
+                    && let Some(refined) =
+                        refine_generated_rows(&layout, &source, masks, axes, relax, target, budget)?
+                {
+                    offer(progress, refined)?;
+                }
                 offer(progress, layout)?;
             }
             progress.mapped = index + 1;
@@ -404,153 +479,4 @@ pub(super) fn regular(
         "No tested rectangular grid passed the checks on the original surface.",
         0,
     ))
-}
-
-/// Keep the faces touching the original rim. Only a separate, single disk with a
-/// closed inner rim can be independently retiled without changing that collar.
-fn inner_grid(
-    disk: &DiskInput,
-    density: f64,
-    masks: &[u8],
-    axes: &[usize],
-    relax: bool,
-    budget: &Budget,
-) -> Result<Option<Expanded>, Error> {
-    let outer: BTreeSet<_> = disk.ring.iter().copied().collect();
-    let (collar, mut core): (BTreeSet<_>, BTreeSet<_>) =
-        disk.faces.iter().copied().partition(|&f| {
-            disk.source
-                .corners(f)
-                .iter()
-                .any(|v| outer.contains(&(*v as usize)))
-        });
-    if core.len() < 2
-        || collar.is_empty()
-        || density * disk.faces.len() as f64 <= collar.len() as f64
-        || collar.iter().any(|&f| disk.source.corners(f).len() != 4)
-    {
-        return Ok(None);
-    }
-    let rim = match crate::region_context::boundary::resolve(
-        &disk.source,
-        &mut core,
-        false,
-        false,
-        false,
-        None,
-        budget,
-    ) {
-        Ok(r) => r,
-        Err(Problem::Calculation(e)) => return Err(e),
-        Err(_) => return Ok(None),
-    };
-    if rim.len() < 4 || rim.len() % 2 != 0 {
-        return Ok(None);
-    }
-    let count = core.len();
-    let sub = match crate::disk_input::prepare_owned(
-        &disk.source,
-        rim.clone(),
-        core.into_iter().collect(),
-        Vec::new(),
-        masks.to_vec(),
-        "ORIGINAL",
-        false,
-        None,
-        budget.remaining(),
-        Some(false),
-        axes,
-        None,
-        false,
-        None,
-        true,
-        None,
-    ) {
-        Ok(d) => d,
-        Err(Problem::Calculation(Error::Solve(..))) => return Ok(None),
-        Err(Problem::Calculation(e)) => return Err(e),
-        Err(_) => return Ok(None),
-    };
-    if !sub.complete_rim || sub.vertices.len() + sub.faces.len() != sub.edges.len() + 1 {
-        return Ok(None);
-    }
-    let target = (density * disk.faces.len() as f64 - collar.len() as f64) / count as f64;
-    let Some((inner, _)) = fit(
-        &sub,
-        &[],
-        masks,
-        axes,
-        Some(target),
-        relax,
-        false,
-        None,
-        budget,
-    )?
-    else {
-        return Ok(None);
-    };
-    let vertices: BTreeSet<_> = collar
-        .iter()
-        .flat_map(|&f| disk.source.corners(f).iter().map(|&v| v as usize))
-        .collect();
-    let ids = disk
-        .ring
-        .iter()
-        .copied()
-        .chain(vertices.difference(&outer).copied())
-        .collect::<Vec<_>>();
-    let local: BTreeMap<_, _> = ids.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-    let mut points = ids
-        .iter()
-        .map(|&v| disk.source.point(v))
-        .collect::<Vec<_>>();
-    if rim.iter().any(|v| !local.contains_key(v)) {
-        return Ok(None);
-    }
-    let map = rim
-        .iter()
-        .map(|v| local[v])
-        .chain(points.len()..points.len() + inner.input.1.len() - rim.len())
-        .collect::<Vec<_>>();
-    points.extend(&inner.input.1[rim.len()..]);
-    let mut faces = collar
-        .iter()
-        .map(|&f| {
-            disk.source
-                .corners(f)
-                .iter()
-                .map(|&v| local[&(v as usize)])
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let forward = |faces: &[Vec<usize>], a, b| {
-        faces.iter().any(|f| {
-            f.iter()
-                .zip(f.iter().cycle().skip(1))
-                .any(|(&x, &y)| x == a && y == b)
-        })
-    };
-    let flip = forward(&faces, map[0], map[1]) == forward(&inner.input.2, 0, 1);
-    for f in &inner.input.2 {
-        let mut row = f.iter().map(|&v| map[v]).collect::<Vec<_>>();
-        if flip {
-            row.reverse();
-        }
-        faces.push(row);
-    }
-    let source = RowSource::shared(disk, budget)?;
-    Ok(verify(
-        disk.ring.len(),
-        points,
-        faces,
-        Vec::new(),
-        masks,
-        axes,
-        false,
-        &[],
-        area(&source.triangles),
-        &source,
-        budget,
-    )?
-    .map(|v| v.0))
 }

@@ -269,6 +269,7 @@ RESULT_LIMIT = 4
 SETTING_PROPERTIES = frozenset({
     'allow_boundary_adaptation', 'allow_cleanse_border', 'allow_ignore_symmetry',
     'allow_tris', 'allow_cross_mirror', 'allow_repair_intersections', 'surface_tolerance',
+    'adaptive_surface_tolerance',
     'allow_material_changes', 'angle_regularity', 'coarse_spacing', 'controls', 'density', 'loops', 'density_scan',
     'density_station',
     'equal_sides', 'even_spacing',

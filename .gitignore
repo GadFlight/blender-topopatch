@@ -1,5 +1,6 @@
 __pycache__/
 *.py[cod]
+/native/geometry/target/
 /native/target/
 /topopatch/native/
 /topopatch/development-captures/

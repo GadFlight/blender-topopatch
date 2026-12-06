@@ -8,7 +8,7 @@ from time import monotonic
 import numpy as np
 from .patch_intersections import triangles_clear
 from . import source_repair
-from . import batch_boundary, batch_face_checks, density_inset, density_policy, geometry, material_crossings, material_strips, physical_relax, quad_search
+from . import batch_face_checks, density_inset, density_policy, geometry, material_crossings, material_strips, physical_relax, quad_search
 from .adaptive_topology import Outside, Patch, Point, Port, evaluate
 from .analysis_engine import NativeDiskInput, current_engine, using_native
 from .surface import ProjectionStatus
@@ -168,13 +168,26 @@ def native_contest(owned: NativeDiskInput,ring: tuple[int,...],labels: list[int]
 def joined(data: MeshData, ring: tuple[int,...], faces: list[int], labels: list[int],
            rebuild: Rebuild, deadline: float | None,
            *, whole: Callable[[float | None],Patch] | None, allow_tris: bool, masks: tuple[int,...], maps: tuple[tuple[int,Integers],...], density: float | None, scan: int, relax: bool,
-           axes: tuple[int,...], require_all: bool = False, publish_fill: bool = False) -> Joined:
-    prepared = prepare(data,ring,faces,labels,rebuild,deadline,allow_tris,masks,maps,density,scan,
-                       axes,require_all,publish_fill)
+           require_all: bool = False) -> Joined:
+    prepared = prepare(data,ring,faces,labels,rebuild,deadline,masks,maps,require_all)
     source_layout = prepared.source
     provenance = prepared.choices.copy()
     fitted_layouts = prepared.fitted.copy()
     crossing_limited = prepared.limited
+    if density is not None and density*len(faces)<=6*len(ring):
+        now=monotonic()
+        stop=None if deadline is None else now+max(0.,deadline-now)*.25
+        members=set(faces)
+        try:
+            strips,stopped=material_strips.candidates(source_layout,len(ring),masks,density*len(faces),stop,
+                join_boundary=lambda layout,slots,mirrors,until: source_repair.join_material(
+                    data,ring,members,layout,slots,masks,mirrors,until))
+            fitted_layouts.update(strips)
+            crossing_limited |= stopped
+        except geometry.CalculationLimit:
+            crossing_limited=True
+        except geometry.CircleRetry:
+            pass
     if whole is not None:
         now = monotonic()
         stop = None if deadline is None else now+max(0.,deadline-now)*.5
@@ -187,7 +200,7 @@ def joined(data: MeshData, ring: tuple[int,...], faces: list[int], labels: list[
         except geometry.CircleRetry:
             pass
     return rank(data,ring,faces,deadline,allow_tris,masks,density,scan,relax,
-                prepared,provenance,fitted_layouts,crossing_limited,publish_fill)
+                prepared,provenance,fitted_layouts,crossing_limited)
 
 
 def repairs(alternatives: list[set[int]], failed_parts: list[int]) -> list[set[int]]:
@@ -213,55 +226,32 @@ def repairs(alternatives: list[set[int]], failed_parts: list[int]) -> list[set[i
 
 def prepare(data: MeshData, ring: tuple[int,...], faces: list[int], labels: list[int],
             rebuild: Rebuild, deadline: float | None,
-            allow_tris: bool, masks: tuple[int,...], maps: tuple[tuple[int,Integers],...],
-            density: float | None, scan: int, axes: tuple[int,...], require_all: bool = False,
-            publish_fill: bool = False) -> Prepared:
+            masks: tuple[int,...], maps: tuple[tuple[int,Integers],...], require_all: bool) -> Prepared:
     rows = [integer_list(data.corners(f)) for f in faces]
     def point(v: int) -> Point:
         p = data.source.positions
         return p.item(v,0),p.item(v,1),p.item(v,2)
     pieces: list[tuple[Part,Part,int]] = []
     engine = current_engine() if using_native() else None
-    copies: dict[tuple[int,frozenset[int]],tuple[int,Part]] = {}
+    copies: dict[tuple[int,frozenset[int]],Part] = {}
     source_faces: list[int] = []
-    families: dict[int,set[int]] = defaultdict(set)
     odd_border: tuple[int,int] | None = None
     built_any = False
-    failed_rows: set[int] = set()
-    failed_parts: list[int] = []
-    permitted = (3,4) if allow_tris else (4,)
-    failed_rows.update(i for i,face in enumerate(rows) if len(face) not in permitted)
-    offsets = np.cumsum([0,*(len(f) for f in rows)],dtype=np.int32)
-    corners = data.source.positions[[v for f in rows for v in f]]
-    failed_rows.update(batch_face_checks.failures(corners,offsets,deadline))
+    complete=True
     for members,border in domains(rows,labels,deadline):
-        if not failed_rows.isdisjoint(members):
-            failed_parts.append(len(pieces))
         vertices = tuple(dict.fromkeys(v for i in members for v in rows[i]))
         ids = {v:i for i,v in enumerate(vertices)}
         old = Patch(len(vertices),tuple(map(point,vertices)),
                     tuple(tuple(ids[v] for v in rows[i]) for i in members))
         original = vertices,old
         proposal = original
-        family = len(pieces)
         slot = labels[members[0]]
         member_faces = {faces[i] for i in members}
-        multiring = False
-        if not border and density is not None and density>1. and not scan and all(
-                len(rows[i]) in permitted for i in members):
-            facts = batch_boundary.Facts.capture(data,member_faces)
-            rings,branches = batch_boundary.trace_rings(data,facts.boundary)
-            if (not branches and len(rings)>1
-                    and len(facts.vertices)+len(member_faces)+len(rings)-2==len(facts.edges)
-                    and all(sum(f in member_faces for f in integer_list(data.edge_faces.at(e)))<=2
-                            for e in facts.edges)):
-                border = [v for rim in rings for v in rim]
-                multiring = True
-        if not multiring and odd_border is None and len(border)%2:
-            odd_border = slot,len(border)
+        if odd_border is None and len(border)%2:
+            odd_border=slot,len(border)
         key = slot,frozenset(border)
         if border and key in copies:
-            family,proposal = copies[key]
+            proposal = copies[key]
         elif len(border)>=3:
             images: dict[int,tuple[int,...]] = {}
             for mask in masks:
@@ -272,11 +262,11 @@ def prepare(data: MeshData, ring: tuple[int,...], faces: list[int], labels: list
                 images[mask] = reflected_border
             fixed = tuple(mask for mask,image in images.items() if frozenset(image)==key[1])
             try:
-                built = rebuild(tuple(border),member_faces,fixed,multiring)
+                built = rebuild(tuple(border),member_faces,fixed,False)
             except geometry.CircleRetry:
                 if require_all:
                     raise
-                pass  # Other material domains may still admit a useful replacement.
+                complete=False
             else:
                 proposal = tuple(border),built
                 built_any = True
@@ -290,19 +280,20 @@ def prepare(data: MeshData, ring: tuple[int,...], faces: list[int], labels: list
                         pts = [tuple(-x if mask & (1<<a) else x for a,x in enumerate(p)) for p in built.points]
                         winding = [tuple(reversed(f)) if mask.bit_count()%2 else f for f in built.faces]
                         image = Patch.from_geometry(len(border),pts,winding)
-                    copies[slot,frozenset(mirrored)] = family,(tuple(mirrored),image)
+                    copies[slot,frozenset(mirrored)] = tuple(mirrored),image
         elif require_all:
             raise geometry.CircleRetry(f"Material slot {slot} has no single closed rim for Inset.")
+        if len(border)<3:
+            complete=False
         source_faces.append(faces[members[0]])
-        families[family].add(len(pieces))
         pieces.append((original,proposal,slot))
-    def assemble(use: set[int]) -> Layout:
+    def assemble(generated: bool) -> Layout:
         ids = {v:i for i,v in enumerate(ring)}
         points = list(map(point,ring))
         polygons: list[tuple[int,...]] = []
         slots: list[int] = []
-        for i,(original,proposal,slot) in enumerate(pieces):
-            boundary,patch = proposal if i in use else original
+        for original,proposal,slot in pieces:
+            boundary,patch = proposal if generated else original
             local: list[int] = []
             for j,p in enumerate(patch.points):
                 if j<len(boundary):
@@ -317,72 +308,14 @@ def prepare(data: MeshData, ring: tuple[int,...], faces: list[int], labels: list
             polygons.extend(tuple(local[v] for v in f) for f in patch.faces)
             slots.extend([slot]*len(patch.faces))
         return tuple(points),tuple(polygons),tuple(slots)
-    all_parts = set(range(len(pieces)))
-    if require_all:
-        return Prepared(assemble(set()),{assemble(all_parts):tuple(source_faces)},set(),odd_border,False,built_any)
-    alternatives = list(families.values())
-    choices: list[set[int]]
-    if engine is not None:
-        choices = [set(choice) for choice in engine.material_choices(
-            [sorted(group) for group in alternatives],failed_parts,len(pieces),bool(scan),density is not None)]
-    else:
-        choices = [set(),all_parts,*(alternatives if scan else alternatives[:6])]
-        if failed_parts:
-            choices = [set(),*repairs(alternatives,failed_parts),all_parts]
-        if density is not None and 2<len(alternatives)<=6:
-            choices.extend(all_parts-family for family in alternatives)
-    # Compare the useful refinements together without optional fits whose count
-    # moves away from the request. Required repairs still travel with their family.
-    if density is not None and density!=1. and not scan:
-        required=set(failed_parts)
-        changes=[len(proposal[1].faces)-len(original[1].faces) for original,proposal,_ in pieces]
-        directional=set[int]().union(*(family for family in alternatives
-            if not family.isdisjoint(required) or sum(changes[i] for i in family)*(density-1.)>0.))
-        if directional not in choices:
-            choices.append(directional)
-    if engine is not None:
-        border_keys = set(ring).union(*(part[0] for original,proposal,_ in pieces for part in (original,proposal)))
-        assembled = engine.material_assemble(list(ring),{v:point(v) for v in border_keys},
-            [((o[0],o[1].points,o[1].faces),(p[0],p[1].points,p[1].faces),slot) for o,p,slot in pieces],
-            [sorted(choice) for choice in choices])
-        layouts: list[Layout] = [(tuple((p[0],p[1],p[2]) for p in pts),tuple(tuple(f) for f in polys),tuple(slots))
-                                 for pts,polys,slots in assembled]
-    else:
-        layouts = [assemble(choice) for choice in choices]
-    provenance: dict[Layout,tuple[int,...]] = {}
-    for choice,layout in zip(choices,layouts,strict=True):
-        used = tuple(source_faces[i] for i in families if i in choice
-                     and (not publish_fill or pieces[i][0] is not pieces[i][1]))
-        if (publish_fill and used and not provenance.get(layout)) or layout not in provenance:
-            provenance[layout] = used
-    source_layout = next(iter(provenance))  # The empty choice retains all source faces.
-    fitted_layouts: set[Layout] = set()
-    crossing_limited = False
-    if density is not None:
-        now = monotonic()
-        stop = None if deadline is None else now+max(0.,deadline-now)*.25
-        try:
-            members = set(faces)
-            rows,crossing_limited = material_strips.crossing_rows(
-                source_layout,masks,axes,density*len(faces),stop)
-            fitted_layouts.update(rows)
-            strips,stopped = material_strips.candidates(
-                source_layout,len(ring),masks,density*len(faces),stop,
-                join_boundary=lambda layout,slots,mirrors,until: source_repair.join_material(
-                    data,ring,members,layout,slots,masks,mirrors,until))
-            fitted_layouts.update(strips)
-            crossing_limited |= stopped
-        except geometry.CalculationLimit:
-            crossing_limited = True
-        except geometry.CircleRetry:
-            pass  # Strip layouts are extra candidates; the domain fills still compete.
-    return Prepared(source_layout,provenance,fitted_layouts,odd_border,crossing_limited,built_any)
+    choices={assemble(True):tuple(source_faces)} if complete else {}
+    return Prepared(assemble(False),choices,set(),odd_border,False,built_any)
 
 
 def rank(data: MeshData, ring: tuple[int,...], faces: list[int], deadline: float | None,
          allow_tris: bool, masks: tuple[int,...], density: float | None, scan: int, relax: bool,
          prepared: Prepared, provenance: dict[Layout,tuple[int,...]], fitted_layouts: set[Layout],
-         crossing_limited: bool, publish_fill: bool = False) -> Joined:
+         crossing_limited: bool) -> Joined:
     source_layout,odd_border = prepared.source,prepared.odd_border
     permitted = (3,4) if allow_tris else (4,)
     def point(v: int) -> Point:
@@ -399,7 +332,7 @@ def rank(data: MeshData, ring: tuple[int,...], faces: list[int], deadline: float
             raise geometry.CircleRetry(f'Material slot {slot} has a region with {count} boundary edges. '
                 + 'An all-quad fill needs an even boundary count. Enable Allow Tris to permit triangles.')
         raise geometry.CircleRetry('The 3D planner could not fit the material regions. Please report this as a bug.')
-    layouts = [layout for layout in provenance if (not publish_fill or provenance[layout])
+    layouts = [layout for layout in provenance if provenance[layout]
                and all(len(f) in permitted for f in layout[1])]
     if not layouts:
         if not allow_tris and odd_border is not None:

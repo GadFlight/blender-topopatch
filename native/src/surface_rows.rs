@@ -9,6 +9,8 @@ mod developed;
 mod inset;
 #[path = "surface_grid.rs"]
 mod surface_grid;
+#[path = "transverse_rows.rs"]
+mod transverse;
 pub(crate) use developed::Developed;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inset(
@@ -24,6 +26,9 @@ pub(super) fn inset(
     if grid && tris && disk.ring.len() % 2 == 1 {
         return odd_inset(disk, loops, masks, axes, relax, budget, None)
             .map(|(layout, loops, _)| (layout, loops));
+    }
+    if let Some(result) = transverse_inset(disk, grid, loops, masks, axes, relax, budget)? {
+        return Ok(result);
     }
     match inset::build(disk, grid, loops, masks, axes, relax, budget) {
         Err(first @ Error::Solve(..))
@@ -53,6 +58,52 @@ pub(super) fn inset(
         result => result,
     }
 }
+pub(super) fn transverse_inset(
+    disk: &DiskInput,
+    grid: bool,
+    loops: Option<usize>,
+    masks: &[u8],
+    axes: &[usize],
+    relax: bool,
+    budget: &Budget,
+) -> Result<Option<(Expanded, usize)>, Error> {
+    let n = disk.ring.len();
+    if !disk.complete_rim
+        || n < 4
+        || !n.is_multiple_of(2)
+        || disk.faces.is_empty()
+        || disk.vertices.len() + disk.faces.len() != disk.edges.len() + 1
+    {
+        return Ok(None);
+    }
+    let rim: Vec<_> = disk.ring.iter().map(|&v| disk.source.point(v)).collect();
+    let radius = perimeter(&rim) / std::f64::consts::TAU;
+    let normal = crate::vector::mathutils_normalized(
+        (0..n)
+            .map(|i| cross(sub(rim[i], disk.center), sub(rim[(i + 1) % n], disk.center)))
+            .fold([0.; 3], crate::vector::add),
+    );
+    if !disk
+        .vertices
+        .iter()
+        .any(|&v| f64::from(dot(sub(disk.source.point(v), disk.center), normal)).abs() > radius)
+        && single_sheet(&disk.source, disk.ring.clone(), disk.faces.clone(), budget)?
+    {
+        return Ok(None);
+    }
+    Ok(transverse::build(
+        disk,
+        0,
+        masks,
+        axes,
+        None,
+        1,
+        relax,
+        Some((grid, loops)),
+        budget,
+    )?
+    .map(|(l, _, r)| (l, r)))
+}
 /// An odd rim with Allow Tris: one rim vertex becomes the tip of the single triangle and
 /// the grid inset fills the even rim that remains. Sharper corners are tried first. On a
 /// three-edge rim the rest is one edge, so the triangle is the whole fill.
@@ -65,40 +116,6 @@ pub(super) fn odd_inset(
     budget: &Budget,
     wanted: Option<f64>,
 ) -> Result<(Expanded, usize, bool), Error> {
-    // A denser fill can follow the contours of a source that already has triangles.
-    // Retain their count and positions on the rim instead of searching for a new ear.
-    if let Some(target) = wanted.filter(|&n| n > disk.faces.len() as f64)
-        && disk
-            .faces
-            .iter()
-            .all(|&f| matches!(disk.source.corners(f).len(), 3 | 4))
-        && disk
-            .faces
-            .iter()
-            .any(|&f| disk.source.corners(f).len() == 4)
-        && !disk.all_quads()
-        && let Some(layout) = refine_source_rows(
-            &disk.source,
-            &disk.faces,
-            &disk.vertices,
-            &disk.ring,
-            masks,
-            axes,
-            relax,
-            target,
-            budget,
-        )?
-        && crate::region_context::untangle::layout_clear(
-            &disk.source,
-            &disk.ring,
-            &disk.faces,
-            &layout.input.1,
-            &layout.input.2,
-            budget,
-        )?
-    {
-        return Ok((layout, 0, false));
-    }
     let n = disk.ring.len();
     let border: Vec<_> = disk.ring.iter().map(|&v| disk.source.point(v)).collect();
     let turn = |i: usize| {
@@ -145,6 +162,25 @@ pub(super) fn odd_inset(
                     .iter()
                     .map(|f| f.iter().map(|&v| place(v)).collect()),
             );
+        }
+        if let Some(target) = wanted
+            && target > disk.faces.len() as f64
+            && !faces.is_empty()
+            && ((faces.len() + 3) as f64) < target
+            && target <= 65536.
+        {
+            let quads = faces
+                .iter()
+                .map(|face| face.as_slice().try_into())
+                .collect::<Result<Vec<[usize; 4]>, _>>();
+            if let Ok(quads) = quads {
+                (points, faces) = inset_largest_faces(
+                    points,
+                    quads,
+                    target.round_ties_even() as usize - 1,
+                    budget,
+                )?;
+            }
         }
         faces.push(triangle);
         let (layout, _) = verified(
@@ -209,19 +245,8 @@ use crate::vector::{distance, dot};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-struct Section {
-    points: Vec<Point>,
-    distance: f64,
-}
-
 fn mix(a: Point, b: Point, t: f64) -> Point {
     std::array::from_fn(|k| (f64::from(a[k]) * (1. - t) + f64::from(b[k]) * t) as f32)
-}
-
-fn along(row: &[Point], u: f64) -> Point {
-    let x = u.rem_euclid(1.) * row.len() as f64;
-    let i = x.floor() as usize;
-    mix(row[i % row.len()], row[(i + 1) % row.len()], x.fract())
 }
 
 fn length(a: Point, b: Point) -> f64 {
@@ -241,58 +266,6 @@ fn perimeter(row: &[Point]) -> f64 {
         .zip(row.iter().cycle().skip(1))
         .map(|(&a, &b)| length(a, b))
         .sum()
-}
-
-/// Refine the largest faces while retaining the existing edges, including the rim.
-pub(super) fn face_insets(
-    disk: &DiskInput,
-    masks: &[u8],
-    axes: &[usize],
-    factor: f64,
-    relax: bool,
-    budget: &Budget,
-) -> Result<Expanded, Error> {
-    let target = (disk.faces.len() as f64 * factor).round_ties_even();
-    if !target.is_finite() || target > 65_536. || !disk.all_quads() {
-        return Err(Error::Solve(
-            "Face insets need an all-quad source within the construction limit.",
-            0,
-        ));
-    }
-    let (points, faces) = quad_source(disk);
-    let (points, faces) = inset_largest_faces(points, faces, target as usize, budget)?;
-    let source = RowSource::shared(disk, budget)?;
-    verified(
-        disk.ring.len(),
-        points,
-        faces,
-        Vec::new(),
-        masks,
-        axes,
-        relax,
-        &[],
-        source.area,
-        &source,
-        budget,
-    )
-    .map(|v| v.0)
-}
-
-fn quad_source(disk: &DiskInput) -> (Vec<Point>, Vec<[usize; 4]>) {
-    let mut vertices = disk.ring.clone();
-    let rim: BTreeSet<_> = vertices.iter().copied().collect();
-    vertices.extend(disk.vertices.difference(&rim).copied());
-    let indices: BTreeMap<_, _> = vertices.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-    let points = vertices.iter().map(|&v| disk.source.point(v)).collect();
-    let faces = disk
-        .faces
-        .iter()
-        .map(|&row| {
-            let corners = disk.source.corners(row);
-            std::array::from_fn(|k| indices[&(corners[k] as usize)])
-        })
-        .collect();
-    (points, faces)
 }
 
 fn inset_largest_faces(
@@ -408,6 +381,122 @@ pub(super) fn build(
     relax: bool,
     budget: &Budget,
 ) -> Result<Option<(Expanded, Vec<i32>)>, Error> {
+    // Coarsening rates the generated seed's edge flow before moving its vertices.
+    let relax_seed = relax && (factor.is_some() || spacing <= 1);
+    let result = match build_rows(
+        disk, slots, masks, axes, factor, spacing, relax_seed, budget,
+    ) {
+        Err(original @ Error::Solve(..))
+            if factor.is_some_and(|f| f > 1.)
+                && !slots.iter().any(|slot| Some(slot) != slots.first()) =>
+        {
+            let target = disk.faces.len() as f64 * factor.unwrap();
+            let source = RowSource::shared(disk, budget)?;
+            for seed_factor in [0.98, 0.9, 0.8] {
+                let seed = match build_rows(
+                    disk,
+                    slots,
+                    masks,
+                    axes,
+                    Some(seed_factor),
+                    spacing,
+                    false,
+                    budget,
+                ) {
+                    Ok(Some((seed, _))) => seed,
+                    Ok(None) | Err(Error::Solve(..)) => continue,
+                    Err(error) => return Err(error),
+                };
+                for count in [target, target * 1.2] {
+                    if let Some(layout) =
+                        refine_generated_rows(&seed, &source, masks, axes, relax, count, budget)?
+                        && layout.input.2.len() > disk.faces.len()
+                        && crate::region_context::untangle::layout_clear(
+                            &disk.source,
+                            &disk.ring,
+                            &disk.faces,
+                            &layout.input.1,
+                            &layout.input.2,
+                            budget,
+                        )?
+                    {
+                        let labels =
+                            vec![slots.first().copied().unwrap_or(0); layout.input.2.len()];
+                        return Ok(Some((layout, labels)));
+                    }
+                }
+            }
+            return Err(original);
+        }
+        result => result?,
+    };
+    let reduction = factor.or_else(|| (spacing > 1).then(|| 1. / (spacing as f64).powi(2)));
+    if let (Some((layout, _)), Some(factor)) = (&result, reduction)
+        && factor < 1.
+        && !slots.iter().any(|s| Some(s) != slots.first())
+    {
+        let target = disk.faces.len() as f64 * factor;
+        let (n, points, faces) = layout.input.as_ref();
+        if faces.len() as f64 > target + 0.5 {
+            let quads = faces
+                .iter()
+                .map(|f| f.as_slice().try_into().ok().map(Some))
+                .collect::<Option<Vec<_>>>();
+            if let Some(quads) = quads {
+                let source = RowSource::shared(disk, budget)?;
+                match coarsen_rows(
+                    *n,
+                    points.clone(),
+                    quads,
+                    &source,
+                    slots,
+                    masks,
+                    axes,
+                    relax,
+                    target,
+                    true,
+                    budget,
+                ) {
+                    Ok(Some(reduced)) => {
+                        let layout = &reduced.0.input;
+                        if crate::region_context::untangle::layout_clear(
+                            &disk.source,
+                            &disk.ring,
+                            &disk.faces,
+                            &layout.1,
+                            &layout.2,
+                            budget,
+                        )? {
+                            return Ok(Some(reduced));
+                        }
+                    }
+                    Ok(None) | Err(Error::Timeout) => (),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    if relax && !relax_seed && result.is_some() {
+        match build_rows(disk, slots, masks, axes, factor, spacing, true, budget) {
+            Ok(Some(relaxed)) => return Ok(Some(relaxed)),
+            Ok(None) | Err(Error::Solve(..) | Error::Timeout) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rows(
+    disk: &DiskInput,
+    slots: &[i32],
+    masks: &[u8],
+    axes: &[usize],
+    factor: Option<f64>,
+    spacing: usize,
+    relax: bool,
+    budget: &Budget,
+) -> Result<Option<(Expanded, Vec<i32>)>, Error> {
     if !disk.complete_rim
         || disk.faces.is_empty()
         || disk.ring.len() < 4
@@ -420,7 +509,6 @@ pub(super) fn build(
     if mixed && !masks.is_empty() {
         return bridge::material_sections(disk, slots, masks, axes, factor, spacing, relax, budget);
     }
-    let n = disk.ring.len();
     let ctx = &disk.source;
     let first: Vec<_> = disk.ring.iter().map(|&v| ctx.point(v)).collect();
     let circumference = perimeter(&first);
@@ -431,35 +519,55 @@ pub(super) fn build(
         .fold(0., f64::max);
     // Shallow, ordinarily sampled disks already have a broad layout search.
     let deep = depth > circumference / std::f64::consts::TAU;
-    if deep || (factor.is_some_and(|d| d < 1.) && disk.faces.len() > n * n) {
-        for by_shape in [false, true] {
-            if let Some(result) = candidate(
-                disk,
-                slots,
-                masks,
-                axes,
-                factor,
-                spacing,
-                relax,
-                by_shape,
-                &first,
-                circumference,
-                depth,
-                deep,
-                budget,
+    if !mixed
+        && (deep || !single_sheet(&disk.source, disk.ring.clone(), disk.faces.clone(), budget)?)
+        && let Some((layout, labels, _)) = transverse::build(
+            disk,
+            slots.first().copied().unwrap_or(0),
+            masks,
+            axes,
+            factor,
+            spacing,
+            relax,
+            None,
+            budget,
+        )?
+    {
+        return Ok(Some((layout, labels)));
+    }
+    if deep && !mixed {
+        let end = end_faces(disk, depth, budget)?;
+        if !end.is_empty() && end.len() < disk.faces.len() {
+            let labels: Vec<_> = disk
+                .faces
+                .iter()
+                .map(|f| i32::from(end.contains(f)))
+                .collect();
+            if let Some((layout, _)) = bridge::material_sections(
+                disk, &labels, masks, axes, factor, spacing, relax, budget,
             )? {
-                return Ok(Some(result));
+                let materials = vec![slots.first().copied().unwrap_or(0); layout.input.2.len()];
+                return Ok(Some((layout, materials)));
             }
         }
     }
     if mixed {
         bridge::material_sections(disk, slots, masks, axes, factor, spacing, relax, budget)
     } else {
+        let grid_factor = factor.or_else(|| (spacing > 1).then(|| 1. / (spacing as f64).powi(2)));
         if (factor.is_some()
-            || (spacing == 1
-                && !single_sheet(&disk.source, disk.ring.clone(), disk.faces.clone(), budget)?))
-            && let Some(layout) =
-                surface_grid::fit(disk, slots, masks, axes, factor, relax, true, None, budget)?
+            || !single_sheet(&disk.source, disk.ring.clone(), disk.faces.clone(), budget)?)
+            && let Some(layout) = surface_grid::fit(
+                disk,
+                slots,
+                masks,
+                axes,
+                grid_factor,
+                relax,
+                true,
+                None,
+                budget,
+            )?
         {
             return Ok(Some(layout));
         }
@@ -503,55 +611,7 @@ pub(super) fn build(
             }
             inset
         };
-        // An all-quad source can also change its existing quads toward the target: coarsen
-        // them for a reduction, refine their rows for an increase. That alternative runs
-        // alongside the inset and is used when the inset fails or is cut short.
-        if !disk.all_quads() || wanted == disk.faces.len() as f64 {
-            return Ok(Some(labelled(inset(budget)?)));
-        }
-        let reduction = wanted < disk.faces.len() as f64;
-        let alternative = |budget: &Budget| -> Result<Option<(Expanded, Vec<i32>)>, Error> {
-            if reduction {
-                coarsen_source_quads(
-                    disk,
-                    slots,
-                    masks,
-                    axes,
-                    relax,
-                    wanted,
-                    factor.is_some(),
-                    budget,
-                )
-            } else {
-                Ok(refine_source_rows(
-                    &disk.source,
-                    &disk.faces,
-                    &disk.vertices,
-                    &disk.ring,
-                    masks,
-                    axes,
-                    relax,
-                    wanted,
-                    budget,
-                )?
-                .map(labelled))
-            }
-        };
-        let (inset, alternative) = crate::budget::prefer(
-            budget,
-            inset,
-            |inset| matches!(inset, Err(Error::Solve(..) | Error::Timeout)),
-            alternative,
-            |alternative| matches!(alternative, Ok(Some(_))),
-        );
-        match (inset, alternative) {
-            (Ok(layout), _) => Ok(Some(labelled(layout))),
-            (Err(_), Some(Ok(Some(changed)))) => Ok(Some(changed)),
-            // An increase whose inset was refused offers only its changed rows.
-            (Err(Error::Solve(..)), Some(Ok(None))) if !reduction => Ok(None),
-            (Err(reason), Some(Ok(None) | Err(Error::Timeout)) | None) => Err(reason),
-            (Err(_), Some(Err(error))) => Err(error),
-        }
+        inset(budget).map(|layout| Some(labelled(layout)))
     }
 }
 
@@ -637,37 +697,26 @@ fn fit_inset_density(
 
 /// Refine connected depth rows while pinning every vertex on the supplied boundary loops.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn refine_source_rows(
-    ctx: &RegionContext,
-    members: &BTreeSet<usize>,
-    member_vertices: &BTreeSet<usize>,
-    rim: &[usize],
+fn refine_generated_rows(
+    layout: &Expanded,
+    source: &RowSource,
     masks: &[u8],
     axes: &[usize],
     relax: bool,
     wanted: f64,
     budget: &Budget,
 ) -> Result<Option<Expanded>, Error> {
-    let mut vertices = rim.to_vec();
-    let boundary: BTreeSet<_> = vertices.iter().copied().collect();
-    vertices.extend(member_vertices.iter().filter(|v| !boundary.contains(v)));
-    let indices: BTreeMap<_, _> = vertices.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-    let original: Vec<_> = vertices.iter().map(|&v| ctx.point(v)).collect();
-    let mut polygons = Vec::new();
-    let mut neighbors = vec![Vec::new(); vertices.len()];
-    for &face in members {
-        budget.check()?;
-        let corners = ctx.corners(face);
-        let polygon: Vec<_> = corners.iter().map(|&v| indices[&(v as usize)]).collect();
+    let (boundary, original, polygons) = layout.input.as_ref();
+    let mut neighbors = vec![Vec::new(); original.len()];
+    for polygon in polygons {
         for (&a, &b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
             neighbors[a].push(b);
             neighbors[b].push(a);
         }
-        polygons.push(polygon);
     }
-    let mut depth = vec![usize::MAX; vertices.len()];
-    depth[..rim.len()].fill(0);
-    let mut queue: std::collections::VecDeque<_> = (0..rim.len()).collect();
+    let mut depth = vec![usize::MAX; original.len()];
+    depth[..*boundary].fill(0);
+    let mut queue: std::collections::VecDeque<_> = (0..*boundary).collect();
     while let Some(v) = queue.pop_front() {
         budget.check()?;
         for &u in &neighbors[v] {
@@ -678,7 +727,7 @@ pub(super) fn refine_source_rows(
         }
     }
     let mut widths = BTreeMap::<usize, (f64, usize)>::new();
-    for polygon in &polygons {
+    for polygon in polygons {
         let levels: Vec<_> = polygon.iter().map(|&v| depth[v]).collect();
         if levels.contains(&usize::MAX) {
             return Ok(None);
@@ -703,8 +752,7 @@ pub(super) fn refine_source_rows(
     let mut count = polygons.len();
     for (level, _) in widths {
         active.insert(level);
-        let (points, mut faces) =
-            insert_surface_rows(&original, &polygons, &depth, &active, budget)?;
+        let (points, mut faces) = insert_surface_rows(original, polygons, &depth, &active, budget)?;
         if (faces.len() as f64 - wanted).abs() < (count as f64 - wanted).abs()
             && check_cells(&points, &mut faces, "Invalid inserted row").is_ok()
         {
@@ -714,12 +762,14 @@ pub(super) fn refine_source_rows(
             active.remove(&level);
         }
     }
-    let Some((points, faces)) = best else {
+    let Some((mut points, faces)) = best else {
         return Ok(None);
     };
-    let source = RowSource::for_faces(ctx, members, budget)?;
+    for point in &mut points[original.len()..] {
+        *point = source.guide.nearest(*point, budget)?.0;
+    }
     Ok(verify(
-        rim.len(),
+        *boundary,
         points,
         faces,
         Vec::new(),
@@ -728,7 +778,7 @@ pub(super) fn refine_source_rows(
         relax,
         &[],
         source.area,
-        &source,
+        source,
         budget,
     )?
     .map(|(layout, _)| layout))
@@ -822,7 +872,7 @@ pub(super) fn coarsen_source_quads(
     let boundary: BTreeSet<_> = vertices.iter().copied().collect();
     vertices.extend(disk.vertices.iter().filter(|v| !boundary.contains(v)));
     let indices: BTreeMap<_, _> = vertices.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-    let mut points: Vec<_> = vertices.iter().map(|&v| disk.source.point(v)).collect();
+    let points: Vec<_> = vertices.iter().map(|&v| disk.source.point(v)).collect();
     let mut quads: Vec<Option<[usize; 4]>> = Vec::with_capacity(disk.faces.len());
     for &face in &disk.faces {
         let corners = disk.source.corners(face);
@@ -833,6 +883,37 @@ pub(super) fn coarsen_source_quads(
             indices[&(corners[i] as usize)]
         })));
     }
+    let source = RowSource::shared(disk, budget)?;
+    coarsen_rows(
+        n,
+        points,
+        quads,
+        &source,
+        slots,
+        masks,
+        axes,
+        relax,
+        wanted,
+        retain_partial,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coarsen_rows(
+    n: usize,
+    mut points: Vec<Point>,
+    mut quads: Vec<Option<[usize; 4]>>,
+    source: &RowSource,
+    slots: &[i32],
+    masks: &[u8],
+    axes: &[usize],
+    relax: bool,
+    wanted: f64,
+    retain_partial: bool,
+    budget: &Budget,
+) -> Result<Option<(Expanded, Vec<i32>)>, Error> {
+    let initial = quads.len();
     let mut alive = quads.len();
     let remove = (alive as f64 - wanted).round_ties_even();
     if remove < 1. {
@@ -856,7 +937,6 @@ pub(super) fn coarsen_source_quads(
         .enumerate()
         .map(|(v, faces)| if v < n { faces.len() as i64 } else { 4 })
         .collect();
-    let source = RowSource::shared(disk, budget)?;
     let mut history = Vec::new();
     // One vertex map per enabled reflection. A merge is applied together with its
     // reflected images, so the result keeps the symmetry its checks require.
@@ -1027,11 +1107,31 @@ pub(super) fn coarsen_source_quads(
                     around.insert((v, g));
                 }
             }
-            // Overlapping neighborhoods would make one merge change another's test.
-            let mut owner = BTreeMap::new();
-            for &(v, g) in &around {
-                if *owner.entry(v).or_insert(g) != g {
+            // Reflected merges can share an unchanged corner. They cannot both
+            // rewrite the same face or leave a shared interior corner with two faces.
+            let mut edited = BTreeSet::new();
+            let mut removed = BTreeMap::<usize, usize>::new();
+            for &(g, _, keep, lose, _) in &members {
+                let mut changed = faces[keep]
+                    .iter()
+                    .chain(&faces[lose])
+                    .copied()
+                    .collect::<BTreeSet<_>>();
+                if changed.iter().any(|f| edited.contains(f)) {
                     continue 'ranked;
+                }
+                edited.append(&mut changed);
+                for v in quads[g]
+                    .unwrap()
+                    .into_iter()
+                    .filter(|&v| v != keep && v != lose)
+                {
+                    let count = removed.entry(v).or_default();
+                    *count += 1;
+                    let minimum = if v < n { 1 } else { 3 };
+                    if faces[v].len() < *count + minimum {
+                        continue 'ranked;
+                    }
                 }
             }
             let mut place = if kept < n {
@@ -1113,7 +1213,7 @@ pub(super) fn coarsen_source_quads(
         }
     }
     // A Density request can keep a smaller step when the full reduction fails.
-    while alive < disk.faces.len() {
+    while alive < initial {
         budget.check()?;
         let mut ids = vec![usize::MAX; points.len()];
         let mut kept_points = points[..n].to_vec();
@@ -1135,7 +1235,7 @@ pub(super) fn coarsen_source_quads(
             );
         }
         let labels = vec![slots.first().copied().unwrap_or(0); faces.len()];
-        if let Some(fitted) = verify(
+        match verified(
             n,
             kept_points,
             faces,
@@ -1145,10 +1245,12 @@ pub(super) fn coarsen_source_quads(
             relax,
             &[],
             source.area,
-            &source,
+            source,
             budget,
-        )? {
-            return Ok(Some(fitted));
+        ) {
+            Ok(fitted) => return Ok(Some(fitted)),
+            Err(Error::Solve(..)) => (),
+            Err(error) => return Err(error),
         }
         let Some((saved, replaced, before)) = history.pop() else {
             break;
@@ -1187,435 +1289,6 @@ fn end_faces(disk: &DiskInput, depth: f64, budget: &Budget) -> Result<BTreeSet<u
         }
     }
     Ok(end)
-}
-
-/// The source's own face strips from the rim inward: one measured contour per strip.
-/// Nothing here depends on the requested density, so Density trials share one result.
-struct Peel {
-    sections: Vec<Section>,
-    /// Material slot and physical area of the strip between consecutive sections.
-    bands: Vec<(i32, f64)>,
-    anchors: Vec<usize>,
-    /// Source faces inside the last contour, with their material slots.
-    remaining: Vec<(usize, i32)>,
-    /// The last contour's source vertices.
-    original: Vec<usize>,
-    single: bool,
-    core_count: usize,
-}
-
-fn peel(
-    disk: &DiskInput,
-    slots: &[i32],
-    by_shape: bool,
-    deep: bool,
-    depth: f64,
-    budget: &Budget,
-) -> Result<Option<Peel>, Error> {
-    let n = disk.ring.len();
-    let ctx = &disk.source;
-    let points_of = |ring: &[usize]| ring.iter().map(|&v| ctx.point(v)).collect::<Vec<_>>();
-    let first = points_of(&disk.ring);
-    let labels: BTreeMap<_, _> = disk
-        .faces
-        .iter()
-        .copied()
-        .zip(slots.iter().copied())
-        .collect();
-    let slot = |f: usize| labels.get(&f).copied().unwrap_or(0);
-    let mut original = disk.ring.clone();
-    let mut remaining = disk.faces.clone();
-    let mut edges = disk.barriers.clone();
-    let mut sections = vec![Section {
-        points: first,
-        distance: 0.,
-    }];
-    let mut bands = Vec::new();
-    let mut anchors = vec![0];
-    let mut previous_steps: Vec<[f64; 3]> = Vec::new();
-    let end = if by_shape {
-        let end = end_faces(disk, depth, budget)?;
-        if end.is_empty()
-            || end.len() == remaining.len()
-            || end.iter().any(|&f| slot(f) != slot(*end.first().unwrap()))
-        {
-            return Ok(None);
-        }
-        Some(end)
-    } else {
-        None
-    };
-    while !remaining.is_empty() {
-        budget.check()?;
-        if end.as_ref() == Some(&remaining) {
-            break;
-        }
-        let cut: BTreeSet<_> = if let Some(end) = &end {
-            remaining.difference(end).copied().collect()
-        } else {
-            edges
-                .iter()
-                .flat_map(|&e| ctx.linked(e))
-                .map(|&f| f as usize)
-                .filter(|f| remaining.contains(f))
-                .collect()
-        };
-        if cut.is_empty() || cut.len() == remaining.len() {
-            break;
-        }
-        let label = slot(*cut.first().unwrap());
-        if cut.iter().any(|&f| slot(f) != label) {
-            break;
-        }
-        let next: BTreeSet<_> = cut
-            .iter()
-            .flat_map(|&f| ctx.face_edges(f))
-            .map(|&e| e as usize)
-            .filter(|&e| {
-                ctx.linked(e)
-                    .iter()
-                    .any(|&f| remaining.contains(&(f as usize)) && !cut.contains(&(f as usize)))
-            })
-            .collect();
-        let (mut loops, branches) =
-            crate::region_context::boundary::trace(&ctx.mesh.topology, &next);
-        if loops.len() != 1 || !branches.is_empty() {
-            break;
-        }
-        let mut ring = loops.pop().unwrap();
-        // A shrinking perimeter across an existing quad grid marks the start of
-        // its core. Preserve its row junctions instead of rebuilding them as strips.
-        if !bands.is_empty()
-            && ring.len() != original.len()
-            && remaining.iter().all(|&f| ctx.corners(f).len() == 4)
-        {
-            break;
-        }
-        let old: BTreeSet<_> = original.iter().copied().collect();
-        let inside: BTreeSet<_> = ring.iter().copied().collect();
-        if ring.len() < 4
-            || !ring.len().is_multiple_of(2)
-            || !old.is_disjoint(&inside)
-            || !by_shape
-                && cut.iter().any(|&f| {
-                    ctx.corners(f)
-                        .iter()
-                        .any(|&v| !old.contains(&(v as usize)) && !inside.contains(&(v as usize)))
-                })
-        {
-            break;
-        }
-        let follows = ctx
-            .linked(*next.first().unwrap())
-            .iter()
-            .map(|&f| f as usize)
-            .filter(|f| remaining.contains(f) && !cut.contains(f))
-            .any(|f| {
-                let face = ctx.corners(f);
-                ring.iter()
-                    .zip(ring.iter().cycle().skip(1))
-                    .any(|(&a, &b)| {
-                        face.iter()
-                            .zip(face.iter().cycle().skip(1))
-                            .any(|(&u, &v)| a == u as usize && b == v as usize)
-                    })
-            });
-        if !follows {
-            ring.reverse();
-        }
-        let last = &sections.last().unwrap().points;
-        let current = points_of(&ring);
-        let samples = last.len().min(32);
-        let linked = if !by_shape && ring.len() == original.len() {
-            let candidates: Vec<_> = cut
-                .iter()
-                .flat_map(|&f| ctx.face_edges(f))
-                .filter_map(|&e| {
-                    let [a, b] = ctx.ends(e as usize);
-                    if a == original[0] && inside.contains(&b) {
-                        Some(b)
-                    } else if b == original[0] && inside.contains(&a) {
-                        Some(a)
-                    } else {
-                        None
-                    }
-                })
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            (candidates.len() == 1)
-                .then(|| ring.iter().position(|v| v == &candidates[0]))
-                .flatten()
-        } else {
-            None
-        };
-        let start = linked.unwrap_or_else(|| {
-            (0..ring.len())
-                .min_by(|&a, &b| {
-                    let cost = |i: usize| {
-                        (0..samples)
-                            .map(|j| {
-                                let u = j as f64 / samples as f64;
-                                length(
-                                    along(last, u),
-                                    along(&current, u + i as f64 / ring.len() as f64),
-                                )
-                                .powi(2)
-                            })
-                            .sum::<f64>()
-                    };
-                    cost(a).total_cmp(&cost(b))
-                })
-                .unwrap()
-        });
-        ring.rotate_left(start);
-        let current = points_of(&ring);
-        let mut steps = Vec::with_capacity(last.len());
-        let mut travel = 0.;
-        for (j, &p) in last.iter().enumerate() {
-            let q = along(&current, j as f64 / last.len() as f64);
-            travel += length(p, q);
-            steps.push(std::array::from_fn(|k| f64::from(q[k]) - f64::from(p[k])));
-        }
-        travel /= last.len() as f64;
-        if travel == 0. {
-            break;
-        }
-        let area = 0.5 * (perimeter(last) + perimeter(&current)) * travel;
-        let index = sections.len() - 1;
-        let turned = previous_steps.len() == steps.len()
-            && previous_steps
-                .iter()
-                .zip(&steps)
-                .filter(|(a, b)| dot(**a, **b) < 0.8 * (dot(**a, **a) * dot(**b, **b)).sqrt())
-                .count()
-                * 2
-                >= steps.len();
-        if index > 0
-            && (turned
-                || bands.last().is_some_and(|&(s, _)| s != label)
-                || sections[index - 1].points.len() != last.len()
-                || current.len() != last.len())
-            && anchors.last() != Some(&index)
-        {
-            anchors.push(index);
-        }
-        bands.push((label, area));
-        previous_steps = steps;
-        sections.push(Section {
-            points: current,
-            distance: sections[index].distance + travel,
-        });
-        for f in cut {
-            remaining.remove(&f);
-        }
-        original = ring;
-        edges = next;
-    }
-    if bands.is_empty() || (!deep && bands.len() < n) {
-        return Ok(None);
-    }
-    anchors.push(bands.len());
-    let single = remaining.len() == 1 || by_shape;
-    if !by_shape && single && ctx.corners(*remaining.first().unwrap()).len() != original.len() {
-        return Ok(None);
-    }
-    if !single && remaining.iter().any(|&f| ctx.corners(f).len() != 4) {
-        return Ok(None);
-    }
-    let k = original.len();
-    let core_count = if single {
-        (k / 4) * (k / 2 - k / 4)
-    } else {
-        remaining.len()
-    };
-    // A density factor leaves the generated cap out of `requested`; bound it here.
-    if single && core_count > 65536 {
-        return Ok(None);
-    }
-    Ok(Some(Peel {
-        sections,
-        bands,
-        anchors,
-        remaining: remaining.into_iter().map(|f| (f, slot(f))).collect(),
-        original,
-        single,
-        core_count,
-    }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn candidate(
-    disk: &DiskInput,
-    slots: &[i32],
-    masks: &[u8],
-    axes: &[usize],
-    factor: Option<f64>,
-    spacing: usize,
-    relax: bool,
-    by_shape: bool,
-    first: &[Point],
-    circumference: f64,
-    depth: f64,
-    deep: bool,
-    budget: &Budget,
-) -> Result<Option<(Expanded, Vec<i32>)>, Error> {
-    let n = disk.ring.len();
-    let ctx = &disk.source;
-    let key = (
-        disk.ring.clone(),
-        disk.faces.iter().copied().collect(),
-        slots.to_vec(),
-        by_shape,
-        disk.center.map(f32::to_bits),
-        disk.normal.map(f32::to_bits),
-    );
-    let Some(peel) = retained(&ctx.row_cache.peels, key, || {
-        Ok(peel(disk, slots, by_shape, deep, depth, budget)?.map(Arc::new))
-    })?
-    else {
-        return Ok(None);
-    };
-    let (sections, bands) = (&peel.sections, &peel.bands);
-    let (single, core_count) = (peel.single, peel.core_count);
-    let mut anchors = peel.anchors.clone();
-    let area = bands.iter().map(|&(_, a)| a).sum::<f64>();
-    let requested = factor.map_or_else(
-        || core_count as f64 + area / (spacing as f64 * circumference / n as f64).powi(2),
-        |d| disk.faces.len() as f64 * d,
-    );
-    if !requested.is_finite() || requested > 65536. {
-        return Ok(None);
-    }
-    // Keep a measured source contour wherever skipping it would straighten a bend.
-    let deviation = 0.2 * (area / requested.max(1.)).sqrt();
-    let mut spans: Vec<_> = anchors.windows(2).map(|w| (w[0], w[1])).collect();
-    while let Some((a, b)) = spans.pop() {
-        budget.check()?;
-        if b <= a + 1 || sections[a].points.len() != sections[b].points.len() {
-            continue;
-        }
-        let mut worst = (deviation, 0);
-        for j in a + 1..b {
-            let f = (sections[j].distance - sections[a].distance)
-                / (sections[b].distance - sections[a].distance);
-            for ((&p, &q), &r) in sections[a]
-                .points
-                .iter()
-                .zip(&sections[b].points)
-                .zip(&sections[j].points)
-            {
-                let d = length(mix(p, q, f), r);
-                if d > worst.0 {
-                    worst = (d, j);
-                }
-            }
-        }
-        if worst.1 != 0 {
-            anchors.push(worst.1);
-            spans.extend([(a, worst.1), (worst.1, b)]);
-        }
-    }
-    anchors.sort_unstable();
-    let mut points = first.to_vec();
-    let mut faces = Vec::new();
-    let mut materials = Vec::new();
-    let mut fixed = Vec::new();
-    let mut lower: Vec<usize> = (0..n).collect();
-    for interval in anchors.windows(2) {
-        let (a, b) = (interval[0], interval[1]);
-        let upper: Vec<_> = (points.len()..points.len() + sections[b].points.len()).collect();
-        points.extend_from_slice(&sections[b].points);
-        fixed.extend_from_slice(&upper);
-        let share = bands[a..b].iter().map(|&(_, s)| s).sum::<f64>() / area;
-        let height = (((requested - core_count as f64) * share / upper.len() as f64).round()
-            as usize)
-            .max(1);
-        let (uv, polys, _) = match crate::band_build::sector_layout(
-            lower.len(),
-            upper.len(),
-            height,
-            0,
-            true,
-            None,
-            budget,
-        ) {
-            Ok(v) => v,
-            Err(Error::Solve(..)) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let mut ids = Vec::with_capacity(uv.len());
-        for (lo, hi, v) in uv {
-            if v == 0. {
-                ids.push(lower[(lo * lower.len() as f64).round() as usize % lower.len()]);
-                continue;
-            }
-            if v == 1. {
-                ids.push(upper[(hi * upper.len() as f64).round() as usize % upper.len()]);
-                continue;
-            }
-            let distance = sections[a].distance * (1. - v) + sections[b].distance * v;
-            let j = a + sections[a..b]
-                .partition_point(|s| s.distance <= distance)
-                .saturating_sub(1);
-            let t = (distance - sections[j].distance)
-                / (sections[j + 1].distance - sections[j].distance);
-            let u = lo * (1. - v) + hi * v;
-            ids.push(points.len());
-            points.push(mix(
-                along(&sections[j].points, u),
-                along(&sections[j + 1].points, u),
-                t,
-            ));
-        }
-        for f in polys {
-            faces.push(f.iter().map(|&i| ids[i]).collect());
-            materials.push(bands[a].0);
-        }
-        lower = upper;
-    }
-    if single {
-        let _ = cap(
-            &lower,
-            lower.len() / 4,
-            &mut points,
-            &mut faces,
-            None,
-            |_, _| Ok(()),
-        )?;
-        materials.resize(faces.len(), peel.remaining[0].1);
-    } else {
-        let mut ids: BTreeMap<_, _> = peel.original.iter().copied().zip(lower).collect();
-        for &(f, slot) in &peel.remaining {
-            faces.push(
-                ctx.corners(f)
-                    .iter()
-                    .map(|&v| {
-                        *ids.entry(v as usize).or_insert_with(|| {
-                            points.push(ctx.point(v as usize));
-                            points.len() - 1
-                        })
-                    })
-                    .collect(),
-            );
-            materials.push(slot);
-        }
-    }
-    // Align strip templates to the oriented source rim before joining the core.
-    let strip_faces = faces.len() - core_count;
-    if faces[..strip_faces].iter().any(|f| {
-        f.iter()
-            .zip(f.iter().cycle().skip(1))
-            .any(|(&a, &b)| a == 1 && b == 0)
-    }) {
-        for f in &mut faces[..strip_faces] {
-            f.reverse();
-        }
-    }
-    let source = RowSource::shared(disk, budget)?;
-    verify(
-        n, points, faces, materials, masks, axes, relax, &fixed, area, &source, budget,
-    )
 }
 
 /// Triangulated source faces with their distance index.
@@ -1776,14 +1449,12 @@ pub(crate) fn fit_connectivity(
     .map(|v| v.0)
 }
 
-type PeelKey = (Vec<usize>, Vec<usize>, Vec<i32>, bool, [u32; 3], [u32; 3]);
 type DevelopedKey = (Vec<usize>, Vec<usize>);
 /// Density-independent surface-row preparation for the disks of one coordinate phase.
 /// Density trials and recovery candidates prepare a new disk per target over the same faces.
 #[derive(Default)]
 pub(crate) struct RowCache {
     grids: Mutex<Vec<(surface_grid::Key, Arc<surface_grid::Map>)>>,
-    peels: Mutex<Vec<(PeelKey, Option<Arc<Peel>>)>>,
     sources: Mutex<Vec<(Vec<usize>, Arc<RowSource>)>>,
     developed: Mutex<Vec<(DevelopedKey, Arc<Developed>)>>,
     /// Ring counts whose every grid core was refused. The refusal does not depend on

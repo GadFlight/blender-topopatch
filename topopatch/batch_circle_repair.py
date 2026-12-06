@@ -69,7 +69,7 @@ def valid_surface(planner: Planner, positions: dict[int, Vector], faces: list[in
 
 def plan(planner: Planner, ring: tuple[int, ...], faces: tuple[int, ...],
          targets: dict[int, Vector], normal: Vector, deadline: float | None, *,
-         reference: dict[int, Vector] | None = None, mirrored: bool = False) -> Result:
+         reference: dict[int, Vector] | None = None) -> Result:
     """Validate fixed polygons, then widen and repair the transition without source handles."""
     geometry.check_deadline(deadline, 'checking the reshaped faces')
     center = sum((targets[v] for v in ring), Vector())/len(ring)
@@ -109,4 +109,4 @@ def plan(planner: Planner, ring: tuple[int, ...], faces: tuple[int, ...],
         raise geometry.CircleRetry('The boundary has no measurable perimeter')
     goal = sum((targets[a]-targets[b]).length for a, b in zip(ring, ring[1:]+ring[:1]))
     return planner.plan(targets, set(ring), set(pinned), radius, 3*max(1., goal/perimeter),
-                        deadline, label='circle', validation='INTRINSIC' if mirrored else 'NONE')
+                        deadline, label='circle', validation='INTRINSIC')

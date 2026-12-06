@@ -91,3 +91,17 @@ def valid_polygon(source: list[Vector]) -> bool:
         else:
             valid &= product>margin
     return valid
+
+
+def check_cells(coords: np.ndarray[tuple[int,...],np.dtype[np.float32]],faces: list[tuple[int,...]],
+                deadline: float | None) -> bool:
+    offsets=np.asarray([0,*np.cumsum([len(f) for f in faces])],dtype=np.int32)
+    invalid=failures(coords[[v for f in faces for v in f]],offsets,deadline)
+    for i in invalid:
+        faces[i]=faces[i][1:]+faces[i][:1]
+    if invalid:
+        repaired=[faces[i] for i in invalid]
+        ends=np.asarray([0,*np.cumsum([len(f) for f in repaired])],dtype=np.int32)
+        if failures(coords[[v for f in repaired for v in f]],ends,deadline):
+            return False
+    return True

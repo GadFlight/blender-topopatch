@@ -129,8 +129,6 @@ class ProjectionStatus:
     coarse_spacing: int = 1
     coarse_auto: bool = False
     coarse_start: int | None = None  # Automatic start of the first region reached, if any.
-    source_comparisons: int = 0
-    source_retained: bool = False
     material_coarse_retained: bool = False
     coarse_fallback: bool = False
     coarse_used: list[int] = field(default_factory=list)
@@ -159,6 +157,10 @@ class ProjectionStatus:
         parts: list[str] = []
         if self.alternate_layout:
             parts.append('Used an alternative fill because the requested layout could not fit.')
+        if self.density_match is not None and not self.density_scan:
+            ratio,_=self.density_match
+            if ratio<.5 or ratio>2.:
+                parts.append(f'The fill reached {ratio:.0%} of the requested density.')
         if self.dome_disabled:
             parts.append(f'Used {flat_label} because the empty hole has no center height for Dome.')
         if self.folded_source:
@@ -315,8 +317,6 @@ class ProjectionStatus:
         self.coarse_spacing, self.coarse_auto = saved.coarse_spacing, saved.coarse_auto
         self.coarse_start, self.coarse_fallback = saved.coarse_start, saved.coarse_fallback
         self.coarse_used = list(saved.coarse_used)
-        self.source_comparisons = saved.source_comparisons
-        self.source_retained = saved.source_retained
         self.material_coarse_retained = saved.material_coarse_retained
         self.guided_search, self.search_limited = saved.guided_search, saved.search_limited
         self.projection_started = saved.projection_started

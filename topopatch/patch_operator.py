@@ -72,6 +72,7 @@ class PatchOperation(BudgetOperation):
         result_warning: str
         allow_repair_intersections: bool = False
         surface_tolerance: float = .5
+        adaptive_surface_tolerance: float = batch_surface_rows.STANDARD_TOLERANCE
         goal_shape: GoalShape = 'ORIGINAL'
         boundary_changed: bool = False
         density_station: float = 0.
@@ -88,6 +89,9 @@ class PatchOperation(BudgetOperation):
         surface_tolerance: FloatProperty(name='Surface Tolerance',default=.5,min=.01,soft_max=3.,
             precision=2,options={'SKIP_SAVE'},description='Maximum sampled surface gap in fitted face widths; '
             + '1 allows one width. Higher values allow a looser approximation')
+        adaptive_surface_tolerance: FloatProperty(name='Surface Tolerance',
+            default=batch_surface_rows.STANDARD_TOLERANCE,min=.01,soft_max=3.,precision=2,
+            options={'SKIP_SAVE'},description='Maximum sampled surface gap in fitted face widths')
         goal_shape: EnumProperty(
             options={'SKIP_SAVE'}, name='Goal Shape', default='ORIGINAL', items=[
                 ('FLAT', 'Flat', 'Flat interior with the existing boundary fixed'),
@@ -237,30 +241,7 @@ class PatchOperation(BudgetOperation):
                 shift=max((p-selection.data.point(v)).length for v,p in moved.items())
                 note=(f'Repaired intersecting source faces in a neighborhood of {len(moved)} vertices. '
                       + f'Maximum vertex movement {shift:.4g} mesh units.')
-                kept=mode=='RELAX' and not self.surrounding_layers and not self.relax_boundary
-                if (not kept and status.inset_density and density is not None and not status.density_scan
-                        and density_policy.count_target(density,density_scale,reference_count,numeric=True)==1.
-                        and not self.relax_interior and not self.surrounding_layers and not self.relax_boundary):
-                    # Keeping connectivity requires every reflected face to match.
-                    # A replacement can match by border alone and rebuild the interior.
-                    try:
-                        resolved=batch_region_input.regions(selection,deadline,allow_holes=True)
-                        images=batch_region_input.images(selection.data,resolved,constraints.maps,deadline)
-                    except CalculationLimit:
-                        raise
-                    except RefusedInput:
-                        pass
-                    else:
-                        faces={f for image in images for f in image.faces}
-                        if faces and all(len(selection.data.corners(f))==4 for f in images[0].faces):
-                            count=len(faces)
-                            status.density_counts=((count,count),)
-                            if reference_area:
-                                updated = selection.data.updated({v:(p.x,p.y,p.z) for v,p in moved.items()})
-                                status.density_reference = (density_scale,density,reference_area)
-                                status.density_match = density_policy.physical_fit(updated,faces,reference_area/density)
-                            kept=True
-                if kept:
+                if mode=='RELAX' and not self.surrounding_layers and not self.relax_boundary:
                     plan=Replacement.coordinate_plan(live,moved)
                     self.result_coordinates=plan.coordinates
                     self.shape_note=note
@@ -304,6 +285,8 @@ class PatchOperation(BudgetOperation):
             status.density_reference = (density_scale,target,reference_area)
             if self.base_patch is not None:
                 self.base_patch.status.density_reference = status.density_reference
+        if moved and self.base_patch is not None:
+            self.base_patch.repaired_source=selection.data
         if unrepaired is not None:
             note=f'Continued without repairing the selection. {unrepaired}'
         self.shape_note=note
@@ -350,9 +333,10 @@ class PatchOperation(BudgetOperation):
                 prior=self.prior_relax_publication
                 trial=self.base_patch.copy() if prior is not None else self.base_patch
                 try:
+                    fit_source=trial.repaired_source or acquisition.state.mesh
                     plan,count=relax_base(trial,self.surrounding_layers,self.relax_boundary,deadline,
-                        constraints=Constraints(acquisition.state.mesh,acquisition.reflection_input(deadline),deadline),
-                        smoothed_on=acquisition.state.mesh if self.relax_interior else None,
+                        constraints=Constraints(fit_source,acquisition.reflection_input(deadline),deadline),
+                        smoothed_on=fit_source if self.relax_interior else None,
                         original_surface=self.goal_shape=='ORIGINAL' and not trial.status.original_disabled,
                         refresh_interior=prior is not None)
                 except (CircleRetry,CalculationLimit) as error:
@@ -370,8 +354,11 @@ class PatchOperation(BudgetOperation):
                         trial.free()
                 status = self.base_patch.status
             else:
-                with batch_surface_rows.tolerance(self.surface_tolerance if status.inset_density
-                                                    else batch_surface_rows.STANDARD_TOLERANCE):
+                tolerance = self.surface_tolerance if status.inset_density else (
+                    self.adaptive_surface_tolerance if isinstance(self,AdaptivePatch)
+                    and self.interior=='ADAPTIVE' and self.goal_shape=='ORIGINAL'
+                    else batch_surface_rows.STANDARD_TOLERANCE)
+                with batch_surface_rows.tolerance(tolerance):
                     plan, count = self.plan_patch(live, mode, status, deadline, acquisition)
             try:
                 if status.density_reference is not None and plan.publication is not None:
@@ -387,17 +374,9 @@ class PatchOperation(BudgetOperation):
                         constraints = Constraints(acquisition.state.mesh,
                                                   acquisition.reflection_input(deadline), deadline)
                         plan.coordinates = constraints.checked_plan(plan.coordinates)
-                    if status.source_retained:
-                        self.result_coordinates = plan.coordinates
                     moved = plan.coordinates.moved_count(acquisition.state.mesh.source.positions)
                     unit = 'vertex' if moved == 1 else 'vertices'
-                    self.shape_note = (self.shape_note+' ' if self.shape_note else '') + ('Kept the original topology at the requested face count.'
-                        if status.source_retained and not status.source_comparisons and status.density_factor==1. else
-                        'A generated layout reproduced the original exactly. No distinct replacement was scored.'
-                        if status.source_retained and not status.source_comparisons else
-                        f'Kept original topology after scoring {status.source_comparisons} distinct ' +
-                        ('replacement.' if status.source_comparisons==1 else 'replacements.') if status.source_retained else
-                        f'Moved {moved} {unit}.' if moved else 'No vertices moved with these settings.')
+                    self.shape_note = (self.shape_note+' ' if self.shape_note else '') + (f'Moved {moved} {unit}.' if moved else 'No vertices moved with these settings.')
                 elif mode == 'RELAX':
                     raise ValueError('Relax planning must return a coordinate publication plan')
             except BaseException:
@@ -524,6 +503,8 @@ class AdaptivePatch(PatchOperation, DensityOperation):
         if self.interior in ('CONCENTRIC','CONCENTRIC_GRID'):
             layout.prop(self,'loops')
         if self.interior == 'ADAPTIVE':
+            if self.goal_shape=='ORIGINAL':
+                layout.prop(self,'adaptive_surface_tolerance')
             operation_ui.coarseness(layout, self, self.coarse_auto)
 
 

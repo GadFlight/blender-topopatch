@@ -12,6 +12,7 @@ use crate::{
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+#[cfg(test)]
 #[path = "band_rows.rs"]
 mod band_rows;
 
@@ -430,41 +431,6 @@ impl Band<'_> {
         std::array::from_fn(|i| {
             base[i] + t * (1. - t) * ((1. - t) * (da[i] - d[i]) - t * (db[i] - d[i]))
         })
-    }
-    fn rebuild_rows(
-        &self,
-        target: Option<f64>,
-        scan: i32,
-        tree: Option<&TriangleDistance>,
-        budget: &Budget,
-    ) -> Result<Option<Expanded>, Error> {
-        let mut vertices = self.rim.to_vec();
-        let fixed: BTreeSet<_> = self.rim.iter().copied().collect();
-        let inside: BTreeSet<_> = self
-            .faces
-            .iter()
-            .flat_map(|&f| self.source.topology.face_vertices(f))
-            .map(|&v| v as usize)
-            .filter(|v| !fixed.contains(v))
-            .collect();
-        vertices.extend(inside);
-        let local: HashMap<_, _> = vertices.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-        let points: Vec<_> = vertices.iter().map(|&v| self.source.point(v)).collect();
-        let polygons: Vec<_> = self
-            .faces
-            .iter()
-            .map(|&f| {
-                self.source
-                    .topology
-                    .face_vertices(f)
-                    .iter()
-                    .map(|&v| local[&(v as usize)])
-                    .collect()
-            })
-            .collect();
-        band_rows::rebuild(self.rim.len(), &points, &polygons, target, scan, budget)?
-            .map(|layout| self.project(layout, None, tree, budget))
-            .transpose()
     }
     fn construct(
         &self,
@@ -1243,42 +1209,7 @@ pub(crate) fn prepare(
                         best = Some(layout);
                     }
                 }
-                Ok(None) => {
-                    if trial == 0 && !empty && band.masks.is_empty() {
-                        let requested =
-                            (count_target || density != 1. || scan != 0).then_some(target);
-                        match py.detach(|| {
-                            let layout =
-                                band.rebuild_rows(requested, scan, tree.as_ref(), &budget)?;
-                            if let Some(layout) = &layout
-                                && !exterior.clear(&layout.input.1, &layout.input.2, &budget)?
-                            {
-                                return Err(Error::Solve(
-                                    "The band would worsen a crossing with an unselected face.",
-                                    0,
-                                ));
-                            }
-                            Ok(layout)
-                        }) {
-                            Ok(Some(layout))
-                                if crate::density_inset::density_distance(
-                                    layout.input.2.len() as f64 / reference,
-                                    density,
-                                    scan,
-                                )
-                                .is_some() =>
-                            {
-                                best = Some(layout);
-                                break;
-                            }
-                            Ok(_) => (),
-                            Err(error @ Error::Solve(..)) => {
-                                failures.insert(error.to_string());
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
-                }
+                Ok(None) => (),
                 Err(e)
                     if best.is_some()
                         && e.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) =>

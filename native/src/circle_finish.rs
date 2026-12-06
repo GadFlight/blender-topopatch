@@ -414,6 +414,8 @@ pub(crate) fn complete(
     if !Arc::ptr_eq(&origin.source, &source.mesh.topology) {
         return Err(Error::Invalid("Circle finishing belongs to another source").into());
     }
+    let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
+    let started = std::time::Instant::now();
     let (repair, layers, worst, outcome, junctions, limit) = crate::circle_transition::repair(
         phase,
         py,
@@ -421,9 +423,14 @@ pub(crate) fn complete(
         shaped,
         &maps,
         excluded.clone(),
-        options.constrained,
         budget.remaining(),
     )?;
+    if trace {
+        eprintln!(
+            "circle transition: {:.3}s, layers={layers}, outcome={outcome}",
+            started.elapsed().as_secs_f64()
+        );
+    }
     if outcome != "complete" {
         let error = SolveError::new_err("Retained Circle transition did not complete");
         crate::errors::failure(py, &error)?.repair(
@@ -577,6 +584,13 @@ pub(crate) fn complete(
             py.detach(|| reflected_copies(source, &layout, &boundary, images, &changed, &budget)),
         )?;
     }
+    if trace {
+        eprintln!(
+            "circle reflected copies: {:.3}s, copies={}",
+            started.elapsed().as_secs_f64(),
+            copies.len()
+        );
+    }
     let mut edits = vec![(
         canonical.clone(),
         faces.iter().copied().collect(),
@@ -664,6 +678,9 @@ pub(crate) fn complete(
         let actual = area
             .measure_rows(layout.input.1.as_flattened())
             .map_err(Error::Invalid)?;
+        if trace {
+            eprintln!("circle area: actual={actual:.9} target={:.9}", options.area);
+        }
         if !actual.is_finite() || (actual / options.area - 1.).abs() > 5e-6 {
             return Err(Error::Solve("The final faces do not preserve the requested area closely enough. This command promises exact area, so the result was discarded. Another Interior layout or Goal Shape may meet that constraint.", 0).into());
         }

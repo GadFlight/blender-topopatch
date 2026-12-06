@@ -64,6 +64,16 @@ fn density_options(factor: f64) -> Options {
     }
 }
 
+#[test]
+fn automatic_search_ceiling_does_not_reduce_surface_row_density() {
+    let mut options = density_options(1.);
+    options.spacing = 20;
+    options.density = None;
+    assert_eq!(options.row_request("ORIGINAL"), Some((None, 20, false)));
+    options.automatic = true;
+    assert_eq!(options.row_request("ORIGINAL"), Some((None, 1, false)));
+}
+
 // The family coordinator scores each fitted family once and publishes the one nearest the
 // requested count; with equal layout costs the family order breaks a tie. With two workers,
 // Developed starts before Plane, but Plane must be ranked before Developed.
@@ -185,7 +195,6 @@ fn coordinator_publishes_the_nearest_count_among_fitted_families() {
             Family::Rows,
             Family::Plane,
             Family::Developed,
-            Family::FaceInsets,
             Family::Planned,
         ]
         .iter()

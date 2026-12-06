@@ -14,7 +14,7 @@ from .analysis_engine import (PROJECTION_HIDDEN_MOVED, PROJECTION_MISMATCH,
                               PROJECTION_OPEN_RIM_MOVED)
 from .geometry import CircleRetry, check_deadline
 from . import batch_symmetry
-from .batch_data import Integers, MeshData, frozen
+from .batch_data import Integers, MeshData
 
 # Blender 5.2.2 transform_convert_mesh.cc uses this object-local matching distance.
 MIRROR_DISTANCE = 0.00002
@@ -52,7 +52,7 @@ def topology_rows(context: Context, data: MeshData, axes: tuple[int, ...],
             values = np.full(len(data.source.positions), -1, dtype=np.int32)
             for vertex, other in pairs.items():
                 values[vertex.index] = other.index
-            mapping = frozen(values)
+            mapping = batch_symmetry.complete_topology(data,axis,values,MIRROR_DISTANCE,deadline)
         rows.append((axis, mapping))
     check_deadline(deadline, 'matching mirrored topology')
     return tuple(rows)

@@ -81,7 +81,8 @@ def initialize() -> None:
     root = Path(__file__).parent
     paths = [*root.glob('*.py'),
              *root.glob('native/src/*.rs'), *root.glob('native/Cargo.*'),
-             *root.glob('native/*.toml')]
+             *root.glob('native/*.toml'), *root.glob('native/geometry/Cargo.toml'),
+             *root.glob('native/geometry/src/*.rs')]
     sources = {path.relative_to(root).as_posix(): path.read_bytes() for path in sorted(set(paths))}
     binary = deployed_binary()
     if binary is not None:
