@@ -1,10 +1,9 @@
-//! Ordinary disk source preparation, intent checks and retained chart/graph ownership.
+//! Ordinary disk source preparation, intent checks and retained graph ownership.
 use crate::{
     Point,
     budget::Budget,
     errors::Error,
     region_context::{Problem, RegionContext, report},
-    surface_coordinates::Chart,
     vector::{cross, mathutils_dot, sub},
     work_queue::Expanded,
 };
@@ -21,12 +20,11 @@ pub(crate) mod recovery;
 mod relaxation;
 #[path = "surface_rows.rs"]
 mod surface_rows;
-pub(crate) use material::Used as MaterialUse;
+pub(crate) use material::{Used as MaterialUse, fit_band_materials};
 pub(crate) use surface_rows::{
-    Developed, RowCache, covers_region, fit_connectivity, fitted_face_width, single_sheet,
+    RowCache, RowSource, composed_fit_excess, covers as row_layout_covers, fitted_face_width,
 };
 
-#[pyclass(frozen, skip_from_py_object)]
 #[derive(Clone)]
 pub(crate) struct DiskInput {
     size_baseline: [std::sync::OnceLock<(f64, f64)>; 2],
@@ -42,14 +40,11 @@ pub(crate) struct DiskInput {
     donor_vertices: Vec<usize>,
     center: Point,
     normal: Point,
-    chart: Option<Chart>,
     rows: Option<(Expanded, Vec<i32>)>,
     row_probe: Option<(Option<f64>, usize, bool)>,
     /// Ring count of the fitted inset, including the one automatic Loops settled on.
     fitted_loops: Option<usize>,
     direct: Option<Expanded>,
-    /// The border is concave but stayed planar because no chart was requested for it.
-    pub(crate) planar_concave: bool,
 }
 type DomeParameters = (Point, Point, f64, f64, Vec<Point>);
 impl DiskInput {
@@ -203,34 +198,8 @@ impl DiskInput {
             flat,
             surface,
             dome,
-            parameters,
             folded,
         })
-    }
-    fn construction_positions(
-        &self,
-        goal: Option<&DiskGoal>,
-        protected: &HashSet<usize>,
-    ) -> HashMap<i64, (f64, f64, f64)> {
-        let mut positions: HashMap<_, _> = goal.map_or_else(HashMap::new, |goal| {
-            self.ring
-                .iter()
-                .zip(&goal.flat)
-                .map(|(&v, p)| (v as i64, (p[0] as f64, p[1] as f64, p[2] as f64)))
-                .collect()
-        });
-        if self.chart.is_none() {
-            positions.extend(protected.iter().map(|&v| {
-                let p = self.source.point(v);
-                let height = mathutils_dot(sub(p, self.center), self.normal) as f32;
-                let p = sub(p, self.normal.map(|n| n * height));
-                (v as i64, (p[0] as f64, p[1] as f64, p[2] as f64))
-            }));
-        }
-        if let Some(chart) = &self.chart {
-            positions.extend(chart.working_positions());
-        }
-        positions
     }
     pub(crate) fn relax_routed(
         &self,
@@ -240,7 +209,7 @@ impl DiskInput {
         mut protected: HashSet<usize>,
         budget: &Budget,
     ) -> PyResult<relaxation::Relaxed> {
-        let eligibility = self.source.eligibility(budget)?;
+        let eligibility = py.detach(|| self.source.eligibility(budget))?;
         protected.extend(
             self.vertices
                 .iter()
@@ -275,7 +244,7 @@ impl DiskInput {
         };
         let dome = if goal == "DOME" {
             // Face-stepped Relax chooses ties in captured ring/interior row order,
-            // and retains its original source-guide contract without a disk chart.
+            // and retains its original source-guide contract.
             let (center, normal, radius, height, rim) = self.dome_parameters(
                 self.ring.iter().chain(&self.interior).copied(),
                 &flat,
@@ -312,7 +281,7 @@ impl DiskInput {
         surface: Option<&crate::surface_projector::SurfaceProjector>,
         budget: &Budget,
     ) -> PyResult<relaxation::Relaxed> {
-        if self.chart.is_some() || surface.is_some() {
+        if surface.is_some() {
             return relaxation::run(self, py, surface, None, masks, Some(protected), budget);
         }
         let guide = self.goal(py, goal.into(), 1., false, budget.remaining())?;
@@ -327,34 +296,18 @@ impl DiskInput {
         )
     }
 }
-#[pyclass(frozen)]
 pub(crate) struct DiskGoal {
     flat: Vec<Point>,
     surface: Option<crate::surface_projector::SurfaceProjector>,
     dome: Option<crate::dome::DomeProjector>,
-    parameters: Option<DomeParameters>,
-    #[pyo3(get)]
     folded: bool,
 }
-#[pymethods]
 impl DiskGoal {
     fn changes_boundary(&self, input: &DiskInput) -> bool {
         self.flat
             .iter()
             .zip(&input.ring)
             .any(|(p, &v)| *p != input.source.point(v))
-    }
-    fn flat(&self) -> Vec<Point> {
-        self.flat.clone()
-    }
-    fn surface(&self) -> Option<crate::surface_projector::SurfaceProjector> {
-        self.surface.clone()
-    }
-    fn dome(&self) -> Option<crate::dome::DomeProjector> {
-        self.dome.clone()
-    }
-    fn parameters(&self) -> Option<DomeParameters> {
-        self.parameters.clone()
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -398,7 +351,8 @@ pub(crate) fn smooth_region(
     protected: &HashSet<usize>,
     budget: &Budget,
 ) -> PyResult<relaxation::Relaxed> {
-    let facts = report(py, source.facts(faces, budget))?;
+    // Concurrent searches may be waiting for Python: hold it only to build errors.
+    let facts = report(py, py.detach(|| source.facts(faces, budget)))?;
     let boundary: BTreeSet<_> = ring.iter().copied().collect();
     let interior = facts.vertices.difference(&boundary).copied().collect();
     let normal = if faces.iter().all(|&f| source.flags.selected_faces[f] != 0) {
@@ -409,32 +363,37 @@ pub(crate) fn smooth_region(
     };
     report(
         py,
-        check(
-            source, ring, faces, &interior, normal, "ORIGINAL", None, budget,
-        ),
+        py.detach(|| {
+            check(
+                source, ring, faces, &interior, normal, "ORIGINAL", None, budget,
+            )
+        }),
     )?;
-    let rows: Vec<_> = ring.iter().chain(&interior).copied().collect();
-    let local: HashMap<_, _> = rows.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-    let points = rows.iter().map(|&v| source.point(v)).collect();
-    let polygons = faces
-        .iter()
-        .map(|&f| {
-            source
-                .corners(f)
-                .iter()
-                .map(|&v| local[&(v as usize)])
-                .collect()
-        })
-        .collect();
-    let flags = source.eligibility(budget)?;
-    let fixed: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| {
-            (i < ring.len() || protected.contains(&v) || flags.hidden[v] || flags.open_rim[v])
-                .then_some(i)
-        })
-        .collect();
+    let (rows, points, polygons, fixed) = py.detach(|| -> Result<_, Error> {
+        let rows: Vec<_> = ring.iter().chain(&interior).copied().collect();
+        let local: HashMap<_, _> = rows.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+        let points = rows.iter().map(|&v| source.point(v)).collect();
+        let polygons = faces
+            .iter()
+            .map(|&f| {
+                source
+                    .corners(f)
+                    .iter()
+                    .map(|&v| local[&(v as usize)])
+                    .collect()
+            })
+            .collect();
+        let flags = source.eligibility(budget)?;
+        let fixed: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| {
+                (i < ring.len() || protected.contains(&v) || flags.hidden[v] || flags.open_rim[v])
+                    .then_some(i)
+            })
+            .collect();
+        Ok((rows, points, polygons, fixed))
+    })?;
     relaxation::smooth(
         py,
         ring.len(),
@@ -459,11 +418,10 @@ pub(crate) fn prepare(
     goal: &str,
     direct_allowed: bool,
     selected: Option<HashSet<usize>>,
-    concave_chart: bool,
     seconds: Option<f64>,
     seam_axes: &[usize],
 ) -> PyResult<DiskInput> {
-    prepare_with_chart(
+    prepare_with_rows(
         ctx,
         py,
         ring,
@@ -474,9 +432,8 @@ pub(crate) fn prepare(
         direct_allowed,
         selected,
         seconds,
-        Some(concave_chart),
+        true,
         seam_axes,
-        None,
         None,
     )
 }
@@ -488,7 +445,7 @@ pub(crate) fn prepare_routed(
     masks: Vec<u8>,
     seconds: Option<f64>,
 ) -> PyResult<DiskInput> {
-    prepare_with_chart(
+    prepare_with_rows(
         ctx,
         py,
         ring,
@@ -499,18 +456,14 @@ pub(crate) fn prepare_routed(
         false,
         None,
         seconds,
-        None,
+        false,
         &[],
-        None,
         None,
     )
 }
-/// `chart` is `None` when the caller skips the source intent check. `charted` builds the
-/// disk chart of a surface that wraps, for layouts planned in chart coordinates; its
-/// value says whether a concave forward-facing border also gets that chart (see
-/// `surface_coordinates::prepare`).
+/// `intent` is false when the caller skips the source intent check.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_with_chart(
+pub(crate) fn prepare_with_rows(
     ctx: &RegionContext,
     py: Python<'_>,
     ring: Vec<usize>,
@@ -521,10 +474,9 @@ pub(crate) fn prepare_with_chart(
     direct_allowed: bool,
     selected: Option<HashSet<usize>>,
     seconds: Option<f64>,
-    chart: Option<bool>,
+    intent: bool,
     seam_axes: &[usize],
     rows: Option<(Vec<i32>, Option<f64>, usize, bool)>,
-    charted: Option<bool>,
 ) -> PyResult<DiskInput> {
     report(
         py,
@@ -539,13 +491,12 @@ pub(crate) fn prepare_with_chart(
                 direct_allowed,
                 selected,
                 seconds,
-                chart,
+                intent,
                 seam_axes,
                 rows,
                 false,
                 None,
                 false,
-                charted,
             )
         }),
     )
@@ -562,13 +513,12 @@ pub(crate) fn prepare_owned(
     direct_allowed: bool,
     selected: Option<HashSet<usize>>,
     seconds: Option<f64>,
-    chart: Option<bool>,
+    intent: bool,
     seam_axes: &[usize],
     rows: Option<(Vec<i32>, Option<f64>, usize, bool)>,
     material_parent: bool,
     inset: Option<(bool, Option<usize>, bool, bool)>,
     defer_rows: bool,
-    charted: Option<bool>,
 ) -> Result<DiskInput, Problem> {
     if !crate::budget::valid_seconds(seconds)
         || ring.len() < 3
@@ -608,7 +558,7 @@ pub(crate) fn prepare_owned(
     } else {
         crate::circle_relax::raw_plane(&border, &ring)?
     };
-    if chart.is_some() && !faces.is_empty() && goal == "ORIGINAL" {
+    if intent && !faces.is_empty() && goal == "ORIGINAL" {
         check(
             &source,
             &ring,
@@ -621,7 +571,7 @@ pub(crate) fn prepare_owned(
         )?;
     }
     let mut direct = None;
-    // A single quad needs no surface samples. Validate it before preparing a chart.
+    // A single quad needs no surface samples. Validate it first.
     if direct_allowed && goal == "ORIGINAL" && ring.len() == 4 && !faces.is_empty() {
         let (_, cycles) = crate::validation::checked_faces_owned(
             &border,
@@ -686,12 +636,10 @@ pub(crate) fn prepare_owned(
         donor_vertices,
         center,
         normal,
-        chart: None,
         rows: None,
         row_probe: None,
         fitted_loops: None,
         direct,
-        planar_concave: false,
     };
     if defer_rows {
         return Ok(disk);
@@ -724,7 +672,7 @@ pub(crate) fn prepare_owned(
         }
     }
     if asked
-        && chart.is_some()
+        && intent
         && !material_parent
         && !disk.faces.is_empty()
         && goal == "ORIGINAL"
@@ -732,30 +680,7 @@ pub(crate) fn prepare_owned(
     {
         return Err(Error::Solve("The 3D planner could not fit this Original Surface patch. Please report this as a bug.", 0).into());
     }
-    if let Some(concave_chart) = charted
-        && !disk.faces.is_empty()
-        && goal == "ORIGINAL"
-        && disk.direct.is_none()
-    {
-        disk.chart = crate::surface_coordinates::prepare(
-            &disk.source.mesh,
-            &disk.ring,
-            &disk.faces.iter().copied().collect::<Vec<_>>(),
-            normal,
-            &masks,
-            &HashMap::new(),
-            concave_chart,
-            budget.remaining(),
-        )?;
-        disk.planar_concave = disk.chart.is_none()
-            && !concave_chart
-            && crate::surface_coordinates::concave_border(
-                &|v| disk.source.point(v),
-                &disk.ring,
-                normal,
-            );
-    }
-    if disk.chart.is_none() && !material_parent {
+    if !material_parent {
         disk.normal =
             crate::circle_relax::accepted_normal(&border, normal, &disk.ring, &masks, &budget)?;
     }
@@ -771,140 +696,7 @@ pub(crate) fn prepare_owned(
     )?;
     Ok(disk)
 }
-#[pymethods]
 impl DiskInput {
-    fn fit_odd_density(
-        &self,
-        py: Python<'_>,
-        masks: Vec<u8>,
-        axes: Vec<usize>,
-        wanted: f64,
-        relax: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<(Expanded, bool)> {
-        let budget = Budget::checked(seconds)?;
-        if !wanted.is_finite()
-            || wanted <= 0.
-            || self.ring.len().is_multiple_of(2)
-            || !self.complete_rim
-            || self.faces.is_empty()
-            || masks.iter().any(|m| !(1..=7).contains(m))
-            || axes.iter().any(|&a| a > 2)
-        {
-            return Err(Error::Invalid("Invalid odd-rim Density request").into());
-        }
-        py.detach(|| {
-            surface_rows::odd_inset(self, None, &masks, &axes, relax, &budget, Some(wanted))
-        })
-        .map(|(layout, _, limited)| (layout, limited))
-        .map_err(Into::into)
-    }
-
-    fn fit_surface_rows(
-        &self,
-        py: Python<'_>,
-        slots: Vec<i32>,
-        masks: Vec<u8>,
-        axes: Vec<usize>,
-        options: (Option<f64>, usize, bool),
-        seconds: Option<f64>,
-    ) -> PyResult<Self> {
-        let (factor, spacing, relax) = options;
-        if spacing == 0
-            || factor.is_some_and(|v| !v.is_finite() || v <= 0.)
-            || (!slots.is_empty() && slots.len() != self.faces.len())
-            || masks.iter().any(|v| !(1..=7).contains(v))
-            || axes.iter().any(|&a| a > 2)
-            || !crate::budget::valid_seconds(seconds)
-        {
-            return Err(Error::Invalid("Invalid surface row request").into());
-        }
-        py.detach(|| {
-            let budget=Budget::start(seconds);
-            budget.check()?;
-            let mut disk=self.clone();
-            if disk.direct.is_none() {
-                disk.row_probe=Some(options);
-                disk.rows=surface_rows::build(&disk,&slots,&masks,&axes,factor,spacing,relax,&budget)?;
-                if disk.rows.is_none() {return Err(Error::Solve("The 3D planner could not fit this Original Surface patch. Please report this as a bug.", 0));}
-            }
-            Ok(disk)
-        }).map_err(Into::into)
-    }
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    /// Choose the fill of this disk across its material domains.
-    ///
-    /// `density` is the requested factor, the factor its search targets and the browse
-    /// direction; without it each disk is an Adaptive fill at `spacing`, or at the
-    /// automatic coarseness. `relax` smooths each fitted disk and `joint_relax` the joined
-    /// fill. Returns the layout, its material slots, whether the search was limited and
-    /// what the chosen fill used.
-    #[pyo3(signature=(slots,masks,maps,selected,axes,relax,joint_relax,spacing,automatic,guided,density,seconds,allow_tris))]
-    fn material_contest(
-        &self,
-        py: Python<'_>,
-        slots: Vec<i32>,
-        masks: Vec<u8>,
-        maps: &Bound<'_, PyAny>,
-        selected: Option<HashSet<usize>>,
-        axes: Vec<usize>,
-        relax: bool,
-        joint_relax: bool,
-        spacing: usize,
-        automatic: bool,
-        guided: bool,
-        density: Option<(f64, f64, i32)>,
-        seconds: Option<f64>,
-        allow_tris: bool,
-    ) -> PyResult<material::Chosen> {
-        if density.is_some_and(|(factor, target, scan)| {
-            !factor.is_finite()
-                || factor <= 0.
-                || !target.is_finite()
-                || target <= 0.
-                || !(-1..=1).contains(&scan)
-        }) || !crate::budget::valid_seconds(seconds)
-        {
-            return Err(Error::Invalid("Invalid material fill request").into());
-        }
-        let options = material::Options {
-            fit: recovery::Options {
-                mode: "ADAPTIVE".into(),
-                loops: None,
-                goal: "ORIGINAL".into(),
-                guide: None,
-                flat_fallback: false,
-                partial: false,
-                relax,
-                spacing,
-                automatic,
-                guided,
-                axes,
-                layers: 0,
-                move_boundary: false,
-                tangent: None,
-                density: density.map(|(factor, _, scan)| (factor, scan)),
-                trial_factor: density.map_or(1., |(_, target, _)| target),
-                density_footprint: None,
-                relax_winner: false,
-                inset: true,
-                allow_tris,
-            },
-            joint_relax,
-        };
-        let budget = Budget::start(seconds);
-        let maps = crate::source_constraints::read_maps(
-            py,
-            maps,
-            &self.source.mesh.topology,
-            self.source.flags.hidden_vertices.len(),
-            &budget,
-        )?;
-        self.contest(
-            py, slots, masks, &maps, selected, &options, &budget, allow_tris,
-        )
-    }
-
     fn projection(
         &self,
         goal: &DiskGoal,
@@ -927,44 +719,24 @@ impl DiskInput {
             },
         )
     }
-    #[pyo3(signature=(goal,protected,seconds))]
     fn construction_graph(
         &self,
         py: Python<'_>,
-        goal: Option<&DiskGoal>,
-        protected: HashSet<usize>,
+        goal: &DiskGoal,
         seconds: Option<f64>,
     ) -> PyResult<crate::graph_context::GraphContext> {
-        if protected
-            .iter()
-            .any(|&v| v >= self.source.flags.hidden_vertices.len())
-        {
-            return Err(Error::Invalid("Invalid protected source rows").into());
-        }
-        self.graph(py, self.construction_positions(goal, &protected), seconds)
-    }
-    #[pyo3(signature=(surface,dome,masks,protected,seconds))]
-    fn relax(
-        &self,
-        py: Python<'_>,
-        surface: Option<&crate::surface_projector::SurfaceProjector>,
-        dome: Option<&crate::dome::DomeProjector>,
-        masks: Vec<u8>,
-        protected: Option<HashSet<usize>>,
-        seconds: Option<f64>,
-    ) -> PyResult<relaxation::Relaxed> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid disk relaxation budget").into());
-        }
-        relaxation::run(
-            self,
-            py,
-            surface,
-            dome,
-            &masks,
-            protected,
-            &Budget::start(seconds),
-        )
+        // An external surface guide still needs the physical rim for construction.
+        // Only Flat and the base of a Dome have a generated planar target.
+        let positions = if goal.surface.is_some() {
+            HashMap::new()
+        } else {
+            self.ring
+                .iter()
+                .zip(&goal.flat)
+                .map(|(&v, p)| (v as i64, (p[0] as f64, p[1] as f64, p[2] as f64)))
+                .collect()
+        };
+        self.graph(py, positions, seconds)
     }
     fn goal(
         &self,
@@ -978,63 +750,6 @@ impl DiskInput {
             py,
             py.detach(|| self.goal_owned(goal, factor, allow_flat, seconds)),
         )
-    }
-    fn frame(&self) -> (Point, Point) {
-        (self.center, self.normal)
-    }
-    fn boundary(&self) -> Vec<Point> {
-        self.ring.iter().map(|&v| self.source.point(v)).collect()
-    }
-    fn chart(&self) -> Option<Chart> {
-        self.chart.clone()
-    }
-    fn fitted_loops(&self) -> Option<usize> {
-        self.fitted_loops
-    }
-    /// Diagnostic comparison for the historical source-quad step-down experiment.
-    #[allow(clippy::too_many_arguments)]
-    fn step_down_rows(
-        &self,
-        py: Python<'_>,
-        slots: Vec<i32>,
-        masks: Vec<u8>,
-        axes: Vec<usize>,
-        wanted: f64,
-        relax: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<(Expanded, Vec<i32>)>> {
-        if !wanted.is_finite()
-            || (!slots.is_empty() && slots.len() != self.faces.len())
-            || masks.iter().any(|v| !(1..=7).contains(v))
-            || axes.iter().any(|&a| a > 2)
-            || !crate::budget::valid_seconds(seconds)
-        {
-            return Err(Error::Invalid("Invalid step-down request").into());
-        }
-        py.detach(|| {
-            let budget = Budget::start(seconds);
-            budget.check()?;
-            surface_rows::coarsen_source_quads(
-                self, &slots, &masks, &axes, relax, wanted, true, &budget,
-            )
-        })
-        .map_err(|error: Error| error.into())
-    }
-    /// Whether requesting the chart would have charted this concave forward-facing border.
-    #[pyo3(name = "planar_concave")]
-    fn kept_planar_concave(&self) -> bool {
-        self.planar_concave
-    }
-    fn prepared_rows(&self) -> Option<(Expanded, Vec<i32>)> {
-        self.rows.clone()
-    }
-    fn direct(&self) -> Option<Expanded> {
-        self.direct.clone()
-    }
-    fn all_quads(&self) -> bool {
-        self.faces
-            .iter()
-            .all(|&f| self.source.corners(f).len() == 4)
     }
     fn source_record(&self) -> (crate::circle_finish::SourceRecord, Vec<usize>, Vec<usize>) {
         (
@@ -1065,7 +780,7 @@ impl DiskInput {
     fn graph(
         &self,
         py: Python<'_>,
-        mut positions: HashMap<i64, (f64, f64, f64)>,
+        positions: HashMap<i64, (f64, f64, f64)>,
         seconds: Option<f64>,
     ) -> PyResult<crate::graph_context::GraphContext> {
         if !crate::budget::valid_seconds(seconds) {
@@ -1080,9 +795,6 @@ impl DiskInput {
                 budget.remaining(),
             )?;
             let graph = crate::graph_context::GraphContext::captured(rows);
-            if let Some(chart) = &self.chart {
-                positions.extend(chart.working_positions());
-            }
             let removed = (
                 self.faces.iter().map(|&v| v as i64).collect(),
                 self.edges

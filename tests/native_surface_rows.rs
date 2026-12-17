@@ -1,5 +1,77 @@
 use super::*;
 
+/// Measures of equal fills that differ by float noise keep the generator order
+/// (20261213: Sections and Inset offered one 16-quad mesh 9e-8 apart).
+#[test]
+fn offers_within_float_noise_keep_the_generator_order() {
+    let offer = |rank| Offer {
+        fill: (
+            Expanded::mapped(
+                3,
+                vec![[0.; 3], [1., 0., 0.], [0., 1., 0.]],
+                vec![vec![0, 1, 2]],
+            ),
+            vec![0],
+        ),
+        rank,
+    };
+    let first = offer([1., 0., 8.755_883_525, 0.276_632_04]);
+    assert!(!offer([1., 0., 8.755_883_605, 0.276_631_95]).beats(&first));
+    assert!(!offer([1., 0., 8.8, 0.2766]).beats(&first));
+    assert!(offer([1., 0., 8.7, 0.3]).beats(&first));
+}
+
+#[test]
+fn row_admission_rejects_a_whole_quad_facing_backwards() {
+    let budget = Budget::start(None);
+    let mut points = vec![
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [1., 1., 0.],
+        [0., 1., 0.],
+        [2., 0., 0.],
+        [2., 1., 0.],
+    ];
+    let faces = vec![vec![0, 1, 2, 3], vec![2, 1, 4, 5]];
+    let ids = [[0, 1, 2], [0, 2, 3], [2, 1, 4], [2, 4, 5]];
+    let source = RowSource::indexed(
+        ids.map(|row| row.map(|i| points[i])).to_vec(),
+        ids.to_vec(),
+        &budget,
+    )
+    .unwrap();
+    let check = |points| {
+        verified(
+            6,
+            points,
+            faces.clone(),
+            vec![],
+            &[],
+            &[],
+            false,
+            &[],
+            source.area,
+            &source,
+            &budget,
+        )
+    };
+    assert!(check(points.clone()).is_ok());
+    points[4] = [0.5, 0., 1e-7];
+    points[5] = [0.5, 1., 1e-7];
+    assert!(
+        faces
+            .iter()
+            .all(|f| crate::face_checks::valid_indexed(&points, f))
+    );
+    assert!(matches!(
+        check(points),
+        Err(Error::Solve(
+            "Seen against the flat source surface, triangles in this proposed fill have zero area or face opposite ways.",
+            0
+        ))
+    ));
+}
+
 #[test]
 fn shallow_quad_is_built_on_the_surface_without_a_chart() {
     let mesh = crate::splice::from_patch(
@@ -23,24 +95,32 @@ fn shallow_quad_is_built_on_the_surface_without_a_chart() {
         false,
         None,
         None,
-        Some(false),
+        true,
         &[],
         Some((vec![], None, 1, false)),
         false,
         None,
         false,
-        None,
     )
     .ok()
     .expect("shallow disk preparation");
-    assert!(disk.chart.is_none());
-    let layout = &disk.rows.unwrap().0;
+    let layout = &disk.rows.as_ref().unwrap().0;
     assert_eq!(layout.input.2, vec![vec![0, 1, 2, 3]]);
     assert!(disk.row_probe.is_some());
+    let mut offer = Offer {
+        fill: disk.rows.unwrap(),
+        rank: [1., 1., 0., 0.],
+    };
+    assert!(!offer.opens_window(true));
+    offer.rank = [1., 0., 0., 0.1];
+    assert!(offer.opens_window(false));
+    assert!(!offer.opens_window(true));
+    offer.rank[3] = 0.;
+    assert!(offer.opens_window(true));
 }
 
 #[test]
-fn generated_quad_refinement_keeps_the_rim_and_refines_the_largest_cell() {
+fn surface_row_splits_share_the_crossing_edge_midpoint() {
     let points = vec![
         [0., 0., 0.],
         [1., 0., 0.],
@@ -49,14 +129,22 @@ fn generated_quad_refinement_keeps_the_rim_and_refines_the_largest_cell() {
         [1., 1., 0.],
         [5., 1., 0.],
     ];
-    let quads = vec![[0, 1, 4, 3], [1, 2, 5, 4]];
-    let (result, faces) =
-        inset_largest_faces(points.clone(), quads, 6, &Budget::start(None)).unwrap();
+    let (result, faces) = insert_surface_rows(
+        &points,
+        &[vec![0, 1, 4, 3], vec![1, 2, 5, 4]],
+        &[0, 0, 0, 1, 1, 1],
+        &BTreeSet::from([0]),
+        &Budget::start(None),
+    )
+    .unwrap();
     assert_eq!(result[..6], points);
-    assert_eq!(faces.len(), 6);
-    assert!(faces.iter().all(|f| f.len() == 4));
-    assert!(result[6..].iter().all(|p| p[0] > 1.));
-    assert!(faces.contains(&vec![0, 1, 4, 3]));
+    assert_eq!(result.len(), 9);
+    assert_eq!(faces.len(), 4);
+    assert!(
+        faces
+            .iter()
+            .all(|f| f.len() == 4 && f.iter().any(|&i| result[i] == [1., 0.5, 0.]))
+    );
 }
 
 #[test]
@@ -71,8 +159,8 @@ fn facing_refusal_preserves_crossing_reason_and_border_ids() {
         &Budget::start(None),
     );
     assert!(
-        matches!(result, Err(Problem::Refused(reason, Some(vertices)))
-        if reason.contains("Edges of a face cross or touch") && vertices == ids)
+        matches!(result, Err(Problem::Refused(reason, Some(vertices), _))
+        if reason.contains("cross or touch") && vertices == ids)
     );
 }
 
@@ -147,18 +235,18 @@ fn transverse_rows_on_straight_and_bent_limbs() {
                 false,
                 None,
                 None,
-                Some(false),
+                true,
                 &[],
                 None,
                 false,
                 None,
                 true,
-                None,
             )
             .ok()
             .unwrap();
             let candidate =
-                transverse::build(&disk, 0, &[], &[], Some(1.), 1, false, None, &budget).unwrap();
+                transverse::build(&disk, 0, &[], &[], Some(1.), 1, false, None, false, &budget)
+                    .unwrap();
             if touching {
                 assert!(candidate.is_none(), "touching source sheets were joined");
                 continue;
@@ -208,4 +296,84 @@ fn transverse_rows_on_straight_and_bent_limbs() {
             }
         }
     }
+}
+
+/// A 6 × 6 quad disk on a paraboloid: a 24-vertex rim around 25 interior vertices.
+fn curved_disk() -> (RegionContext, DiskInput) {
+    let side = 7;
+    let points: Vec<Point> = (0..side * side)
+        .map(|v| {
+            let (x, y) = ((v % side) as f32 - 3., (v / side) as f32 - 3.);
+            [x, y, 0.1 * (x * x + y * y)]
+        })
+        .collect();
+    let faces: Vec<Vec<usize>> = (0..side - 1)
+        .flat_map(|y| (0..side - 1).map(move |x| y * side + x))
+        .map(|v| vec![v, v + 1, v + side + 1, v + side])
+        .collect();
+    let mesh = crate::splice::from_patch(points, faces).unwrap();
+    let ctx = RegionContext::new(
+        &mesh,
+        [49, 84, 36, 49, 84, 36].map(|n| vec![0; n]).into(),
+        &Budget::start(None),
+    )
+    .unwrap();
+    let last = side - 1;
+    let ring: Vec<usize> = (0..last)
+        .chain((0..last).map(|y| y * side + last))
+        .chain((1..=last).rev().map(|x| last * side + x))
+        .chain((1..=last).rev().map(|y| y * side))
+        .collect();
+    let disk = super::super::prepare_owned(
+        &ctx,
+        ring,
+        (0..36).collect(),
+        vec![],
+        vec![],
+        "ORIGINAL",
+        false,
+        None,
+        None,
+        true,
+        &[],
+        None,
+        false,
+        None,
+        true,
+    )
+    .ok()
+    .expect("curved disk preparation");
+    (ctx, disk)
+}
+
+/// The stepped core fits mirrored patches only; this disk mirrors in x (mask 1).
+#[test]
+fn a_missed_count_publishes_the_stepped_core_and_names_it() {
+    Python::initialize();
+    let (_ctx, disk) = curved_disk();
+    let n = disk.ring.len();
+    assert_eq!(n, 24);
+    let mut stepped = 0;
+    // Every count the stepped core can reach for this rim: n + w·h - 4·cut.
+    for w in 3..=n / 4 {
+        let h = n / 2 - w;
+        for cut in 1..h / 2 {
+            let wanted = n + w * h - 4 * cut;
+            let budget = Budget::start(Some(20.));
+            let layout =
+                inset_density_layout(&disk, &[1], &[], false, wanted as f64, &budget, true)
+                    .expect("inset density layout");
+            let origins = &layout.origins;
+            if origins.contains(&"stepped core") {
+                assert_eq!(layout.input.2.len(), wanted, "w={w} cut={cut}");
+                stepped += 1;
+            } else {
+                assert!(
+                    origins.contains(&"inset baseline") || origins.contains(&"minimum partition"),
+                    "w={w} cut={cut}: {origins:?}"
+                );
+            }
+        }
+    }
+    assert!(stepped > 0, "the stepped core decided no count");
 }

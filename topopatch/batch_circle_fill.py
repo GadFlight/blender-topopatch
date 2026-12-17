@@ -6,6 +6,7 @@ from mathutils.geometry import normal as polygon_normal
 from .adaptive_topology import Patch
 from .surface import DomeGuide, SurfaceGuide, ProjectionStatus
 from .batch_data import MeshData
+from .batch_arrays import Integers
 from . import batch_area as area
 from . import batch_adapt as adapt
 from . import batch_circle_repair as circle_repair
@@ -21,8 +22,8 @@ def project(layout: Patch, guide: SurfaceGuide | DomeGuide | None, strength: flo
             exact: tuple[Vector, float] | None = None) -> Patch:
     points = [Vector(p) for p in layout.points]
     normal = (points[1]-points[0]).cross(points[2]-points[1]).normalized()
-    maps = tuple((mask, reflection.mapping(
-        points, layout.faces, mask, constraints.MIRROR_DISTANCE,
+    maps = tuple((mask, reflection.disk_mapping(
+        points, layout.faces, layout.boundary, mask, constraints.MIRROR_DISTANCE,
         lambda: geometry.check_deadline(deadline),
         constraints.SymmetryMismatch)) for mask in masks) if guide is not None else ()
     targets = dict(enumerate(points))
@@ -44,8 +45,7 @@ def project(layout: Patch, guide: SurfaceGuide | DomeGuide | None, strength: flo
     measured = area.Area(np.array(layout.points, dtype=np.float32), offsets,
                          np.array([v for f in layout.faces for v in f], dtype=np.int32))
     if exact is not None and isinstance(guide, SurfaceGuide):
-        shaped = area.fit_surface(measured,targets,exact[0],normal,exact[1],deadline,guide,
-                                  strength,maps,order,status,projected)
+        shaped = area.fit(measured,targets,exact[0],normal,exact[1],deadline,projected)
     else:
         shaped = projected(targets) if guide is not None else targets
         if exact is not None:
@@ -56,12 +56,14 @@ def project(layout: Patch, guide: SurfaceGuide | DomeGuide | None, strength: flo
 
 
 def repair(planner: adapt.Planner, ring: tuple[int, ...], faces: tuple[int, ...], flat: Patch,
-           shaped: Patch, vertices: tuple[int, ...], deadline: float | None) -> adapt.Result:
+           shaped: Patch, vertices: tuple[int, ...], originals: Integers,
+           deadline: float | None) -> adapt.Result:
     targets = {v: Vector(point) for v, point in zip(vertices, shaped.points, strict=True)}
     reference = {v: Vector(point) for v, point in zip(vertices, flat.points, strict=True)}
     normal = (Vector(flat.points[1])-Vector(flat.points[0])).cross(
         Vector(flat.points[2])-Vector(flat.points[1])).normalized()
-    return circle_repair.plan(planner, ring, faces, targets, normal, deadline, reference=reference)
+    return circle_repair.plan(planner,ring,faces,targets,normal,deadline,
+                              reference=reference,originals=originals)
 
 
 def positioned(data: MeshData, positions: dict[int, Vector]) -> MeshData:

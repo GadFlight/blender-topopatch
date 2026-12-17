@@ -331,8 +331,11 @@ class MeshState:
     def derived(cls, source: MeshState, snapshot: mesh_snapshot.Snapshot,
                 originals: DomainRows, parts: tuple[StatePart, ...]) -> MeshState:
         """Assemble retained output from captured survivors and prepared patch attributes."""
-        if source.fallback is not None or source.shapes:
-            raise ValueError('Replacement requires owned attributes without shape keys')
+        if source.shapes:
+            raise RefusedInput('This mesh has shape keys. Replacing vertices would lose their '
+                               + 'stored positions.')
+        if source.fallback is not None:
+            raise ValueError('Replacement requires owned attributes')
         source_layers = {(layer.domain, layer.name): layer for layer in source.layers}
         part_layers = [{(layer.domain, layer.name): layer for layer in part.state.layers}
                        for part in parts]

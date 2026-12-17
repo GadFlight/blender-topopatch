@@ -256,37 +256,18 @@ pub(super) fn material_sections(
                 order = row;
             }
         }
-        let layers = ((target - core as f64) / n as f64)
-            .round_ties_even()
-            .max(1.) as usize;
-        let mut pts = outer.clone();
-        let mut faces = Vec::new();
-        for k in 1..=layers {
-            budget.check()?;
-            for (i, &j) in order.iter().enumerate() {
-                pts.push(if k == layers {
-                    inner_pts[j]
-                } else {
-                    band_tree
-                        .nearest(
-                            mix(outer[i], inner_pts[j], k as f64 / layers as f64),
-                            budget,
-                        )?
-                        .0
-                });
-            }
-            for i in 0..n {
-                let a = (k - 1) * n + i;
-                let b = (k - 1) * n + (i + 1) % n;
-                faces.push(vec![a, b, b + n, a + n]);
-            }
-        }
-        let seam: Vec<_> = (layers * n..(layers + 1) * n).collect();
-        let mut labels = vec![slots[side[0]]; faces.len()];
-        cap(&seam, n / 4, &mut pts, &mut faces, None, |_, _| Ok(()))?;
-        labels.resize(faces.len(), slots[end[0]]);
-        if let Some(result) = verify(
-            n, pts, faces, labels, masks, axes, relax, &seam, full_area, &full, budget,
+        let ordered: Vec<_> = order.iter().map(|&j| inner_pts[j]).collect();
+        if let Some(result) = sweep(
+            &outer,
+            &ordered,
+            target,
+            &band_tree,
+            &full,
+            [slots[side[0]], slots[end[0]]],
+            masks,
+            axes,
+            relax,
+            budget,
         )? {
             return Ok(Some(result));
         }
@@ -371,7 +352,11 @@ pub(super) fn material_sections(
                 }
                 let images: Vec<Vec<_>> = faces
                     .iter()
-                    .map(|f| f.iter().rev().map(|&v| reflected[v]).collect())
+                    .map(|f| {
+                        crate::reflection::reversed_winding(f)
+                            .map(|&v| reflected[v])
+                            .collect()
+                    })
                     .collect();
                 faces.extend(images);
             }
@@ -424,4 +409,51 @@ pub(super) fn material_sections(
         }
     }
     Ok(None)
+}
+
+/// The correspondence between rims is fixed before projecting intermediate rows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sweep(
+    outer: &[Point],
+    inner: &[Point],
+    target: f64,
+    band_tree: &TriangleDistance,
+    full: &RowSource,
+    slots: [i32; 2],
+    masks: &[u8],
+    axes: &[usize],
+    relax: bool,
+    budget: &Budget,
+) -> Result<Option<(Expanded, Vec<i32>)>, Error> {
+    let n = outer.len();
+    let core = (n / 4) * (n / 2 - n / 4);
+    let layers = ((target - core as f64) / n as f64)
+        .round_ties_even()
+        .max(1.) as usize;
+    let mut pts = outer.to_vec();
+    let mut faces = Vec::new();
+    for k in 1..=layers {
+        budget.check()?;
+        for (i, &point) in inner.iter().enumerate() {
+            pts.push(if k == layers {
+                point
+            } else {
+                band_tree
+                    .nearest(mix(outer[i], point, k as f64 / layers as f64), budget)?
+                    .0
+            });
+        }
+        for i in 0..n {
+            let a = (k - 1) * n + i;
+            let b = (k - 1) * n + (i + 1) % n;
+            faces.push(vec![a, b, b + n, a + n]);
+        }
+    }
+    let seam: Vec<_> = (layers * n..(layers + 1) * n).collect();
+    let mut labels = vec![slots[0]; faces.len()];
+    cap(&seam, n / 4, &mut pts, &mut faces, None, |_, _| Ok(()))?;
+    labels.resize(faces.len(), slots[1]);
+    verify(
+        n, pts, faces, labels, masks, axes, relax, &seam, full.area, full, budget,
+    )
 }

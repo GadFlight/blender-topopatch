@@ -7,30 +7,29 @@ from math import cos, radians
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
-from .adaptive_topology import Patch, Point, reflected_partners
+from .surface_nearest import nearest_tied
+from .adaptive_topology import Patch, Point, same_reflection_maps
 from .batch_arrays import Integers, Floats, integer_list
 from .batch_data import MeshData
 from . import batch_face_checks
 from .candidate_symmetry import reflection_maps
 from .patch_intersections import triangles_clear
-from .analysis_engine import RelaxSurface, current_engine, using_native
-from .geometry_core import (check_deadline, native_call, remaining_seconds, CircleRetry, Reason,
-                            PatchProblem)
+from .analysis_engine import RelaxSurface
+from .geometry_core import check_deadline, CircleRetry, Reason, PatchProblem
 from .symmetry import MIRROR_DISTANCE
+from .fill_score import cells
 
 type Scalars = np.ndarray[tuple[int,...],np.dtype[np.float64]]
 type Doubles = np.ndarray[tuple[int,int],np.dtype[np.float64]]
 
 
 def same_maps(points: Doubles, masks: tuple[int,...], maps: tuple[tuple[int,...],...],
-              tolerance: float) -> bool:
-    """Whether moved coordinates keep every verified mirror partner and no other match.
+              tolerance: float, deadline: float | None = None) -> bool:
+    """Check that the moved points preserve the exact-first mirror correspondence."""
+    def check() -> None:
+        check_deadline(deadline, 'matching adaptive symmetry')
 
-    Relaxation keeps the face rows, so the maps change only if a pair separates or a
-    second point comes within tolerance. Mirrors `reflection::same_spatial_maps`.
-    """
-    return all(reflected_partners(points, mask, tolerance) == list(mapping)
-               for mask, mapping in zip(masks, maps, strict=True))
+    return same_reflection_maps(points, masks, maps, tolerance, check)
 
 
 def surface(points: Floats, polygons: list[Integers], deadline: float | None) -> BVHTree | None:
@@ -102,7 +101,7 @@ def smooth(layout: Patch, masks: tuple[int,...], deadline: float | None,
     original_normals = normals(source)
     invalid = batch_face_checks.failures(source[corners].astype(np.float32),offsets,deadline)
     if invalid:
-        reason = 'A face in the patch is already invalid before relaxation.'
+        reason = 'A starting face could not be split into stable, consistently oriented triangles.'
         if source_ids is not None:
             raise PatchProblem(reason, {source_ids[v] for v in layout.faces[invalid[0]]
                                         if source_ids[v] >= 0})
@@ -131,6 +130,12 @@ def smooth(layout: Patch, masks: tuple[int,...], deadline: float | None,
             result[members] = longest/np.maximum(shortest,1e-300)
             dots: Doubles = np.asarray(np.sum(edges*np.roll(edges,-1,axis=1),axis=2),dtype=np.float64)
             cos2 = np.square(dots)/np.maximum(lengths*np.roll(lengths,-1,axis=1),1e-300)
+            if indices.shape[1]==4:
+                # Past 180 degrees, the squared cosine alone starts improving again.
+                normal = np.cross(xyz[:,2]-xyz[:,0],xyz[:,3]-xyz[:,1])
+                turns = np.cross(edges,np.roll(edges,-1,axis=1))
+                reflex = np.asarray(np.sum(turns*normal[:,None,:],axis=2),dtype=np.float64)<0.
+                cos2 = np.where(reflex,2.-np.sqrt(cos2)*np.sign(dots),cos2)
             corners_squared[members] = np.max(cos2,axis=1)
         return result,corners_squared
     original_aspect,original_corners = quality(source)
@@ -141,6 +146,8 @@ def smooth(layout: Patch, masks: tuple[int,...], deadline: float | None,
     min_area = np.minimum(squared_normals,percentile(squared_normals,.15))*(1-1e-6)
     points = source.copy()
     earlier: list[Doubles] = [source]
+    pinned = np.zeros(len(points),dtype=np.bool_)
+    pinned[list(blocked)] = True
     movable = {v for v in range(layout.boundary,len(points)) if v not in blocked and rows[v]}
     for correction,passes in ((False,30),(True,48)):
         if corners_only and not correction:
@@ -167,8 +174,11 @@ def smooth(layout: Patch, masks: tuple[int,...], deadline: float | None,
                     with np.errstate(divide='ignore',invalid='ignore'):
                         la = np.sqrt(aa)[:,:,None];lb = np.sqrt(bb)[:,:,None]
                         cosine = np.clip(ab[:,:,None]/(la*lb),-1.,1.)
+                        # Only a movable endpoint can change a corner with two pins.
+                        scale = np.where(pinned[indices] & pinned[prev],3.*bb,
+                                         np.where(pinned[indices] & pinned[following],3.*aa,np.minimum(aa,bb)))
                         weight = (.3*np.sign(cosine)*(radians(25.)-np.arccos(np.abs(cosine)))
-                                  *np.minimum(aa,bb)[:,:,None]/np.sqrt(np.maximum(1-cosine*cosine,1e-12)))
+                                  *scale[:,:,None]/np.sqrt(np.maximum(1-cosine*cosine,1e-12)))
                         ga = np.where(pinched[:,:,None],weight*(v/lb-cosine*u/la)/la,0.)
                         gb = np.where(pinched[:,:,None],weight*(u/la-cosine*v/lb)/lb,0.)
                     slots = offsets[members][:,None]+np.arange(indices.shape[1],dtype=np.int32)
@@ -204,7 +214,7 @@ def smooth(layout: Patch, masks: tuple[int,...], deadline: float | None,
                     else:
                         proposed_point = Vector(tuple(points.item(v,k)+fractions.item(v)*
                             displacements[v][k] for k in range(3)))
-                        hit = tree.find_nearest(proposed_point)[0]
+                        hit = nearest_tied(tree,proposed_point,smoothing=True)[0][0]
                         if hit is None:
                             raise CircleRetry('The original surface cannot guide smoothing.')
                         proposed[v] = hit.x,hit.y,hit.z
@@ -232,50 +242,48 @@ def smooth(layout: Patch, masks: tuple[int,...], deadline: float | None,
             if np.array_equal(proposed,points):
                 break
             if masks:
-                check_deadline(deadline,'matching adaptive symmetry')
-                if not same_maps(proposed,masks,maps,tolerance):
+                if not same_maps(proposed,masks,maps,tolerance,deadline):
                     break
-            if _pass==1 or (correction and _pass==0):
+            if _pass==1 or (correction and _pass in (0,3)):
                 earlier.append(points)
             points = proposed
-    for placement in (points,*reversed(earlier)):
+    placements = [points,*reversed(earlier)]
+    if np.any(original_corners>1.) and len(placements)>2:
+        # On a concave patch a later correction can spread skew to neighboring cells.
+        def condition(placement: Doubles) -> float:
+            check_deadline(deadline,'comparing relaxed placements')
+            return cells(tuple((p.item(0),p.item(1),p.item(2)) for p in placement),layout.faces)
+        best = condition(points)
+        for index in range(1,len(placements)-1):
+            score = condition(placements[index])
+            if score<best:
+                placements[0],placements[index]=placements[index],placements[0]
+                best=score
+    crossing: list[int] = []
+    for placement in placements:
         # An unmoved vertex keeps its exact input rather than the single-precision copy.
         fitted = Patch(layout.boundary,tuple(
             layout.points[i] if all(p.item(k)==source.item(i,k) for k in range(3)) else (p.item(0),p.item(1),p.item(2))
             for i,p in enumerate(placement)),layout.faces)
-        if triangles_clear(fitted,deadline):
+        if triangles_clear(fitted,deadline,
+                           (lambda a,b: crossing.extend((a,b))) if placement is source else None,
+                           stop_at_first=True):
             return fitted
-    raise CircleRetry('The relaxed patch intersects itself.',reasons=Reason.RELAX_INTERSECTION)
+    reason = 'The starting faces of the patch intersect.'
+    error = CircleRetry(reason,reasons=Reason.RELAX_INTERSECTION)
+    if source_ids is not None:
+        error.vertices = tuple(sorted({source_ids[v] for f in crossing for v in layout.faces[f]
+                                       if source_ids[v] >= 0}))
+    raise error
 
 def on_source(layout: Patch, source: MeshData, faces: tuple[int,...], deadline: float | None,
-              masks: tuple[int,...] = ()) -> Patch:
+              masks: tuple[int,...] = (), fixed: tuple[int,...] = ()) -> Patch:
     polygons=[integer_list(source.corners(f)) for f in faces]
     rows=sorted({v for poly in polygons for v in poly})
     indices={v:i for i,v in enumerate(rows)}
     surface=(tuple((p.x,p.y,p.z) for v in rows for p in (source.point(v),)),
              tuple(tuple(indices[v] for v in poly) for poly in polygons))
-    return relax(layout,masks,deadline,source_surface=surface)
-
-
-def relax(layout: Patch, masks: tuple[int,...], deadline: float | None,
-          fixed: tuple[int,...] = (), *, source_ids: tuple[int, ...] | None = None,
-           source_surface: RelaxSurface | None = None) -> Patch:
-    """`smooth` through the Rust engine when it is loaded, with the same refusals."""
-    engine = current_engine() if using_native() else None
-    if engine is None:
-        return smooth(layout,masks,deadline,fixed,source_ids=source_ids,source_surface=source_surface)
-    with native_call('smoothing the completed surface',failure=True):
-        points,reason,face,kinds = engine.smooth_patch(layout.boundary,layout.points,layout.faces,
-            masks,MIRROR_DISTANCE,fixed,remaining_seconds(deadline),source_surface)
-    if points is None:
-        if face is not None and source_ids is not None:
-            raise PatchProblem(reason,{source_ids[v] for v in layout.faces[face]
-                                       if source_ids[v] >= 0})
-        raise CircleRetry(reason,reasons=Reason(kinds))
-    # The engine stores float32; the rim and `fixed` vertices keep their exact input values.
-    kept = set(range(layout.boundary))|set(fixed)
-    return Patch(layout.boundary,tuple(layout.points[i] if i in kept else (p[0],p[1],p[2])
-                                       for i,p in enumerate(points)),layout.faces)
+    return smooth(layout,masks,deadline,fixed,source_surface=surface)
 
 
 def neighbor_average(points: Doubles, neighbors: list[int]) -> Point:

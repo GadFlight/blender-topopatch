@@ -407,33 +407,12 @@ fn outside(
     Ok((outside_points, outside_faces, ports))
 }
 
-#[pyo3::pyfunction]
-#[pyo3(signature=(graph, ring, seconds, physical=None))]
 pub fn adaptive_boundary(
     py: pyo3::Python<'_>,
-    mut graph: BoundaryInput,
+    graph: BoundaryInput,
     ring: Vec<usize>,
     seconds: Option<f64>,
-    physical: Option<HashMap<usize, (f64, f64, f64)>>,
 ) -> pyo3::PyResult<BoundaryRows> {
-    py.detach(|| {
-        if let Some(physical) = physical {
-            if physical.iter().any(|(&v, p)| {
-                v >= graph.0.len() || !p.0.is_finite() || !p.1.is_finite() || !p.2.is_finite()
-            }) || ring.iter().any(|&v| v >= graph.0.len())
-            {
-                return Err(Error::Invalid("Invalid physical adaptive rows"));
-            }
-            let working = ring.iter().map(|&v| graph.0[v]).collect();
-            for (v, point) in physical {
-                graph.0[v] = point;
-            }
-            let mut result = boundary(&graph, &ring, seconds)?;
-            result.0 = working;
-            Ok(result)
-        } else {
-            boundary(&graph, &ring, seconds)
-        }
-    })
-    .map_err(pyo3::PyErr::from)
+    py.detach(|| boundary(&graph, &ring, seconds))
+        .map_err(pyo3::PyErr::from)
 }

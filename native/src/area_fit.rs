@@ -6,7 +6,53 @@ use crate::{
     errors::Error,
     vector::{mathutils_dot, sub},
 };
+use pyo3::{PyErr, Python};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum AreaFitError {
+    Calculation(Error),
+    Miss {
+        reason: &'static str,
+        target: f64,
+        closest: f64,
+        last_miss: Option<(Point, f64)>,
+    },
+}
+
+impl From<Error> for AreaFitError {
+    fn from(error: Error) -> Self {
+        Self::Calculation(error)
+    }
+}
+
+impl From<AreaFitError> for PyErr {
+    fn from(error: AreaFitError) -> Self {
+        match error {
+            AreaFitError::Calculation(error) => error.into(),
+            AreaFitError::Miss {
+                reason,
+                target,
+                closest,
+                last_miss,
+            } => Python::attach(|py| {
+                let error = crate::errors::SolveError::new_err(reason);
+                let mut diagnostic = format!(
+                    "Requested area {target:.6e}. Closest tested area {closest:.6e}. Areas are in squared mesh units. The accepted relative error is at most 0.0001%."
+                );
+                if let Some(([x, y, z], reach)) = last_miss {
+                    diagnostic.push_str(&format!(
+                        "\nOne point missed in the last projection at ({x:.6e}, {y:.6e}, {z:.6e}) in the object's local coordinates. Projection searched {reach:.6e} mesh units in each direction."
+                    ));
+                }
+                crate::errors::failure(py, &error)
+                    .expect("exception attributes")
+                    .diagnostic = Some(diagnostic);
+                error
+            }),
+        }
+    }
+}
 
 pub(crate) type Correspondence = Vec<(u8, HashMap<usize, usize>)>;
 pub(crate) type Ordering = Vec<(usize, Point, i64)>;
@@ -25,7 +71,7 @@ pub(crate) fn projected(
     order: Ordering,
     seconds: Option<f64>,
     status: &mut Option<(usize, usize)>,
-) -> Result<Vec<(usize, Point)>, Error> {
+) -> Result<Vec<(usize, Point)>, AreaFitError> {
     let rows: Vec<_> = targets.iter().map(|&(v, _)| v).collect();
     let indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, &v)| (v, i)).collect();
     let mut order: HashMap<_, _> = order.into_iter().map(|(v, p, id)| (v, (p, id))).collect();
@@ -41,10 +87,9 @@ pub(crate) fn projected(
                     .any(|v| map.get(v).is_none_or(|w| !indices.contains_key(w)))
         })
     {
-        return Err(Error::Invalid(
-            "Invalid projected exact-area correspondence",
-        ));
+        return Err(Error::Invalid("Invalid projected exact-area correspondence").into());
     }
+    let mut last_miss = None;
     let result = run(
         area,
         positions,
@@ -59,17 +104,31 @@ pub(crate) fn projected(
                 .iter()
                 .map(|&v| std::array::from_fn(|a| positions[3 * v + a]))
                 .collect();
-            let (points, m, o) = guide.project_checked(&points, strength, budget)?;
+            let ((points, m, o), example) = guide.project_with_miss(&points, strength, budget)?;
             let points = correspond(&rows, &indices, &points, &maps, &order, budget)?;
             for (&v, p) in rows.iter().zip(points) {
                 positions[3 * v..3 * v + 3].copy_from_slice(&p);
                 order.get_mut(&v).unwrap().0 = p;
             }
             *status = Some((m, o));
+            last_miss = example.map(|p| (p, guide.distance()));
             Ok(())
         },
-    )?;
-    Ok(result)
+    );
+    result.map_err(|error| match error {
+        AreaFitError::Miss {
+            reason,
+            target,
+            closest,
+            ..
+        } => AreaFitError::Miss {
+            reason,
+            target,
+            closest,
+            last_miss,
+        },
+        other => other,
+    })
 }
 
 pub(crate) fn correspond(
@@ -132,7 +191,7 @@ pub(crate) fn fit(
     normal: Point,
     target: f64,
     seconds: Option<f64>,
-) -> Result<Vec<(usize, Point)>, Error> {
+) -> Result<Vec<(usize, Point)>, AreaFitError> {
     run(
         area,
         positions,
@@ -157,7 +216,7 @@ fn run(
     seconds: Option<f64>,
     projected: bool,
     mut project: impl FnMut(&mut [f32], &Budget) -> Result<(), Error>,
-) -> Result<Vec<(usize, Point)>, Error> {
+) -> Result<Vec<(usize, Point)>, AreaFitError> {
     if !crate::budget::valid_seconds(seconds)
         || !target.is_finite()
         || target <= 0.
@@ -169,7 +228,7 @@ fn run(
         || targets.iter().map(|(v, _)| v).collect::<HashSet<_>>().len() != targets.len()
         || center.iter().chain(normal.iter()).any(|v| !v.is_finite())
     {
-        return Err(Error::Invalid("Invalid exact-area fitting input"));
+        return Err(Error::Invalid("Invalid exact-area fitting input").into());
     }
     let budget = Budget::start(seconds);
     budget.check()?;
@@ -194,7 +253,7 @@ fn run(
         let total = area.measure_rows(&positions).map_err(Error::Invalid)?;
         if !total.is_finite() || total <= 0. {
             return Err(Error::Solve(
-                "The selected patch has no measurable face area.",
+                "The selected patch has no measurable surface area.",
                 0,
             ));
         }
@@ -211,10 +270,18 @@ fn scale(
     target: f64,
     projected: bool,
     mut evaluate: impl FnMut(f64) -> Result<f64, Error>,
-) -> Result<(), Error> {
+) -> Result<(), AreaFitError> {
     let accepted = |area: f64| (area / target - 1.).abs() <= 1e-6;
+    let mut closest = f64::INFINITY;
+    let mut measure = |scale| -> Result<f64, Error> {
+        let value = evaluate(scale)?;
+        if (value - target).abs() < (closest - target).abs() {
+            closest = value;
+        }
+        Ok(value)
+    };
     let (mut low, mut high) = (1., 1.);
-    let mut low_total = evaluate(1.)?;
+    let mut low_total = measure(1.)?;
     let mut high_total = low_total;
     if accepted(low_total) {
         return Ok(());
@@ -226,7 +293,7 @@ fn scale(
         low = high;
         low_total = high_total;
         high *= 2.;
-        high_total = evaluate(high)?;
+        high_total = measure(high)?;
         if accepted(high_total) {
             return Ok(());
         }
@@ -238,16 +305,18 @@ fn scale(
         high = low;
         high_total = low_total;
         low /= 2.;
-        low_total = evaluate(low)?;
+        low_total = measure(low)?;
         if accepted(low_total) {
             return Ok(());
         }
     }
     if high_total < target || low_total > target {
-        return Err(Error::Solve(
-            "The requested area could not be bracketed by scaling this patch.",
-            0,
-        ));
+        return Err(AreaFitError::Miss {
+            reason: "The circle sizes tested never reached the requested area.",
+            target,
+            closest,
+            last_miss: None,
+        });
     }
     let root = target.sqrt();
     let (mut low_gap, mut high_gap) = (low_total.sqrt() - root, high_total.sqrt() - root);
@@ -261,7 +330,7 @@ fn scale(
         if !(low < middle && middle < high) {
             middle = (low + high) / 2.
         }
-        let total = evaluate(middle)?;
+        let total = measure(middle)?;
         if accepted(total) {
             return Ok(());
         }
@@ -282,16 +351,17 @@ fn scale(
             side = 1;
         }
     }
-    if projected {
-        return Err(Error::Solve(
-            "The requested area could not be matched on the original surface: changing the circle size made points jump between surface layers. Flat or Dome avoids those jumps, but changes the requested shape.",
-            0,
-        ));
-    }
-    Err(Error::Solve(
-        "Blender cannot store vertex positions precisely enough to preserve this area at the mesh current size and distance from its origin. The result was kept unchanged rather than silently changing its area.",
-        0,
-    ))
+    let reason = if projected {
+        "None of the tested circle sizes reached the requested area after fitting to the original surface. Choose Flat or Dome if either shape works for this patch."
+    } else {
+        "None of the tested circle sizes matched the requested area closely enough."
+    };
+    Err(AreaFitError::Miss {
+        reason,
+        target,
+        closest,
+        last_miss: None,
+    })
 }
 
 #[cfg(test)]

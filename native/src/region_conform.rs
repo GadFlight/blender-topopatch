@@ -196,7 +196,7 @@ pub(crate) fn run_owned(
         .collect();
     if !hidden.is_empty() {
         return Err(Problem::vertices(
-            "Placing the rim on its exact mirror position would move hidden geometry. Reveal the faces around the rim vertices involved; Show Problem Vertices selects them.",
+            "Placing the rim on its exact mirror position would move hidden geometry. Show Problem Vertices selects the affected rim vertices. Reveal their faces or enable Ignore Symmetry.",
             hidden,
         ));
     }
@@ -221,7 +221,17 @@ pub(crate) fn run_owned(
         if !crate::validation::canonical_polygon(&proposed, normal, area, &mut scratch, &|| {
             budget.check()
         })? {
-            return Err(Problem::ConformFace((corners, proposed, normal, area)));
+            let reason =
+                crate::validation::face_damage(&proposed, normal, area, &|| budget.check())?
+                    .ok_or(Error::Invalid(
+                        "Retained rim conformation disagreed with its diagnostic face",
+                    ))?;
+            return Err(Problem::vertices(
+                &format!(
+                    "Placing the rim on its exact mirror position would damage a face next to it: {reason} Show Problem Vertices selects that face. Enable Ignore Symmetry to skip mirrored rim placement."
+                ),
+                corners,
+            ));
         }
     }
     Ok(moved)

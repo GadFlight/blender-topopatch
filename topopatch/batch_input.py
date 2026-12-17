@@ -162,12 +162,22 @@ class Acquisition:
         return self.state.reflections
 
     def path_guide(self, deadline: float | None) -> tuple[tuple[int, ...], bool]:
-        """Retain source-row guide selection across retries and verified ALO replay."""
+        """Retain source-row guide selection across retries and verified ALO replay
+        (Python Code Only; the Rust helper finds it in `open_path.native_smooth`)."""
         _ = self.source_context()
         check_deadline(deadline, 'finding selected paths')
         if self.state.path_guide is None:
             self.state.path_guide = batch_selection.path_input(self.state.mesh, deadline)
         return self.state.path_guide
+
+    def retained_path_guide(self) -> tuple[tuple[int, ...], bool] | None:
+        """The guide an earlier request on this source found, which the Rust helper's
+        Smooth Path call then reuses instead of finding the selected path again."""
+        _ = self.source_context()
+        return self.state.path_guide
+
+    def retain_path_guide(self, guide: tuple[tuple[int, ...], bool]) -> None:
+        self.state.path_guide = guide
 
     def path_routing(self) -> batch_path.Context:
         """One owned corridor and completed curve route per verified operation baseline."""

@@ -8,14 +8,6 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 pub(crate) type Source = (usize, Vec<PointTuple64>, Vec<Vec<usize>>);
-pub(crate) type Metadata = (
-    Vec<i64>,
-    Vec<i64>,
-    Vec<i64>,
-    Vec<i64>,
-    Vec<(i64, usize)>,
-    Vec<(i64, bool)>,
-);
 pub(crate) type Plan = (
     Vec<PointTuple64>,
     Vec<Vec<usize>>,
@@ -62,7 +54,7 @@ pub(crate) fn reflected(
             let (x, y, z) = target.points[i];
             if mathutils_length(sub(p, [x as f32, y as f32, z as f32])) > tolerance {
                 return Err(Error::Solve(
-                    "Fixed mirrored boundaries do not agree in position. Topology Mirror cannot move Topopatch's fixed boundary.",
+                    "The two patch borders occupy different positions when reflected. Enable Ignore Symmetry to fill the selected side independently.",
                     0,
                 ));
             }

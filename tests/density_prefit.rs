@@ -25,33 +25,17 @@ fn direction_rejection_precedes_fitting() {
         }
         for direction in [(0, 1.), (20, f64::NAN), (20, 0.)] {
             assert!(
-                plan.queue(
-                    [0., 0., 1.],
-                    vec![],
-                    2e-5,
-                    None,
-                    true,
-                    None,
-                    Some(direction)
-                )
-                .is_err()
+                plan.queue([0., 0., 1.], vec![], 2e-5, None, true, Some(direction))
+                    .is_err()
             );
         }
         for factor in [0.5, 2.] {
             for near in [true, false] {
                 let mut old = plan
-                    .queue([0., 0., 1.], vec![], 2e-5, None, near, None, None)
+                    .queue([0., 0., 1.], vec![], 2e-5, None, near, None)
                     .unwrap();
                 let mut filtered = plan
-                    .queue(
-                        [0., 0., 1.],
-                        vec![],
-                        2e-5,
-                        None,
-                        near,
-                        None,
-                        Some((20, factor)),
-                    )
+                    .queue([0., 0., 1.], vec![], 2e-5, None, near, Some((20, factor)))
                     .unwrap();
                 old.limit_error(2.);
                 filtered.limit_error(2.);
@@ -68,8 +52,8 @@ fn direction_rejection_precedes_fitting() {
                 expected.sort_by_key(|row| row.0);
                 actual.sort_by_key(|row| row.0);
                 assert_eq!(expected, actual);
-                let before = old.queue.stats().2;
-                let after = filtered.queue.stats().2;
+                let before = old.queue.fitted_count();
+                let after = filtered.queue.fitted_count();
                 println!("factor={factor} near={near} fits={before}->{after}");
                 assert!(after <= before);
                 old.close(py);

@@ -17,13 +17,14 @@ pub(super) fn layout(
     [xp, yp, layers]: [usize; 3],
     check: impl Fn() -> Result<(), Error>,
 ) -> Result<Layout, Error> {
-    fitted(spec, [xp, yp, layers], false, check)
+    fitted(spec, [xp, yp, layers], false, false, check)
 }
 
 pub(crate) fn fitted(
     spec: &Spec,
     [mut xp, mut yp, layers]: [usize; 3],
     uniform: bool,
+    inner: bool,
     check: impl Fn() -> Result<(), Error>,
 ) -> Result<Layout, Error> {
     let (width, height, _, start) = *spec;
@@ -36,7 +37,15 @@ pub(crate) fn fitted(
     let mut faces = Vec::new();
     let (mut lx, mut ly, mut sx, mut sy) = (0., 0., 1., 1.);
     let mut vertices = Vec::new();
+    let expansion = (xp, yp);
     for layer in 0..layers {
+        if inner {
+            (xp, yp) = if layer + 1 == layers {
+                expansion
+            } else {
+                (0, 0)
+            };
+        }
         check()?;
         let (nx, ny) = (w + 2 * xp, h + 2 * yp);
         let margins = if uniform { 2 * (layers - layer) } else { 2 };

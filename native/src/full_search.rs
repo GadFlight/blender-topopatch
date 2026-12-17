@@ -10,7 +10,6 @@ use crate::{
     flow::LayoutAssessment,
     preview_plan::{FullPlan, compare, flow_rank, layout_rank},
     search_boundary::SearchBoundary,
-    surface_coordinates::Chart,
     work_queue::Expanded,
 };
 use pyo3::{exceptions::PyTimeoutError, prelude::*};
@@ -45,11 +44,13 @@ impl Search {
             self.best = Some((candidate, rank, label, false, missed));
         }
     }
+    /// Keep `candidate` if it improves the selection. With a goal the physical layout is
+    /// ranked instead, so `rank`, the working layout's, is only read without one.
     fn assess(
         &mut self,
         py: Python<'_>,
-        candidate: Expanded,
-        rank: LayoutAssessment,
+        mut candidate: Expanded,
+        rank: impl FnOnce(Python<'_>) -> PyResult<LayoutAssessment>,
         label: &'static str,
         budget: &Budget,
     ) -> PyResult<bool> {
@@ -60,9 +61,23 @@ impl Search {
             let rank = py.detach(|| {
                 crate::flow::rank_input(&physical.input, &self.outside, &|| budget.check())
             })?;
+            candidate.candidate = Some(budget.journal.record(
+                label,
+                physical.input.clone(),
+                &[],
+                crate::candidate_audit::Score::layout(budget, rank, missed),
+                candidate.candidate.take(),
+            ));
             self.keep(candidate, rank, label, missed);
         } else {
-            self.keep(candidate, rank, label, 0);
+            let rank = rank(py)?;
+            let rated = candidate.assessed(
+                budget,
+                label,
+                crate::candidate_audit::Score::layout(budget, rank, 0),
+                &[],
+            );
+            self.keep(rated, rank, label, 0);
         }
         if self
             .best
@@ -138,9 +153,15 @@ impl Search {
         let mut fits =
             portfolio.shared_fits(inputs, budget.remaining(), symmetry.0.to_vec(), symmetry.1)?;
         let result = (|| -> PyResult<()> {
-            while let Some((index, candidate, rank)) = fits.take_ready(py)? {
-                if self.assess(py, candidate, rank, self.previews[index].label, budget)?
-                    && stop_on_fit
+            while let Some((index, mut candidate, rank)) = fits.take_ready(py)? {
+                candidate.candidate = Some(portfolio.evidence(self.previews[index].index));
+                if self.assess(
+                    py,
+                    candidate,
+                    |_| Ok(rank),
+                    self.previews[index].label,
+                    budget,
+                )? && stop_on_fit
                 {
                     break;
                 }
@@ -167,25 +188,13 @@ impl Search {
         let mut found = false;
         let result: PyResult<()> = (|| {
             while let Some(candidate) = work.take_ready(py, !found)? {
-                let mapped = if let Some((chart, strength)) = &plan.source.mapping {
+                let input = candidate.input.clone();
+                let rank = |py: Python<'_>| {
                     py.detach(|| {
-                        chart.project_checked(
-                            &candidate.input.1,
-                            &candidate.input.2,
-                            *strength,
-                            budget,
-                        )
-                    })?
-                    .map(|(p, f)| Expanded::mapped(candidate.input.0, p, f))
-                } else {
-                    Some(candidate.clone())
+                        crate::flow::rank_input(&input, &plan.source.flow, &|| budget.check())
+                    })
+                    .map_err(Into::into)
                 };
-                let Some(mapped) = mapped else {
-                    continue;
-                };
-                let rank = py.detach(|| {
-                    crate::flow::rank_input(&mapped.input, &plan.source.flow, &|| budget.check())
-                })?;
                 found |= self.assess(
                     py,
                     candidate,
@@ -212,13 +221,11 @@ pub(crate) fn run(
     normal: Point,
     masks: Vec<u8>,
     tolerance: f64,
-    chart: Option<Chart>,
-    strength: f32,
     seconds: Option<f64>,
     initial_only: bool,
     goal: Option<crate::goal_projection::GoalProjection>,
 ) -> PyResult<Option<Selected>> {
-    if !crate::budget::valid_seconds(seconds) || chart.is_some() && goal.is_some() {
+    if !crate::budget::valid_seconds(seconds) {
         return Err(Error::Invalid("Invalid full search budget").into());
     }
     let budget = Budget::start(seconds);
@@ -230,14 +237,11 @@ pub(crate) fn run(
         outside: boundary.flow.clone(),
     };
     let result: PyResult<()> = (|| {
-        if let Some(chart) = chart {
-            queue.set_mapping(chart, strength)?;
-        }
         let plan = boundary.plan(py, &queue)?;
         let portfolio =
             queue.run_plan_observed(py, &plan, Some(boundary), &mut |label, candidate, rank| {
                 search
-                    .assess(py, candidate.clone(), rank, label, &budget)
+                    .assess(py, candidate.clone(), |_| Ok(rank), label, &budget)
                     .map(|_| ())
             })?;
         let limited = portfolio.limited();

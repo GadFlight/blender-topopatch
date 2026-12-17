@@ -9,11 +9,12 @@ from .attributes import FacePhase
 from . import recovery_mesh
 from .geometry import CircleRetry, check_deadline
 from .mesh_utils import add_history
-from .exact_patch import ExactPatch, selected_patch
+from .exact_patch import ExactPatch, Resolution, selected_patch
 from .batch_constraints import Constraints
 from . import batch_circle_replace as circle_replace
 from . import mesh_snapshot as snapshots
 from .publication import Publication
+from .analysis_engine import NativeFinish, using_native
 from .surface import GoalShape, ProjectionStatus
 
 type Interior = Literal['GRID', 'CONCENTRIC', 'CONCENTRIC_GRID']  # The constructed layouts.
@@ -58,6 +59,8 @@ class Replacement:
     coordinates: batch_data.CoordinatePlan | None
     selection: tuple[batch_data.Flags, batch_data.Flags, batch_data.Flags] | None
     publication: Publication | None
+    # The Rust helper's finishing stage of the published fill (`region_finish.rs`).
+    finish: NativeFinish | None
     applied: bool
 
     def __init__(self, source: BMesh | None) -> None:
@@ -70,6 +73,7 @@ class Replacement:
         self.coordinates = None
         self.selection = None
         self.publication = None
+        self.finish = None
         self.applied = False
 
     @classmethod
@@ -155,15 +159,25 @@ def replacement(bm: BMesh, mode: Interior, surrounding_layers: int = 0,
                 deadline: float | None = None,
                 donor_source: recovery_mesh.MeshState | None = None,
                 data: batch_data.MeshData | None = None,
-                constraints: Constraints | None = None, allow_tris: bool = False) -> Replacement:
-    """Complete circular construction and both surrounding passes before native publication."""
+                constraints: Constraints | None = None, allow_tris: bool = False,
+                resolution: Resolution | None = None,
+                finish: dict[str, object] | None = None) -> Replacement:
+    """Complete circular construction and both surrounding passes before native publication.
+
+    With the Rust helper a missing `patch` is resolved in the replacement's own call;
+    `resolution` receives it. `finish` asks that call to finish the published circle
+    (`Replacement.finish`).
+    """
     check_deadline(deadline, 'preparing the circle replacement')
     data = data or (constraints.data if constraints is not None else
                     batch_data.MeshData(snapshots.capture_prepared(bm, 0)))
     if constraints is not None and constraints.data is not data:
-        raise ValueError('Circle symmetry does not belong to this input phase')
-    patch = patch or selected_patch(data, () if constraints is None else constraints.maps,
-                                     deadline=deadline, replacement=True)
+        raise ValueError('TopoCircle symmetry does not belong to this input phase')
+    if patch is None and not using_native():
+        patch = selected_patch(data, () if constraints is None else constraints.maps,
+                               deadline=deadline, replacement=True)
+        if resolution is not None:
+            resolution.patch = patch
     captured = recovery_mesh.MeshState.capture(bm) if donor_source is None else donor_source
     attributes = FacePhase.unchanged(captured, data.source)
     planned: circle_replace.Plan | None = None
@@ -174,7 +188,7 @@ def replacement(bm: BMesh, mode: Interior, surrounding_layers: int = 0,
                 + 'Circularize keeps the vertices and preserves the shape keys.')
         planned = circle_replace.plan(data, patch, mode, attributes, surrounding_layers,
             goal_shape, projection_status, constraints,
-            relax_interior, deadline, allow_tris=allow_tris)
+            relax_interior, deadline, allow_tris=allow_tris, resolution=resolution, finish=finish)
         check_deadline(deadline, 'publishing the completed circle')
         publication = Publication.create(captured, data, tuple(planned.records), tuple(planned.selected),
             initial=planned.positions, phase=planned.phase, keep_history=True, canonical_only=True)
@@ -185,8 +199,11 @@ def replacement(bm: BMesh, mode: Interior, surrounding_layers: int = 0,
                     else publication.phase.created_vertices[0][row-len(record.ring)])
         publication.seed = (mapped(vertex), mapped(neighbor),
                             publication.phase.created_faces[0][face])
+        finished = planned.finish
         planned = None  # Publication owns the prepared records.
-        return Replacement.topology_plan(bm, publication)
+        plan = Replacement.topology_plan(bm, publication)
+        plan.finish = finished
+        return plan
     finally:
         if planned is not None:
             planned.free()

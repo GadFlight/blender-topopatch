@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Protocol, override
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty
 from bpy.types import Context, OperatorProperties
-from .diagnostics import DiagnosticOperator
+from .diagnostics import DiagnosticOperator, named_materials
 from .geometry import CalculationLimit
 from .development import rejection
 from .preferences import addon_preferences, trial_seconds
@@ -35,11 +35,12 @@ ALLOWANCE_ITEMS = [
 
 MATERIAL = 128
 REPAIR_INTERSECTIONS = 256
+WHATEVER_WORKS = 512
 ALLOWANCE_CONTROLS = (
     (REPAIR_INTERSECTIONS, 'allow_repair_intersections', 'Repair Intersections'),
     (CLEANSE, 'allow_cleanse_border', 'Cleanse Border'),
     (MATERIAL, 'allow_material_changes', 'Allow Material Boundary Changes'),
-    (EXPANSION, 'allow_boundary_adaptation', 'Limited Border Expansion'),
+    (WHATEVER_WORKS, 'allow_whatever_works', 'Whatever Works'),
     (TRIS, 'allow_tris', 'Allow Tris'),
     (CROSS_MIRROR, 'allow_cross_mirror', 'Faces Across Mirror Plane'),
     (SYMMETRY, 'allow_ignore_symmetry', 'Ignore Symmetry'),
@@ -70,12 +71,12 @@ def supported_allowances(properties: OperatorProperties) -> int:
             mask |= MATERIAL
             if interior != 'DENSITY':
                 mask |= CLEANSE
-            if interior in ('ADAPTIVE', 'CONCENTRIC_GRID'):
-                mask |= EXPANSION
+            mask |= WHATEVER_WORKS
     elif operation == 'MESH_OT_topopatch_exact_circle':
         if interior not in ('CIRCULARIZE', 'SMOOTH'):
             mask |= CROSS_MIRROR
-    if mask & CROSS_MIRROR and interior in ('ADAPTIVE', 'CONCENTRIC_GRID'):
+    if mask & CROSS_MIRROR and interior in (
+            'ADAPTIVE', 'CONCENTRIC', 'CONCENTRIC_GRID', 'INSET_DENSITY', 'DENSITY'):
         mask |= TRIS
     return mask
 
@@ -87,6 +88,7 @@ if TYPE_CHECKING:
         search_longer: bool = False
         allow_cleanse_border: bool = False
         allow_material_changes: bool = False
+        allow_whatever_works: bool = False
         allow_boundary_adaptation: bool = False
         allow_tris: bool = False
         allow_cross_mirror: bool = False
@@ -101,7 +103,7 @@ def all_enabled(values: 'AllowanceProperties') -> bool:
     return (values.search_longer and (not supported & REPAIR_INTERSECTIONS or values.allow_repair_intersections)
             and (not supported & CLEANSE or values.allow_cleanse_border)
             and (not supported & MATERIAL or values.allow_material_changes)
-            and (not supported & EXPANSION or values.allow_boundary_adaptation)
+            and (not supported & WHATEVER_WORKS or values.allow_whatever_works)
             and (not supported & TRIS or values.allow_tris)
             and (not supported & CROSS_MIRROR or values.allow_cross_mirror)
             and (not supported & SYMMETRY or values.allow_ignore_symmetry))
@@ -114,10 +116,12 @@ def set_all(values: 'AllowanceProperties', enabled: bool) -> None:
         values.allow_repair_intersections = enabled
     if supported & CLEANSE:
         values.allow_cleanse_border = enabled
+    if values.bl_rna.properties.get('allow_boundary_adaptation') is not None:
+        values.allow_boundary_adaptation = False
     if supported & MATERIAL:
         values.allow_material_changes = enabled
-    if supported & EXPANSION:
-        values.allow_boundary_adaptation = enabled
+    if supported & WHATEVER_WORKS:
+        values.allow_whatever_works = enabled
     if supported & TRIS:
         values.allow_tris = enabled
     if supported & CROSS_MIRROR:
@@ -131,16 +135,22 @@ def fill_search[T: BudgetOperation](execute: Callable[[T, Context], OperatorResu
                                     ) -> Callable[[T, Context], OperatorResult]:
     @wraps(execute)
     def run(operator: T, context: Context) -> OperatorResult:
-        with fill_refinement.scope(True, first_valid=operator.longer_search()):
+        responsive, first_valid = operator.effort_policy()
+        with fill_refinement.scope(responsive, first_valid=first_valid):
             return execute(operator, context)
     return run
 
 
 class BudgetOperation(DiagnosticOperator):
     """Persistent search budget for privately planned adjustable operations."""
+
+    def effort_policy(self) -> tuple[bool, bool]:
+        return True, self.longer_search()
     if TYPE_CHECKING:
         all_allowances: bool = False
         failure_reason: str
+        failure_diagnostic: str
+        selection_refusal: bool
         problem_selected: bool
         # A negative limit means the preference default has not been resolved yet.
         time_limit: float = -1.0
@@ -150,6 +160,7 @@ class BudgetOperation(DiagnosticOperator):
         allowances: str = 'INDIVIDUAL'
         allow_material_changes: bool = False
         allow_cleanse_border: bool = False
+        allow_whatever_works: bool = False
         allow_partial_projection: bool = False
         allow_ignore_symmetry: bool = False
         allow_cross_mirror: bool = False
@@ -170,7 +181,10 @@ class BudgetOperation(DiagnosticOperator):
             default='INDIVIDUAL', options={'HIDDEN', 'SKIP_SAVE'})
         allow_material_changes: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'},
             description='Permit rebuilding across material boundaries and transferring material by proximity')
-        allow_cleanse_border: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+        allow_cleanse_border: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'},
+            description='Allow a nearby border to compete with the selected border')
+        allow_whatever_works: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'},
+            description='Allow a fill against a hidden adjacent face by keeping the join fixed')
         allow_partial_projection: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
         allow_ignore_symmetry: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
         allow_cross_mirror: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
@@ -202,6 +216,7 @@ class BudgetOperation(DiagnosticOperator):
             return int(self.allowances.rsplit('_', 1)[1]) & ~PARTIAL
         return (self.topology_allowances() | (MATERIAL if self.allow_material_changes else 0) | (LONGER if self.search_longer else 0)
                 | (CLEANSE if self.allow_cleanse_border else 0)
+                | (WHATEVER_WORKS if self.allow_whatever_works else 0)
                 | (SYMMETRY if self.allow_ignore_symmetry else 0)
                 | (CROSS_MIRROR if self.allow_cross_mirror else 0))
 
@@ -270,7 +285,9 @@ class BudgetOperation(DiagnosticOperator):
         elapsed = monotonic() - start
         duration = f'{elapsed:.1f} s' if elapsed >= .1 else 'under 0.1 s'
         self.failure_reason = f'Search timed out ({duration}): {error.stage}.'
+        self.set_failure_evidence(bpy.context,error)
+        self.selection_refusal = False
         if error.detail:
-            self.failure_reason += ' '+error.detail
+            self.failure_reason += ' '+named_materials(error.detail,bpy.context.object)
         if not self.longer_search():
             self.failure_reason += ' Enable Search Longer to extend the deadline.'

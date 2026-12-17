@@ -1,7 +1,152 @@
 //! Concentric rows sampled on 3D spokes with midpoints fitted to the selected surface.
 use super::*;
 
-pub(super) fn corners(points: &[Point]) -> (usize, usize, Vec<f32>) {
+type Spoke = (Vec<Point>, Vec<f64>);
+
+fn path_point(path: &[Point], lengths: &[f64], t: f64) -> Point {
+    let i = lengths.partition_point(|&d| d < t).clamp(1, path.len() - 1);
+    mix(
+        path[i - 1],
+        path[i],
+        (t - lengths[i - 1]) / (lengths[i] - lengths[i - 1]).max(1e-30),
+    )
+}
+
+/// Minimize the larger sampled chord error on either side of each row. Bound
+/// travel to a fraction of one row so a bend cannot consume several neighbors.
+fn fitted_stations(
+    path: &[Point],
+    lengths: &[f64],
+    count: usize,
+    budget: &Budget,
+) -> Result<Vec<f64>, Error> {
+    let last = *lengths.last().unwrap();
+    let spacing = last / (count + 1) as f64;
+    let mut rows: Vec<_> = (0..count + 2).map(|i| spacing * i as f64).collect();
+    rows[count + 1] = last;
+    let gap = |a, b| {
+        let pa = path_point(path, lengths, a);
+        let pb = path_point(path, lengths, b);
+        let chord = sub(pb, pa);
+        let squared = dot(chord, chord);
+        let first = lengths.partition_point(|&t| t < a);
+        let end = lengths.partition_point(|&t| t < b);
+        path[first..end]
+            .iter()
+            .map(|&p| {
+                let u = if squared > 0. {
+                    (dot(sub(p, pa), chord) / squared).clamp(0., 1.)
+                } else {
+                    0.
+                };
+                let delta = sub(p, mix(pa, pb, f64::from(u)));
+                f64::from(dot(delta, delta))
+            })
+            .fold(0., f64::max)
+    };
+    for reverse in [false, true] {
+        for step in 1..=count {
+            if step % 64 == 1 {
+                budget.check()?;
+            }
+            let i = if reverse { count + 1 - step } else { step };
+            let (a, t, b) = (rows[i - 1], rows[i], rows[i + 1]);
+            let mut best = gap(a, t).max(gap(t, b));
+            for &q in &lengths[1..lengths.len() - 1] {
+                if (q - spacing * i as f64).abs() > 0.75 * spacing || q <= a || q >= b {
+                    continue;
+                }
+                let error = gap(a, q).max(gap(q, b));
+                if error + last * last * 1e-12 < best {
+                    rows[i] = q;
+                    best = error;
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn section_spokes(
+    spokes: &[Spoke],
+    axis: Point,
+    pole: Point,
+    source: &RowSource,
+    budget: &Budget,
+) -> Result<Option<Vec<Spoke>>, Error> {
+    let mut result = Vec::with_capacity(spokes.len());
+    let mut stack = Vec::new();
+    for (old, _) in spokes {
+        let mut path = vec![old[0]];
+        for k in 1..32 {
+            let sample = mix(old[0], pole, k as f64 / 32.);
+            let mut best = None;
+            for direction in [axis, axis.map(|v| -v)] {
+                if let Some(hit) =
+                    source
+                        .guide
+                        .ray_point(sample, direction, f32::MAX, budget, &mut stack)?
+                    && best.is_none_or(|p| length(hit, sample) < length(p, sample))
+                {
+                    best = Some(hit);
+                }
+            }
+            let Some(hit) = best else { return Ok(None) };
+            path.push(hit);
+        }
+        path.push(pole);
+        let mut lengths = vec![0.];
+        for w in path.windows(2) {
+            lengths.push(lengths.last().unwrap() + length(w[0], w[1]));
+        }
+        result.push((path, lengths));
+    }
+    Ok(Some(result))
+}
+
+/// Intersect the rim's wall generators with the plane at the pole. Sampling the
+/// wall tangent planes leaves the new rings independent of source edge spacing.
+fn cap_ring(
+    border: &[Point],
+    pole: Point,
+    source: &RowSource,
+    budget: &Budget,
+) -> Result<Option<Vec<Point>>, Error> {
+    use crate::vector::{cross, mathutils_normalized};
+    let normal = |p| -> Result<Point, Error> {
+        let (_, tri, _) = source.guide.nearest(p, budget)?;
+        let [a, b, c] = source.triangles[tri[0] / 3];
+        Ok(mathutils_normalized(cross(sub(b, a), sub(c, a))))
+    };
+    let cap = normal(pole)?;
+    let mut walls = Vec::with_capacity(border.len());
+    for (i, &p) in border.iter().enumerate() {
+        walls.push(normal(mix(p, border[(i + 1) % border.len()], 0.5))?);
+    }
+    let axis = walls
+        .iter()
+        .map(|&w| cross(walls[0], w))
+        .max_by(|a, b| dot(*a, *a).total_cmp(&dot(*b, *b)))
+        .unwrap();
+    let axis = mathutils_normalized(axis);
+    let slope = dot(axis, cap);
+    if slope.abs() < 0.01 || walls.iter().any(|&w| dot(axis, w).abs() > 0.001) {
+        return Ok(None);
+    }
+    let epsilon = source.area.sqrt() * 1e-5;
+    let mut ring = Vec::with_capacity(border.len());
+    for &p in border {
+        let t = dot(sub(pole, p), cap) / slope;
+        let q = std::array::from_fn(|k| p[k] + t * axis[k]);
+        if f64::from(t.abs()) <= epsilon || source.guide.gap(q, budget)? > epsilon {
+            return Ok(None);
+        }
+        ring.push(q);
+    }
+    Ok(Some(ring))
+}
+
+pub(in crate::disk_input) fn corners(points: &[Point]) -> (usize, usize, Vec<f32>) {
     let n = points.len();
     let turn = |i: usize| {
         let a = crate::vector::mathutils_normalized(sub(points[i], points[(i + n - 1) % n]));
@@ -52,21 +197,26 @@ fn seam_corners(points: &[Point], axes: &[usize], width: usize) -> Vec<usize> {
 /// Spokes project points from inside a curved surface to their nearest surface point,
 /// which is ill-conditioned: the last-bit differences between mirrored rim vertices
 /// would otherwise send mirrored spokes to different facets.
-fn mirrored_border(points: &[Point], axes: &[usize]) -> Vec<Point> {
+fn mirrored_border(points: &[Point], axes: &[usize], budget: &Budget) -> Result<Vec<Point>, Error> {
     let mut result = points.to_vec();
-    for &axis in axes {
-        for i in 0..result.len() {
-            let mut reflected = result[i];
-            reflected[axis] = -reflected[axis];
-            let Some((j, gap)) = result
-                .iter()
-                .map(|&q| length(q, reflected))
-                .enumerate()
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-            else {
-                continue;
-            };
-            if j < i || gap > crate::reflection::MIRROR_DISTANCE {
+    if axes.is_empty() {
+        return Ok(result);
+    }
+    let masks: Vec<_> = axes.iter().map(|&axis| 1u8 << axis).collect();
+    let rim: Vec<_> = points.iter().map(|p| p.map(f64::from)).collect();
+    let Some(maps) = crate::reflection::maps(
+        &rim,
+        &[(0..points.len()).collect()],
+        &masks,
+        crate::reflection::MIRROR_DISTANCE,
+        budget.remaining(),
+    )?
+    else {
+        return Ok(result);
+    };
+    for (&axis, map) in axes.iter().zip(maps) {
+        for (i, j) in map.into_iter().enumerate() {
+            if j < i {
                 continue;
             }
             let mut partner = result[j];
@@ -80,9 +230,10 @@ fn mirrored_border(points: &[Point], axes: &[usize]) -> Vec<Point> {
             result[j] = middle;
         }
     }
-    result
+    Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::disk_input) fn build(
     disk: &DiskInput,
     grid: bool,
@@ -90,6 +241,7 @@ pub(in crate::disk_input) fn build(
     masks: &[u8],
     axes: &[usize],
     relax: bool,
+    sweep: bool,
     budget: &Budget,
 ) -> Result<(Expanded, usize), Error> {
     fit_counted(
@@ -102,6 +254,8 @@ pub(in crate::disk_input) fn build(
         None,
         None,
         true,
+        sweep,
+        false,
     )
 }
 
@@ -126,6 +280,8 @@ pub(super) fn build_without(
         target,
         Some(skip),
         true,
+        false,
+        false,
     )
 }
 
@@ -150,8 +306,41 @@ pub(super) fn fit(
         target,
         None,
         center_pole,
+        false,
+        false,
     )
     .map(|fitted| fitted.0)
+}
+
+pub(super) fn recover(
+    disk: &DiskInput,
+    symmetry: (&[u8], &[usize]),
+    relax: bool,
+    budget: &Budget,
+    wanted: f64,
+) -> Result<Expanded, Error> {
+    let (layout, _) = fit_counted(
+        disk,
+        true,
+        Some(0),
+        symmetry,
+        relax,
+        budget,
+        Some(wanted),
+        None,
+        false,
+        false,
+        true,
+    )?;
+    // Removing spans can leave three collinear corners in an otherwise
+    // triangulable quad. Apply the sector fill's corner condition limit.
+    let points: Vec<_> = layout.input.1.iter().map(|p| p.map(f64::from)).collect();
+    let [_, worst, _] =
+        crate::explore::polygon_shape_checked(&points, &layout.input.2, &|| budget.check())?;
+    if worst > 125. {
+        return Err(Error::Solve(crate::face_checks::FITTED_FACE_FAILURE, 0));
+    }
+    Ok(layout)
 }
 
 /// The fitted layout with the ring count it uses, which automatic Loops chooses.
@@ -166,28 +355,43 @@ fn fit_counted(
     target: Option<f64>,
     skip: Option<usize>,
     center_pole: bool,
+    sweep: bool,
+    reduce: bool,
 ) -> Result<(Expanded, usize), Error> {
     use crate::vector::{cross, mathutils_length};
     let (masks, axes) = symmetry;
-    // Only a target makes the core search below exhaustive, and so worth remembering. The
-    // refusal holds for one surface tolerance: a looser one can admit a refused layout.
-    let key = loops
-        .filter(|_| grid && target.is_some() && skip.is_none())
-        .map(|layers| {
-            (
-                disk.ring.clone(),
-                disk.faces.iter().copied().collect::<Vec<_>>(),
-                masks.to_vec(),
-                axes.to_vec(),
-                relax,
-                layers,
-                budget.surface_tolerance.to_bits(),
-                center_pole,
-            )
-        });
+    // Only a target makes the core search below exhaustive, and so worth remembering.
+    // Without a preference for closer rows no refusal reads the surface tolerance. With
+    // one, `verified` adds a rejection for one tolerance, so such a refusal holds only for
+    // that tolerance, but every refusal made without the preference still holds.
+    let key_for = |tolerance: Option<u64>| {
+        loops
+            .filter(|_| grid && target.is_some() && skip.is_none() && !reduce)
+            .map(|layers| {
+                (
+                    disk.ring.clone(),
+                    disk.faces.iter().copied().collect::<Vec<_>>(),
+                    masks.to_vec(),
+                    axes.to_vec(),
+                    relax,
+                    layers,
+                    tolerance,
+                    center_pole,
+                )
+            })
+    };
+    let key = key_for(
+        budget
+            .prefer_closer_rows
+            .then(|| budget.surface_tolerance.to_bits()),
+    );
+    let unpreferred = key_for(None).filter(|_| budget.prefer_closer_rows);
     let refusals = &disk.source.row_cache.inset_refusals;
-    if let Some(key) = &key
-        && let Some(&(_, reason)) = refusals.lock().unwrap().iter().find(|(k, _)| k == key)
+    if let Some(&(_, reason)) = refusals
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| key.as_ref() == Some(k) || unpreferred.as_ref() == Some(k))
     {
         return Err(reason);
     }
@@ -199,6 +403,13 @@ fn fit_counted(
             })
         })
         .transpose()?;
+    let unpreferred_trials = unpreferred.and_then(|key| {
+        let store = disk.source.row_cache.inset_trials.lock().unwrap();
+        store
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, trials)| trials.clone())
+    });
     let source = RowSource::shared(disk, budget)?;
     let size = source.area;
     if size <= 0. {
@@ -251,6 +462,12 @@ fn fit_counted(
     let flipped = masks.iter().fold(0, |axes, mask| axes | mask);
     let fixed = |axis| center_pole && flipped & (1_u8 << axis) != 0;
     let sample = std::array::from_fn(|k| if fixed(k) { 0. } else { center[k] as f32 });
+    let origin = border[0];
+    let axis = crate::vector::mathutils_normalized(
+        (0..n)
+            .map(|i| cross(sub(border[i], origin), sub(border[(i + 1) % n], origin)))
+            .fold([0.; 3], crate::vector::add),
+    );
     let mut pole = project(sample)?;
     for (axis, point) in pole.iter_mut().enumerate() {
         if fixed(axis) {
@@ -265,7 +482,7 @@ fn fit_counted(
             .filter(|mask| [1, 2, 4].contains(*mask))
             .map(|mask| mask.trailing_zeros() as usize)
             .collect();
-        for p in mirrored_border(&border, &mirror_axes) {
+        for p in mirrored_border(&border, &mirror_axes, budget)? {
             let mut path = vec![p, pole];
             for _ in 0..4 {
                 let mut next = Vec::with_capacity(path.len() * 2 - 1);
@@ -295,27 +512,56 @@ fn fit_counted(
         };
         estimated.min(max_layers)
     });
-    let attempt = |layers: usize| -> Result<Expanded, Error> {
+    let bottom = if layers > 0 && target.is_none() {
+        cap_ring(&border, pole, &source, budget)?
+    } else {
+        None
+    };
+    let curved = layers > 0
+        && target.is_none()
+        && source
+            .triangles
+            .iter()
+            .flatten()
+            .any(|&p| f64::from(dot(sub(p, origin), axis).abs()) > size.sqrt() * 1e-5);
+    let sections = std::cell::OnceCell::new();
+    let attempt = |layers: usize,
+                   cap_border: Option<&[Point]>,
+                   paths: &[Spoke],
+                   follow: bool|
+     -> Result<Expanded, Error> {
         if layers.saturating_mul(n).saturating_add(minimum_core) > 65536 {
             return Err(Error::Solve(
                 "Requested inset rings exceed the 65536-cell construction budget.",
                 0,
             ));
         }
+        let stations = if follow {
+            paths
+                .iter()
+                .map(|(path, ls)| fitted_stations(path, ls, layers, budget))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         let mut points = border.clone();
         let mut faces = Vec::new();
         let mut outer: Vec<_> = (0..n).collect();
-        for step in 1..=layers {
+        for layer in 0..layers {
+            let step = layer + 1;
             let fraction = step as f64 / (if grid { 2 * layers } else { layers + 1 }) as f64;
             let inner: Vec<_> = (points.len()..points.len() + n).collect();
-            for (path, lengths) in &spokes {
-                let t = fraction * lengths.last().unwrap();
-                let i = lengths.partition_point(|&d| d < t).max(1);
-                points.push(project(mix(
-                    path[i - 1],
-                    path[i],
-                    (t - lengths[i - 1]) / (lengths[i] - lengths[i - 1]).max(1e-30),
-                ))?);
+            for (i, (path, lengths)) in paths.iter().enumerate() {
+                if let Some(ring) = cap_border {
+                    points.push(mix(border[i], ring[i], step as f64 / layers as f64));
+                    continue;
+                }
+                let t = if follow {
+                    stations[i][step]
+                } else {
+                    fraction * lengths.last().unwrap()
+                };
+                points.push(project(path_point(path, lengths, t))?);
             }
             for i in 0..n {
                 let j = (i + 1) % n;
@@ -332,7 +578,15 @@ fn fit_counted(
             )?;
             // Opposite corners must have the same number of stations between them.
             // Choose the two opposing pairs with the largest turns on the physical rim.
-            let (start, width, bends) = corners(&points[..n]);
+            let (mut start, mut width, bends) = corners(&points[..n]);
+            if cap_border.is_some()
+                && !axes.is_empty()
+                && let Some(w) = (2..n / 2).step_by(2).min_by_key(|w| w.abs_diff(width))
+                && let Some(&c) = seam_corners(&border, axes, w).first()
+            {
+                width = w;
+                start = c;
+            }
             let half = n / 2;
             let fits = |width: usize| width * (half - width) <= 65536 - faces.len();
             let complete = |corner: usize,
@@ -371,11 +625,11 @@ fn fit_counted(
                         check_cells(
                             pts,
                             std::slice::from_mut(face),
-                            "A generated face is concave or has no area on the original surface.",
+                            crate::face_checks::FITTED_FACE_FAILURE,
                         )
                     },
                 )?;
-                verified(
+                let (layout, _) = fit_rows(
                     n,
                     pts,
                     polygons,
@@ -387,14 +641,56 @@ fn fit_counted(
                     size,
                     &source,
                     budget,
-                )
-                .map(|r| r.0)
+                )?;
+                let bad = source.reversals(n, &layout.input.1, &layout.input.2, budget)?;
+                if bad.is_empty() {
+                    return Ok(layout);
+                }
+                if bad.iter().all(|&v| v >= n) {
+                    let mut placed = layout.input.1.clone();
+                    source.redistribute(&mut placed, &layout.input.2, &bad, &[], budget)?;
+                    match verified(
+                        n,
+                        placed,
+                        layout.input.2.clone(),
+                        Vec::new(),
+                        masks,
+                        axes,
+                        false,
+                        &[],
+                        size,
+                        &source,
+                        budget,
+                    ) {
+                        Ok((adjusted, _)) => return Ok(adjusted),
+                        Err(Error::Solve(..)) => (),
+                        Err(other) => return Err(other),
+                    }
+                }
+                // A folded seed cannot be offered. Flexible grids can still lose
+                // the offending span during reduction, which verifies the result.
+                if reduce
+                    && let Some((reduced, _)) = coarsen_generated_material(
+                        disk,
+                        &layout,
+                        &[],
+                        (n / 2 - 1) as f64,
+                        masks,
+                        axes,
+                        budget,
+                    )?
+                {
+                    return Ok(reduced);
+                }
+                Err(Error::Solve(crate::face_checks::FITTED_FACE_FAILURE, 0))
             };
             let fit = |c, w, direction| {
                 budget.check()?;
                 let proposal = (c, w, direction);
-                if let Some(trials) = &trials
-                    && let Some(&error) = trials.lock().unwrap().get(&proposal)
+                if let Some(error) = [&trials, &unpreferred_trials]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|trials| trials.lock().unwrap().get(&proposal).copied())
                 {
                     return Err(error);
                 }
@@ -410,6 +706,41 @@ fn fit_counted(
                 result
             };
             let original = match fit(start, width, None) {
+                // A poor Coons placement can bunch the first row. Compare both
+                // physical rail directions on the same grid before adding poles.
+                Ok(mut best) if target.is_some() => {
+                    let shape = |layout: &Expanded| {
+                        crate::explore::polygon_shape_checked(
+                            &layout
+                                .input
+                                .1
+                                .iter()
+                                .map(|p| p.map(f64::from))
+                                .collect::<Vec<_>>(),
+                            &layout.input.2,
+                            &|| budget.check(),
+                        )
+                    };
+                    if let Ok([_, mut worst, _]) = shape(&best)
+                        && worst > 125.
+                    {
+                        for direction in [true, false] {
+                            if let Ok(other) = fit(start, width, Some(direction))
+                                && let Ok([_, condition, _]) = shape(&other)
+                                && condition <= worst
+                                && let (Ok(gap), Ok(old)) = (
+                                    layout_gap(&other, &source, budget),
+                                    layout_gap(&best, &source, budget),
+                                )
+                                && gap < old
+                            {
+                                best = other;
+                                worst = condition;
+                            }
+                        }
+                    }
+                    return Ok(best);
+                }
                 Err(reason @ Error::Solve(..)) => reason,
                 result => return result,
             };
@@ -421,8 +752,10 @@ fn fit_counted(
                     }
                 }
             }
-            if let Some(target) = target {
+            if target.is_some() || sweep {
                 let mut widths: Vec<_> = (1..=half / 2).filter(|&w| fits(w)).collect();
+                let full_sweep = target.is_none();
+                let target = target.unwrap_or((width * (half - width) + faces.len()) as f64);
                 let distance = |w: usize| ((w * (half - w) + faces.len()) as f64 - target).abs();
                 widths.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)));
                 let parallel = half >= 16;
@@ -432,6 +765,10 @@ fn fit_counted(
                         (bends[b] + bends[(b + w) % half])
                             .total_cmp(&(bends[a] + bends[(a + w) % half]))
                     });
+                    if full_sweep {
+                        let seam = seam_corners(&points[..n], axes, w);
+                        corners.sort_by_key(|c| !seam.contains(c));
+                    }
                     let try_corner = |&c| {
                         [None, Some(true), Some(false)]
                             .into_iter()
@@ -492,17 +829,144 @@ fn fit_counted(
         )
         .map(|r| r.0)
     };
-    let reason = match attempt(layers) {
+    let fit = |count| {
+        if count > 0
+            && let Some(ring) = bottom.as_deref()
+        {
+            match attempt(count, Some(ring), &spokes, false) {
+                Err(Error::Solve(..)) => (),
+                result => return result,
+            }
+        }
+        if count > 0 && curved {
+            let sections =
+                sections.get_or_init(|| section_spokes(&spokes, axis, pole, &source, budget));
+            let sections = sections.as_ref().map_err(|e| *e)?;
+            // Sample each spoke at the same fractions first for a center fan.
+            // Independently fitted stations can put neighboring vertices on different rings.
+            let uniform = (spokes.as_slice(), false);
+            let uniform_first = !grid
+                && spokes.iter().all(|(path, _)| {
+                    let chord = sub(*path.last().unwrap(), path[0]);
+                    let limit = 0.02 * dot(chord, chord);
+                    path.iter().all(|&p| {
+                        mathutils_length(cross(sub(p, path[0]), chord)) <= f64::from(limit)
+                    })
+                });
+            let paths = uniform_first
+                .then_some(uniform)
+                .into_iter()
+                .chain(sections.as_deref().into_iter().map(|p| (p, true)))
+                .chain([(spokes.as_slice(), true)])
+                .chain((!uniform_first).then_some(uniform));
+            let outside = crate::flow::OutsideContext::new(crate::material_source::outside(
+                &disk.source,
+                &disk.ring,
+                &disk.faces.iter().copied().collect::<Vec<_>>(),
+                budget,
+            )?);
+            let first = crate::budget::current_refinement().1;
+            return closest_measured(
+                paths.map(|(path, follow)| attempt(count, None, path, follow)),
+                |layout| {
+                    let gap = layout_gap(layout, &source, budget)?;
+                    let limit =
+                        budget.surface_tolerance * (size / layout.input.2.len() as f64).sqrt();
+                    if first && gap <= limit {
+                        let score = crate::candidate_audit::Score::new(
+                            budget,
+                            None,
+                            vec![("raw_gap", gap), ("limit", limit)],
+                            [0., 0.],
+                        );
+                        *layout = layout.clone().assessed(budget, "first inset", score, &[]);
+                        return Ok((0., 0.));
+                    }
+                    let goal = crate::fill_score::Goal {
+                        expected_triangles: if grid { 0 } else { n },
+                        surface_cost: budget
+                            .surface_cost(gap / (size / disk.faces.len() as f64).sqrt()),
+                        ..Default::default()
+                    };
+                    let score = crate::flow::rank_polygon_input(
+                        &layout.input,
+                        &layout.input,
+                        &outside,
+                        &|| budget.check(),
+                    )?
+                    .0;
+                    let excess = (gap / limit).max(1.);
+                    let base = score.cost(crate::fill_score::Goal {
+                        surface_cost: 0.,
+                        ..goal
+                    });
+                    let cost = score.cost(goal);
+                    let evidence = crate::candidate_audit::Score::new(
+                        budget,
+                        None,
+                        vec![
+                            ("base", base),
+                            ("gap", gap / (size / disk.faces.len() as f64).sqrt()),
+                            ("surface", goal.surface_cost),
+                            ("expected", goal.expected_triangles as f64),
+                            ("total", cost),
+                        ],
+                        [excess, cost],
+                    )
+                    .flow(&score);
+                    *layout = layout
+                        .clone()
+                        .assessed(budget, "inset spokes", evidence, &[]);
+                    Ok((excess, cost))
+                },
+            );
+        }
+        attempt(count, None, &spokes, false)
+    };
+    let reason = match fit(layers) {
         Err(reason @ Error::Solve(..)) if loops.is_none() => reason,
         result => return result.map(|layout| (layout, layers)),
     };
     // The ring count was the planner's own estimate. A refusal of that layout leaves
     // every smaller count open, down to the grid or fan with no rings.
     for fewer in (0..layers).rev() {
-        match attempt(fewer) {
+        match fit(fewer) {
             Err(Error::Solve(..)) => (),
             result => return result.map(|layout| (layout, fewer)),
         }
     }
     Err(reason)
 }
+
+/// Measurement is part of admitting a spoke layout. Only a measured result
+/// can survive expiry while the next alternative is being evaluated.
+fn closest_measured<T>(
+    trials: impl Iterator<Item = Result<T, Error>>,
+    measure: impl Fn(&mut T) -> Result<(f64, f64), Error>,
+) -> Result<T, Error> {
+    let mut best: Option<((f64, f64), T)> = None;
+    let mut refusal = Error::Timeout;
+    for trial in trials {
+        match trial.and_then(|mut layout| Ok((measure(&mut layout)?, layout))) {
+            Ok((rank, layout)) => {
+                if rank.0 == 0. {
+                    return Ok(layout);
+                }
+                if best.as_ref().is_none_or(|(d, _)| rank < *d) {
+                    best = Some((rank, layout));
+                }
+            }
+            Err(e @ Error::Solve(..)) => refusal = e,
+            Err(Error::Timeout) => {
+                refusal = Error::Timeout;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    best.map(|(_, layout)| layout).ok_or(refusal)
+}
+
+#[cfg(test)]
+#[path = "../../tests/inset_expiry.rs"]
+mod expiry;

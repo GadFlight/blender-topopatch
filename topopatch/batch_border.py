@@ -1,16 +1,13 @@
 """Owned completed-patch surroundings, including cached fills and source correspondence."""
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 import numpy as np
 from mathutils import Vector
 from mathutils.kdtree import KDTree
-from .geometry_core import remaining_seconds
-from .analysis_engine import (failure_details, NativeLocalRelaxation,NativeSourceMaps,NativeSourceConstraints,
-                              current_engine,using_native)
+from .analysis_engine import NativeSourceConstraints
 from .batch_arrays import Flags, Floats, FloatVector, Integers, integer_list
 from .batch_data import MeshData
-from .batch_boundary import native_refusal
 from . import batch_bands as bands
 from . import batch_outward as outward
 from . import batch_reflection as reflections
@@ -48,53 +45,6 @@ class Correspondence:
         return self.copies.get(other) if other>=0 else None
 
 
-@dataclass(frozen=True)
-class Scope:
-    faces: tuple[int,...] | None
-    layers: int
-    move_boundary: bool
-    axes: tuple[int,...]
-    counterpart: Correspondence | None
-    preserved: frozenset[int] | None
-    ring: tuple[int,...] = ()
-    interior: frozenset[int] = frozenset()
-    nearby: frozenset[int] | None = None
-
-    def capture(self, data: MeshData, deadline: float | None) -> 'Border':
-        if self.faces is not None:
-            return capture(data,self.faces,self.layers,self.move_boundary,deadline,self.axes,
-                           self.counterpart,unchanged_invalid=self.preserved)
-        return from_ring(data,self.ring,set(self.interior),self.layers,self.move_boundary,deadline,
-            self.axes,self.counterpart,nearby=None if self.nearby is None else set(self.nearby),
-            preserved=None if self.preserved is None else set(self.preserved))
-
-
-def completed(data: MeshData, source: MeshData, rims: tuple[int,...], replaced: set[int],
-              faces: tuple[int,...], layers: int, move_boundary: bool,
-              maps: NativeSourceMaps, tangent: bool, replacement: bool,
-              deadline: float | None, *, original_surface: bool = False) -> dict[int,Vector] | None:
-    engine = current_engine() if using_native() else None
-    if engine is None:
-        return None
-    current,original = data.native_regions(deadline),source.native_regions(deadline)
-    assert current is not None and original is not None
-    with geometry.native_call('relaxing the surroundings', refusal=native_refusal,
-                              reflection=lambda error: symmetry.SymmetryError(str(error))):
-        moved,failure = current.finish_surroundings(original,rims,replaced,faces,layers,
-            move_boundary,maps,tangent,replacement,remaining_seconds(deadline),original_surface)
-    if failure is not None:
-        code,rows,distance = failure
-        raise symmetry.projection_error(code,set(rows),distance)
-    return {v:Vector(p) for v,p in moved}
-
-
-def symmetry_refusal(error: ValueError) -> geometry.CircleRetry:
-    """A border refusal: a symmetry error when the engine marked it so, else a retry."""
-    if failure_details(error).symmetry:
-        return symmetry.SymmetryError(str(error))
-    return geometry.CircleRetry(str(error))
-
-
 def folded(data: MeshData, faces: list[int], positions: Floats) -> set[int]:
     if not faces:
         return set()
@@ -105,21 +55,6 @@ def folded(data: MeshData, faces: list[int], positions: Floats) -> set[int]:
 def validate_coordinates(data: MeshData, positions: dict[int, Vector],
                          deadline: float | None = None) -> None:
     """Validate the original polygons beneath an uninstalled coordinate deformation."""
-    context=data.native_regions(deadline)
-    if context is not None:
-        with geometry.native_call('checking the reshaped faces'):
-            bad,damaged=context.validate_coordinates([(v,(p.x,p.y,p.z)) for v,p in positions.items()],
-                remaining_seconds(deadline))
-        if bad:
-            raise geometry.PatchProblem.from_indices('This deformation would fold or collapse an '
-                + 'existing face while keeping the original topology. '
-                + 'No cuts or movement were applied. '
-                + 'Try a gentler shape or a replacement operation.',bad)
-        if damaged:
-            raise geometry.CircleRetry('The original faces cannot safely represent this deformation '
-                + 'without changing topology. No cuts or movement were applied. '
-                + 'Try a gentler shape or a replacement operation.')
-        return
     source = data.source.positions
     changed = np.array([v for v, p in positions.items() if (data.point(v)-p).length > 1e-10],
         dtype=np.int32)
@@ -154,41 +89,16 @@ class Border:
     preserved: frozenset[int]
     reflection: reflections.Projector | None
     neighbors: dict[int, list[int]] | None = None
-    native: NativeLocalRelaxation | None = None
-    native_moving: tuple[int,...] = ()
-    acquisition: Scope | None = None
-    phase_input: tuple[constraints_input.PhaseConstraints,set[int]] | None = None
+    # Boundary vertices that may only slide between their two boundary neighbours (oundary_slides).
+    slides: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     def plan(self, deadline: float | None, tangent: bool,
              rejected: surroundings.Rejected | surroundings.Reference | None = None, *,
-             original: tuple[MeshData,Integers] | None = None
+             original: tuple[MeshData,Integers] | None = None, passes: int | None = None
              ) -> dict[int, Vector]:
-        if self.native is not None and not using_native():
-            if self.acquisition is None:
-                raise ValueError('Prepared surroundings lost their fallback acquisition')
-            fallback = self.acquisition.capture(self.data,deadline)
-            if tuple(integer_list(self.movable))!=self.native_moving:
-                fallback.movable = self.movable
-            if self.reflection is not None:
-                fallback.reflection = self.reflection
-            if self.phase_input is not None:
-                reflected,protected = self.phase_input
-                fallback.phase(reflected,protected,deadline)
-            return fallback.plan(deadline,tangent,rejected,original=original)
         if not len(self.movable):
             return {}
         data = self.data
-        if (original is None and self.native is not None and self.reflection is None and self.neighbors is None
-                and tuple(integer_list(self.movable))==self.native_moving
-                and (rejected is None or isinstance(rejected,surroundings.Reference))):
-            return surroundings.prepared_plan(self.native,self.ring,self.nearby,self.preserved,
-                deadline,tangent,rejected,None if self.phase_input is None else
-                self.phase_input[0].phase.originals)
-        if original is None and (rejected is None or isinstance(rejected,surroundings.Reference)):
-            result = surroundings.source_plan(data,self.movable,self.ring,self.nearby,
-                self.preserved,self.neighbors,deadline,tangent,self.reflection,rejected)
-            if result is not None:
-                return result
         source = data.source.positions
         surface = None
         if original is not None:
@@ -229,9 +139,7 @@ class Border:
                 source_ids={rows[v]: key for v, key in projector.source_ids.items()},
                 active=None if projector.active is None else {rows[v] for v in projector.active},
                 boundary=None if projector.boundary is None else
-                         {rows[v] for v in projector.boundary if v in rows},
-                native_rows=None if projector.native_rows is None else
-                            {rows[v]: row for v, row in projector.native_rows.items()})
+                         {rows[v] for v in projector.boundary if v in rows})
         endpoints = data.source.edges[data.vertex_edges.gather(np.array(self.ring, dtype=np.int32))]
         delta: Floats = source[endpoints[:, 0]]-source[endpoints[:, 1]]
         lengths: FloatVector = np.asarray(np.linalg.norm(delta, axis=1), dtype=np.float32)
@@ -242,8 +150,10 @@ class Border:
             return {rows[v] for v in reject({scope.item(i): p for i, p in proposal.items()})
                     if v in rows}
         local_neighbors = [[rows[v] for v in row] for row in neighbors]
+        slides = {i: (rows[a],rows[b]) for i,v in enumerate(moving)
+                  if (pair:=self.slides.get(v)) is not None for a,b in (pair,) if a in rows and b in rows}
         result = surroundings.plan(local,moving_rows,local_neighbors,corners,
-            scale*1e-5,tangent,deadline,projector,None if rejected is None else rejected_rows,surface)
+            scale*1e-5,tangent,deadline,projector,None if rejected is None else rejected_rows,surface,slides,passes)
         positions = {int(scope.item(v)): co for v, co in result.items()}
         proposed = source.copy()
         for vertex, co in positions.items():
@@ -253,64 +163,19 @@ class Border:
         if folded(data, sorted(set(self.nearby)-unchanged), proposed):
             raise geometry.CircleRetry('The attempted surface made part of a face turn backward '
                 + 'relative to the rest of that face, or gave it zero area. '
-                + 'Fewer surrounding layers may avoid it.')
+                + 'A lower Relax Outward setting may avoid it.')
         return positions
 
     def phase(self, reflected: constraints_input.PhaseConstraints, protected: set[int],
               deadline: float | None) -> None:
         """Retain surviving-source symmetry while new Circle rows stay independent."""
-        engine = current_engine() if using_native() else None
-        if engine is not None and self.native is not None:
-            with geometry.native_call('planning symmetry', refusal=symmetry_refusal):
-                repair = self.data.native_repair(deadline)
-                context=self.data.native_regions(deadline)
-                assert repair is not None and context is not None
-                source=reflected.source.source_owner()
-                maps:NativeSourceMaps=(source if source is not None and context.maps_source(source,True)
-                                       else reflected.source.maps)
-                owner,moving = self.native.phase_border(context,repair,maps,
-                    reflected.phase.originals,reflected.phase.vertex_rows,
-                    reflected.excluded,protected,sorted(reflected.boundary),
-                    remaining_seconds(deadline))
-            self.native,self.native_moving = owner,tuple(moving)
-            self.movable = np.array(moving,dtype=np.int32)
-            self.phase_input = reflected,set(protected)
-            return
+        geometry.check_deadline(deadline, 'planning symmetry')
         self.data.index()
         hidden = self.data.hidden_geometry
         self.movable = np.array([v for v in integer_list(self.movable)
             if not any(other in protected or hidden.item(other) for other,_ in reflected.orbit(v))],
             dtype=np.int32)
         self.reflection = reflected.global_projection(integer_list(self.movable))
-
-
-def prepare_native(data: MeshData, scope: Scope, deadline: float | None) -> Border | None:
-    engine = current_engine() if using_native() else None
-    if engine is None:
-        return None
-    with geometry.native_call('planning the surroundings', refusal=symmetry_refusal):
-        context = data.native_regions(deadline)
-        repair = data.native_repair(deadline)
-        assert context is not None and repair is not None
-        acquired = (tuple((axis,np.empty(0,dtype=np.int32)) for axis in scope.axes)
-                if scope.counterpart is None else scope.counterpart.maps)
-        originals = None if scope.counterpart is None else scope.counterpart.originals
-        if tuple(axis for axis,_ in acquired)!=scope.axes:
-            raise ValueError('Boundary axes differ from their correspondence maps')
-        source=None if scope.counterpart is None else scope.counterpart.owner
-        maps:NativeSourceMaps=(source if source is not None and context.maps_source(source,originals is not None)
-                               else acquired)
-        seconds = remaining_seconds(deadline)
-        if scope.faces is None:
-            owner,rim,moving,nearby,preserved = context.border_ring(repair,set(scope.ring),
-                set(scope.interior),scope.layers,scope.move_boundary,maps,originals,
-                None if scope.nearby is None else set(scope.nearby),set(scope.preserved or ()),seconds)
-            rim = list(scope.ring)
-        else:
-            owner,rim,moving,nearby,preserved = context.border(repair,scope.faces,scope.layers,
-                scope.move_boundary,maps,originals,scope.preserved,seconds)
-        return Border(data,tuple(rim),np.array(moving,dtype=np.int32),tuple(nearby),
-            frozenset(preserved),None,native=owner,native_moving=tuple(moving),acquisition=scope)
 
 
 def capture(data: MeshData, faces: tuple[int, ...], layers: int, move_boundary: bool,
@@ -326,11 +191,6 @@ def capture(data: MeshData, faces: tuple[int, ...], layers: int, move_boundary: 
     """
     if layers == 0 and not move_boundary:
         return Border(data, (), np.empty(0, dtype=np.int32), (), frozenset(), None)
-    if counterpart is None or isinstance(counterpart,Correspondence):
-        native = prepare_native(data,Scope(faces,layers,move_boundary,axes,counterpart,
-                                           unchanged_invalid),deadline)
-        if native is not None:
-            return native
     data.index()
     source = data.source
     selected = np.zeros(len(source.face_offsets)-1, dtype=np.bool_)
@@ -343,8 +203,37 @@ def capture(data: MeshData, faces: tuple[int, ...], layers: int, move_boundary: 
     preserved = (folded(data, sorted(nearby-set(faces)), source.positions)
                  if unchanged_invalid is None else set(unchanged_invalid)-set(faces))
     interior.update(v for face in preserved for v in integer_list(data.corners(face)))
-    return from_ring(data, ring, interior, layers, move_boundary, deadline, axes, counterpart,
-                     nearby=nearby, preserved=preserved)
+    border = from_ring(data, ring, interior, layers, move_boundary, deadline, axes, counterpart,
+                       nearby=nearby, preserved=preserved)
+    border.slides = boundary_slides(data, set(faces), ring, source.edges[np.equal(uses, 1)])
+    return border
+
+
+def boundary_slides(data: MeshData, faces: set[int], ring: tuple[int, ...], boundary: Integers
+                    ) -> dict[int, tuple[int, int]]:
+    """Boundary vertices with no vertex off the ring on one side of the boundary, with their
+    two boundary neighbours: an open mesh rim, or a ring bordered only by an n-gon. Nothing
+    on that side balances the pull of the other, so Relax Boundary slides them only along
+    the boundary (native oundary_slides)."""
+    along: dict[int, list[int]] = {}
+    ends = integer_list(boundary.reshape(-1))
+    for a, b in zip(ends[::2], ends[1::2]):
+        along.setdefault(a, []).append(b)
+        along.setdefault(b, []).append(a)
+    members = set(ring)
+    slides: dict[int, tuple[int, int]] = {}
+    for v in ring:
+        inside = outside = False
+        for f in integer_list(data.affected(np.array([v], dtype=np.int32))):
+            off_ring = any(w not in members for w in integer_list(data.corners(f)))
+            if f in faces:
+                inside |= off_ring
+            else:
+                outside |= off_ring
+        pair = along.get(v, [])
+        if not (inside and outside) and len(pair) == 2:
+            slides[v] = pair[0], pair[1]
+    return slides
 
 
 def mirror_candidates(positions: Floats, scope: Integers, axes: tuple[int, ...]) -> KDTree:
@@ -388,12 +277,6 @@ def from_ring(data: MeshData, ring: tuple[int, ...], interior: set[int], layers:
               counterpart: Counterpart | None = None, *, nearby: set[int] | None = None,
               preserved: set[int] | None = None) -> Border:
     """Plan surroundings of an owned path or boundary, keeping explicit protected rows fixed."""
-    if counterpart is None or isinstance(counterpart,Correspondence):
-        native = prepare_native(data,Scope(None,layers,move_boundary,axes,counterpart,
-            None if preserved is None else frozenset(preserved),ring,frozenset(interior),
-            None if nearby is None else frozenset(nearby)),deadline)
-        if native is not None:
-            return native
     data.index()
     source = data.source
     nearby = (set(integer_list(data.affected(np.array(ring, dtype=np.int32))))

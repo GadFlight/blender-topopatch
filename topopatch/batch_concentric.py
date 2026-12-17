@@ -2,10 +2,8 @@
 from math import exp, log
 from collections.abc import Callable
 from mathutils import Vector
-from .geometry_core import native_call
 from .adaptive_topology import Patch, Point
-from .analysis_engine import current_engine, using_native
-from .geometry_core import CircleRetry, check_deadline, remaining_seconds
+from .geometry_core import CircleRetry, check_deadline
 from .batch_rings import fan_center
 from . import batch_rings as rings
 
@@ -16,12 +14,6 @@ def layout(points: tuple[Point, ...], normal: Point, mixed: bool,
     if max_layers is not None and max_layers < 1:
         raise ValueError('Concentric needs at least one layer')
     check_deadline(deadline, 'building concentric rings')
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        with native_call('building concentric rings', retry=True):
-            coordinates, native_faces, core = engine.concentric_layout(points, normal, mixed,
-                remaining_seconds(deadline), max_layers)
-        return (Patch.from_geometry(len(points), coordinates, native_faces), tuple(core))
     vectors = [Vector(p) for p in points]
     try:
         center = fan_center(vectors, Vector(normal))
@@ -65,11 +57,6 @@ def with_loops(points: tuple[Point,...], normal: Point, loops: int, grid: bool,
     """Exactly this many quad rings; reserve half the radius for a grid core."""
     if (loops+1)*len(points)>65536:
         raise CircleRetry('Requested loop count exceeds the 65536-cell construction budget.')
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        with native_call('placing concentric loops',retry=True):
-            layout,core = engine.fixed_rings(points,normal,loops,grid,depth,remaining_seconds(deadline))
-        return Patch.from_owned(len(points),layout),tuple(core)
     vectors = [Vector(p) for p in points]
     center = fan_center(vectors,Vector(normal))
     coords = list(points)

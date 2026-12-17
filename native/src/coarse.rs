@@ -3,13 +3,11 @@ use crate::Point64;
 use crate::errors::Error;
 use crate::vector::add;
 use crate::vector::edge;
-use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 type Edge = (usize, usize);
 type Geometry = (Vec<Point64>, Vec<Vec<usize>>);
-type PythonGeometry = (Vec<(f64, f64, f64)>, Vec<(usize, usize, usize, usize)>);
 fn root(parent: &mut HashMap<Edge, Edge>, mut e: Edge) -> Edge {
     while parent[&e] != e {
         let next = parent[&e];
@@ -495,31 +493,6 @@ fn cell(
         }
     }
     Ok((vertices, quads))
-}
-#[pyfunction]
-pub(crate) fn expand_coarse(
-    py: Python<'_>,
-    points: Vec<Point64>,
-    faces: Vec<Vec<usize>>,
-    boundary: Vec<Point64>,
-    starts: Vec<usize>,
-    spacing: usize,
-    seconds: Option<f64>,
-) -> PyResult<Option<PythonGeometry>> {
-    let end = crate::budget::deadline(Instant::now(), seconds, "Invalid expansion deadline")?;
-    py.detach(move || expand(points, faces, boundary, starts, spacing, end))
-        .map(|result| {
-            result.map(|(points, faces)| {
-                (
-                    points.into_iter().map(|p| (p[0], p[1], p[2])).collect(),
-                    faces
-                        .into_iter()
-                        .map(|f| (f[0], f[1], f[2], f[3]))
-                        .collect(),
-                )
-            })
-        })
-        .map_err(Into::into)
 }
 #[cfg(test)]
 mod tests {

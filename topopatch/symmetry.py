@@ -12,7 +12,8 @@ from mathutils import Vector
 from .mesh_utils import SavedSelectionState, deselect_all, edit_mesh
 from .analysis_engine import (PROJECTION_HIDDEN_MOVED, PROJECTION_MISMATCH,
                               PROJECTION_OPEN_RIM_MOVED)
-from .geometry import CircleRetry, check_deadline
+from .geometry import check_deadline
+from .geometry_core import SourceSymmetryError as SourceSymmetryError, SymmetryError as SymmetryError
 from . import batch_symmetry
 from .batch_data import Integers, MeshData
 
@@ -24,9 +25,13 @@ def projection_error(code: int, indices: set[int], distance: float) -> Exception
     if code == PROJECTION_MISMATCH:
         return _mismatch(indices, distance)
     if code == PROJECTION_HIDDEN_MOVED:
-        return SymmetryError(_HIDDEN_MOVED)
+        error = SymmetryError(_HIDDEN_MOVED)
+        error.vertices = tuple(sorted(indices))
+        return error
     if code == PROJECTION_OPEN_RIM_MOVED:
-        return SymmetryError(_OPEN_RIM_MOVED)
+        error = SymmetryError(_OPEN_RIM_MOVED)
+        error.vertices = tuple(sorted(indices))
+        return error
     return ValueError(f'Unknown native projection failure code {code}')
 
 
@@ -59,20 +64,6 @@ def topology_rows(context: Context, data: MeshData, axes: tuple[int, ...],
 
 
 
-class SymmetryError(CircleRetry):
-    """The complete reflected plan cannot safely satisfy the enabled symmetry settings."""
-
-
-class SourceSymmetryError(SymmetryError):
-    """Source correspondence cannot change by requesting another density."""
-
-    vertices: tuple[int,...]
-
-    def __init__(self,message: str,vertices: tuple[int,...] = ()) -> None:
-        super().__init__(message)
-        self.vertices = vertices
-
-
 class SymmetryMismatch(SymmetryError):
     """Proposed positions or connectivity disagree under reflection."""
 
@@ -82,21 +73,27 @@ class MissingSourceMirror(SourceSymmetryError):
     """An input vertex with no partner on a known axis can be selected on the source."""
 
     def __init__(self, vertex: int, axis: int) -> None:
-        super().__init__(f'Vertex {vertex} has no {"XYZ"[axis]}-axis mirror match.')
+        super().__init__(f'Vertex {vertex} has no {"XYZ"[axis]}-axis mirror match. '
+                         + 'Use Ignore Symmetry to plan without mirror constraints.')
         self.vertices = (vertex,)
 
 
 # Shared by the Python reference and the native projection so their refusals match.
 _HIDDEN_MOVED = ('The mirrored deformation would move hidden geometry. '
-                 + 'Reveal the affected region before changing its shape.')
+                 + 'Show Problem Vertices selects the affected vertices. Reveal the hidden geometry '
+                 + 'or enable Ignore Symmetry to change only the selection.')
 _OPEN_RIM_MOVED = ('The mirrored deformation would move a fixed open rim. '
-                   + 'The two sides need compatible surrounding topology.')
+                   + 'Show Problem Vertices selects the affected vertices. Enable Ignore Symmetry '
+                   + 'to change only the selection.')
 
 
 def _mismatch(indices: set[int], disagreement: float) -> SymmetryMismatch:
-    return SymmetryMismatch('The planner produced conflicting mirrored positions for '
-                            + f'vertices {sorted(indices)} (target disagreement '
-                            + f'{disagreement:.6g}). The deformation was not applied.')
+    vertices = tuple(sorted(indices))
+    error = SymmetryMismatch('The proposed positions disagree when mirrored. The largest difference '
+                             + f'is {disagreement:.4g} mesh units. Show Problem Vertices selects the '
+                             + 'affected vertices. Enable Ignore Symmetry to change only the selection.')
+    error.vertices = vertices
+    return error
 
 
 # Component signs for each axis mask; projection calls `reflected` once per orbit member.

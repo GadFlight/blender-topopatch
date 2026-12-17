@@ -2,7 +2,7 @@
 from importlib import import_module
 from typing import Protocol, runtime_checkable
 # Blender discovers this metadata with ast.literal_eval before importing the package.
-bl_info = {'name': 'Topopatch', 'author': 'GadFlight', 'version': (0, 1, 0), 'blender': (5, 2, 0),
+bl_info = {'name': 'Topopatch', 'author': 'GadFlight', 'version': (0, 2, 0), 'blender': (5, 2, 0),
            'location': 'Edit Mode > Vertex', 'category': 'Mesh',
            'description': 'Rebuild and reshape local mesh patches'}
 

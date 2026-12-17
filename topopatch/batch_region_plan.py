@@ -1,14 +1,10 @@
 """Owned disk-region validation, source goals and complete construction/relaxation plans."""
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
-from contextvars import ContextVar
-from contextlib import nullcontext
 from types import MappingProxyType
-from typing import Literal, NamedTuple, Never
-from time import monotonic
+from typing import Literal, NamedTuple, Never, override
 import numpy as np
 from mathutils import Vector
-from mathutils.bvhtree import BVHTree
 from mathutils.geometry import normal as polygon_normal
 from .batch_data import MeshData, integer_list, frozen, placed
 from .batch_topology import Subset
@@ -16,18 +12,16 @@ from .batch_face_steps import Plan as FacePlan
 from .batch_constraints import Constraints
 from .attributes import Donor
 from .patch_application import Region
-from .adaptive_topology import Patch, Point, Outside
+from .adaptive_topology import Patch, Point
 from .candidate_symmetry import invariant, reflection_maps
-from .geometry_core import PatchProblem, check_deadline, remaining_seconds
+from .geometry_core import PatchProblem, check_deadline
 from .batch_arrays import Floats, Integers
 from .symmetry import MIRROR_DISTANCE
 from .symmetry import SymmetryMismatch
-from .analysis_engine import (failure_details, NativeExpansion, NativeSearchBoundary, FlowMetrics,
-                              NativeDiskInput, NativeGoalProjection, NativeSurfaceCoordinates,
-                              NativeRegionContext, using_native, current_engine)
+from .analysis_engine import failure_details, NativeExpansion, RelaxSurface, current_engine
+from .candidate_symmetry import preserves_seam as preserves_seam
 from .symmetric_regions import project_correspondence
-from .surface import (MappedProjection, RetainedProjection, GoalShape, ProjectionStatus,
-                      SurfaceGuide, DomeGuide, ProjectedCandidate)
+from .surface import FitSurface, GoalShape, ProjectionStatus, SurfaceGuide, DomeGuide, ProjectedCandidate
 from . import mesh_snapshot
 from . import batch_outward
 from . import batch_construction
@@ -39,31 +33,27 @@ from . import physical_relax
 from . import batch_patch
 from . import batch_trials as trials
 from . import geometry
-from . import fill_refinement
 from . import batch_boundary
 from . import source_repair
-from . import batch_surface_coordinates as surface_coordinates
-from . import batch_surface
 from . import batch_surface_rows
-from . import material_plan
+from . import material_contest
+from . import band_sectors
 from . import batch_area
 from .surface import FULL_STRENGTH, FULL_REACH
+from . import fill_refinement
+from .batch_band_goal import fit_positions
+from .batch_band_layout import replacement, sector_rims
 
 type PatchInterior = Literal['RELAX', 'GRID', 'ADAPTIVE', 'CONCENTRIC', 'CONCENTRIC_GRID']
 type Donors = Callable[[tuple[int, ...]], Donor]
 
 
 class RowOptions(NamedTuple):
-    """Surface-row request, in the order `prepare_disk` takes it; `labels` is empty for one material."""
+    """Surface-row request; `labels` is empty for one material."""
     labels: tuple[int,...]
     factor: float | None
     spacing: int
     relax: bool
-
-
-type DiskKey = tuple[object,tuple[int,...],frozenset[int],tuple[int,...],str,bool,
-                     frozenset[int] | None,tuple[int,...],RowOptions | None,bool,bool | None]
-trial_disks: ContextVar[dict[DiskKey,NativeDiskInput] | None] = ContextVar('density_trial_disks',default=None)
 
 
 @dataclass(frozen=True)
@@ -80,17 +70,16 @@ class Request:
     allow_tris: bool = False
     finish_relax: bool = False
     guide: SurfaceGuide | None = None
-    # Plan an Original Surface fill in working coordinates and place it on the surface,
-    # instead of with surface rows: the disk chart of a surface that wraps, otherwise the
-    # working plane. Both rank layouts by their physical cells on the source faces.
-    planned: bool = False
     # The remaining fields are read only by `batch_rebuild`: surroundings and recovery.
     surrounding_layers: int = 0
     relax_boundary: bool = False
     tangent_surroundings: bool | None = None
     allow_boundary_adaptation: bool = False
     cleanse_border: bool = False
+    allow_hidden_border: bool = False
 
+    material_scale: float = 1.
+    density_walk: tuple[float,int,float,float] | None = None
     material_slots: Integers | None = None
     material_maps: tuple[tuple[int,Integers],...] = ()
 
@@ -122,9 +111,8 @@ class Request:
 
 @dataclass(frozen=True)
 class Construction:
-    layout: Patch | NativeExpansion
-    relaxed: Patch | NativeExpansion | None = None
-    mapped: bool = False
+    layout: Patch
+    relaxed: Patch | None = None
 
 
 def exported(layout: Patch | NativeExpansion, boundary: int) -> Patch:
@@ -134,9 +122,6 @@ def exported(layout: Patch | NativeExpansion, boundary: int) -> Patch:
 
 
 def has_holes(data: MeshData, ring: tuple[int, ...], faces: set[int]) -> bool:
-    context=data.native_regions()
-    if context is not None:
-        return context.goal_facts([(ring,faces)],None,False)[0]
     if not faces:
         return True
     data.index()
@@ -155,36 +140,25 @@ def resolve_goal(data: MeshData, regions: list[tuple[tuple[int, ...], set[int]]]
     check_deadline(deadline, 'choosing the surface goal')
     inspect_area = goal_shape == 'ORIGINAL' and (mode == 'RELAX' or
         flat_for_holes and mode not in ('CONCENTRIC', 'CONCENTRIC_GRID'))
-    native=data.native_regions(deadline)
-    missing=False
     zero_area: set[int] = set()  # Corner rows of zero-area source faces.
-    if native is not None:
-        with geometry.native_call('choosing the surface goal'):
-            missing,zero_area,included,repaired=native.goal_facts(regions,
-                remaining_seconds(deadline),inspect_area)
-        status.empty_hole=any(not faces for _,faces in regions)
+    status.empty_hole = any(len(faces) == 0 for _, faces in regions)
+    flags = data.source.flags
+    selected_faces = set(integer_list(
+        np.flatnonzero( flags['.select_poly'] & ~flags['.hide_poly']).astype(np.int32)))
+    if len(selected_faces) > 0:
+        repaired_faces = {f for _, faces in regions for f in faces}
+        included = len(repaired_faces - selected_faces)
         # A count recorded before the faces were reselected for planning stands.
         if included or not status.included_faces:
-            status.included_faces,status.repair_faces=included,repaired
-    else:
-        status.empty_hole = any(len(faces) == 0 for _, faces in regions)
-        flags = data.source.flags
-        selected_faces = set(integer_list(
-            np.flatnonzero( flags['.select_poly'] & ~flags['.hide_poly']).astype(np.int32)))
-        if len(selected_faces) > 0:
-            repaired_faces = {f for _, faces in regions for f in faces}
-            included = len(repaired_faces - selected_faces)
-            if included or not status.included_faces:
-                status.included_faces,status.repair_faces = included,len(repaired_faces)
-    if native is None:
-        missing = any(has_holes(data, ring, faces) for ring, faces in regions)
+            status.included_faces,status.repair_faces = included,len(repaired_faces)
+    missing = any(has_holes(data, ring, faces) for ring, faces in regions)
     if missing and mode == 'RELAX':
         raise geometry.CircleRetry('Relax Patch cannot fill missing faces. Use Topopatch '
                                   + 'to rebuild the patch across its holes.')
     # Goal Shape is shared by every component. Decide its fallback before building
     # any component so the result agrees with the setting shown on replay.
     if not missing and inspect_area:
-        for _ring, region in (() if native is not None else regions):
+        for _ring, region in regions:
             check_deadline(deadline, 'checking the original surface')
             faces = sorted(region)
             _, areas = batch_outward.PolygonTable(
@@ -214,18 +188,6 @@ def resolve_goal(data: MeshData, regions: list[tuple[tuple[int, ...], set[int]]]
         goal_shape = 'FLAT'
         status.dome_disabled = True
     return goal_shape
-
-
-def source_refusal(error: ValueError, source_ids: dict[int, int] | None, *,
-                   mismatch: bool) -> geometry.CircleRetry:
-    """An engine refusal over local rows, with its problem vertices as source IDs."""
-    if mismatch and failure_details(error).symmetry_mismatch:
-        return SymmetryMismatch(str(error))
-    refused = batch_boundary.native_refusal(error)
-    if isinstance(refused, PatchProblem) and source_ids is not None:
-        refused.vertices = tuple(sorted({source_ids[v] for v in refused.vertices
-                                         if source_ids.get(v, -1) >= 0}))
-    return refused
 
 
 def problem(message: str, vertices: set[int],
@@ -330,15 +292,8 @@ def plan(data: MeshData, ring: tuple[int, ...], faces: set[int], request: Reques
     overrides = positions or {}
     rim = [placed(data, v, overrides) for v in ring]
     ids = tuple(v if source_ids is None else source_ids[v] for v in ring)
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        with geometry.native_call('checking the Flat border', retry=True):
-            _, _, simple = engine.flat_frame(tuple((p.x,p.y,p.z) for p in rim), ids,
-                                                       remaining_seconds(deadline))
-    else:
-        _, direction = batch_patch.plane(rim, set(ids))
-        simple = geometry.polygon_failure(rim,direction,trials.area(rim),deadline) is None
-    if not simple:
+    _, direction = batch_patch.plane(rim, set(ids))
+    if geometry.polygon_failure(rim,direction,trials.area(rim),deadline) is not None:
         raise geometry.PatchProblem.from_indices(
             'The fixed border crosses or collapses in its working plane. Flat needs a simple outline.',
             set(ids))
@@ -367,42 +322,40 @@ def plan_goal(data: MeshData, ring: tuple[int, ...], faces: set[int], request: R
             status.relax_surface = points,tuple(tuple(ids[v] for v in poly) for poly in polygons)
             request = replace(request,finish_relax=False)
 
-    def attempt(concave_chart: bool | None, planar: list[bool] | None = None) -> Region:
+    try:
         result = plan_region(data, ring, faces, request, deadline, status, capture,
                                source_ids=source_ids, masks=masks, protected=protected,
-                               positions=positions, selected=selected,
-                               concave_chart=concave_chart, planar=planar)
+                               positions=positions, selected=selected)
         if status.relax_surface is not None and result.layout is not None:
             try:
                 scored = status.scored_relaxation
                 if scored is not None and scored[0]==masks and scored[1]==result.layout:
                     result.relaxed = scored[2]
                 else:
-                    result.relaxed = physical_relax.relax(result.layout,masks,deadline,
+                    result.relaxed = relax_fill(result.layout,masks,deadline,status,
                         source_surface=None if status.original_disabled else status.relax_surface)
             except BaseException:
                 result.free()
                 raise
         return result
-    try:
-        if not request.planned or request.goal!='ORIGINAL' or request.mode=='RELAX':
-            return attempt(None)
-        # A concave forward-facing border is laid out in its working plane first. The
-        # convex chart keeps relaxation fold-free but discards the outline's corners,
-        # stretching layouts mapped back through it (user decision, 2026-11-14), so it
-        # serves such a border only when the plane refuses.
-        planar = [False]
-        before = status.snapshot()
-        try:
-            return attempt(False, planar)
-        except geometry.CircleRetry:
-            if not planar[0]:
-                raise
-        status.restore(before)
-        return attempt(True)
     finally:
         status.relax_surface = None
         status.scored_relaxation = None
+
+
+def relax_fill(layout: Patch, masks: tuple[int,...], deadline: float | None,
+               status: ProjectionStatus, *,
+               source_surface: RelaxSurface | None = None) -> Patch | None:
+    """Keep the fitted fill when optional interior relaxation cannot finish."""
+    try:
+        return physical_relax.smooth(layout,masks,deadline,source_surface=source_surface)
+    except geometry.CalculationLimit as error:
+        status.search_limited = True
+        status.relaxation_refusal = str(error)
+    except geometry.CircleRetry as error:
+        status.relaxation_refusal = str(error)
+    status.relaxation_fraction = 0.
+    return None
 
 
 def require_fit(request: Request, faces: bool, mixed: bool, fitted: bool) -> None:
@@ -414,68 +367,17 @@ def require_fit(request: Request, faces: bool, mixed: bool, fitted: bool) -> Non
     """
     if (request.mode != 'RELAX' and request.guide is None and request.goal == 'ORIGINAL' and faces
             and not mixed and not fitted):
-        raise geometry.CircleRetry('The 3D planner could not fit this Original Surface patch. Please report this as a bug.')
-
-
-def owned_disk(data: MeshData, context: NativeRegionContext, ring: tuple[int, ...], faces: set[int],
-               masks: tuple[int, ...], goal: GoalShape, boundary_quad: bool, selected: set[int] | None,
-               seam_axes: tuple[int, ...], row_options: RowOptions | None, mixed: bool,
-               charted: bool | None, inset: tuple[bool,int | None,bool,bool] | None,
-               positions: dict[int, Vector], deadline: float | None,
-               source_ids: dict[int, int] | None) -> NativeDiskInput:
-    """The engine's prepared disk for one planning request, shared across Density trials."""
-    engine = current_engine()
-    assert engine is not None
-    stage='preparing the selected faces and rim'
-    try:
-        cache = trial_disks.get() if not positions and inset is None else None
-        key = None if cache is None else (context,ring,frozenset(faces),masks,goal,boundary_quad,
-            None if selected is None else frozenset(selected),seam_axes,row_options,mixed,charted)
-        owned = None if cache is None or key is None else cache.get(key)
-        if owned is not None:
-            return owned
-        if row_options is not None and not mixed and not positions:
-            source_key=(context,ring,frozenset(faces),masks,boundary_quad,
-                        None if selected is None else frozenset(selected),seam_axes)
-            base=data.row_sources.get(source_key)
-            if base is None:
-                base=context.prepare_disk(ring,faces,[],masks,goal,boundary_quad,selected,
-                    remaining_seconds(deadline),False,seam_axes,defer_rows=True)
-                if len(data.row_sources)>=8:
-                    del data.row_sources[next(iter(data.row_sources))]
-                data.row_sources[source_key]=base
-            stage='generating and checking 3D surface rows'
-            owned=base.fit_surface_rows(row_options.labels,masks,seam_axes,
-                (row_options.factor,row_options.spacing,row_options.relax),remaining_seconds(deadline))
-        else:
-            if inset is not None:
-                stage='preparing and fitting inset rings on the source'
-            elif row_options is not None:
-                stage='preparing and fitting surface rows'
-            owned = context.prepare_disk(ring,faces,[(v,(p.x,p.y,p.z)) for v,p in positions.items()],
-                masks,goal,boundary_quad,selected,remaining_seconds(deadline),False,seam_axes,row_options,mixed,inset,
-                charted=charted)
-        if cache is not None and key is not None:
-            cache[key] = owned
-        return owned
-    except TimeoutError as error:
-        raise geometry.CalculationLimit(stage) from error
-    except engine.SolveError as error:
-        raise source_refusal(error, source_ids, mismatch=False) from error
+        raise geometry.CircleRetry('The search found no usable fill for this patch with Goal Shape '
+                                   + 'set to Original Surface.')
 
 
 def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request: Request,
                     deadline: float | None, status: ProjectionStatus,
                     capture: Donors | None = None, *, source_ids: dict[int, int] | None = None,
                     masks: tuple[int, ...] = (), protected: set[int] | None = None,
-                    positions: dict[int, Vector] | None = None, selected: set[int] | None = None,
-                    concave_chart: bool | None = None, planar: list[bool] | None = None) -> Region:
-    """Plan one region.
-
-    `concave_chart` selects planning in working coordinates (`Request.planned`): `False`
-    charts only a surface that wraps, `True` also a concave forward-facing border, and
-    `planar[0]` then reports such a border that stayed planar.
-    """
+                    positions: dict[int, Vector] | None = None, selected: set[int] | None = None
+                    ) -> Region:
+    """Plan one region."""
     geometry.check_deadline(deadline, 'planning the patch')
     mode, goal, guide = request.mode, request.goal, request.guide
     strength, projection_factor = FULL_STRENGTH, FULL_REACH
@@ -501,148 +403,133 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
                      and len(ring) == 4 and bool(faces)
                      and status.density_factor is None)
     mixed = request.mixed(faces)
-    # A material parent plans each of its domains, so only they take the working chart.
-    charted = None if mixed or goal!='ORIGINAL' else concave_chart
-    planned = charted is not None
     inset = ((mode=='CONCENTRIC_GRID',status.loops if status.loops>=0 else None,finish_relax,allow_tris)
              if goal=='ORIGINAL' and faces and not mixed and guide is None
              and mode in ('CONCENTRIC','CONCENTRIC_GRID') else None)
     if (mode=='GRID' and goal=='ORIGINAL' and faces and not mixed and guide is None and not boundary_quad
-            and not protected and not planned):
+            and not protected):
         inset=(True,0,finish_relax,allow_tris)
+    # With an odd rim, one triangle leaves an even boundary for the surface grid.
+    # Use the same physical construction in both backends.
+    odd_adaptive = (mode=='ADAPTIVE' and goal=='ORIGINAL' and guide is None and faces
+                    and len(ring)%2==1 and allow_tris and not mixed and not protected and status.density_factor is None)
+    if odd_adaptive:
+        inset=(True,None,finish_relax or status.relax_surface is not None,True)
     row_options: RowOptions | None = None
     fitted: tuple[Patch,tuple[int,...] | None] | None = None
     inset_loops: int | None = None
     density_wanted: float | None = None
-    if request.odd_density(status,len(ring)) and faces and not mixed and not planned:
+    if request.odd_density(status,len(ring)) and faces and not mixed:
         assert status.density_factor is not None
         density_wanted=len(faces)*status.density_search_target(status.density_factor)
-    if (goal=='ORIGINAL' and mode=='ADAPTIVE' and guide is None and faces and not planned
+    # Mixed-material rows are built on the source under every goal and shaped afterwards
+    # (`material_goal`), as the material contest's fills are.
+    if ((goal=='ORIGINAL' or mixed) and mode=='ADAPTIVE' and guide is None and faces
             and len(ring)%2==0 and capture is not None and not protected):
         slots=request.material_slots
         labels=() if slots is None else tuple(slots.item(f) for f in sorted(faces))
-        factor=None if status.density_factor is None else status.density_search_target(status.density_factor)
+        factor=None if status.density_factor is None else status.density_search_target(status.density_factor)*request.material_scale
         row_options=RowOptions(labels,factor,
                      1 if status.coarse_auto else max(1,status.coarse_spacing),
                      finish_relax or status.relax_surface is not None)
     if mode=='RELAX' and guide is None and faces and goal=='ORIGINAL':
-        context=data.native_regions(deadline)
-        if context is not None and not masks and protected is None and selected is None:
-            with geometry.native_call('smoothing the original faces',retry=True):
-                finished=context.relax_regions([(ring,faces)],[(v,(p.x,p.y,p.z)) for v,p in positions.items()],
-                                               None,goal,None,remaining_seconds(deadline))
-            moved_points=dict(finished.positions())
-        else:
-            captured, rows = capture_relax(data,ring,faces,deadline,masks,source_ids,positions=positions,
-                                           protected=protected,selected=selected,physical=True)
-            moved_points={rows[i]:(p.x,p.y,p.z) for i,p in captured.smooth(deadline,masks).items()}
+        captured, rows = capture_relax(data,ring,faces,deadline,masks,source_ids,positions=positions,
+                                       protected=protected,selected=selected,physical=True)
+        moved_points={rows[i]:(p.x,p.y,p.z) for i,p in captured.smooth(deadline,masks).items()}
         status.projection_started=True
         return Region(ring,tuple(sorted(faces)),(),(),(),moved_points)
     direct: Patch | None = None
-    context = data.native_regions(deadline)
-    owned = None
-    donor_vertices: list[int]
-    if context is not None:
-        owned = owned_disk(data,context,ring,faces,masks,goal,boundary_quad,selected,seam_axes,
-                           row_options,mixed,charted,inset,positions,deadline,source_ids)
-        frame = owned.frame()
-        center, normal = Vector(frame[0]), Vector(frame[1])
-        boundary = ({} if mode!='RELAX' and guide is None else
-                    dict(zip(ring,(Vector(p) for p in owned.boundary()),strict=True)))
-        record,donor_rows,donor_vertices = owned.source_record()
-        _,removed,inside,members,count_rows = record
-        vertices,interior,barriers = set(members),set(inside),{e for e,_ in count_rows}
-        edges,counts,donors = set(removed)|barriers,tuple(count_rows),tuple(donor_rows)
-        accepted = owned.direct()
-        if accepted is not None:
-            direct = exported(accepted,len(ring))
-        if (row_options is not None or inset is not None) and (rows:=owned.prepared_rows()) is not None:
-            fitted=exported(rows[0],len(ring)),tuple(rows[1]) if row_options and row_options.labels else None
-            inset_loops=owned.fitted_loops()
-        if density_wanted is not None:
-            with geometry.native_call('fitting Density inside an odd rim',retry=True):
-                rows_fit,limited=owned.fit_odd_density(masks,seam_axes,density_wanted,
-                    finish_relax or status.relax_surface is not None,remaining_seconds(deadline))
-            status.search_limited |= limited
-            fitted=exported(rows_fit,len(ring)),None
-        require_fit(request,bool(faces),mixed,fitted is not None or direct is not None or planned)
-        retained = owned.chart()
-        if planar is not None:
-            planar[0] = owned.planar_concave()
-        coordinates = (None if retained is None else surface_coordinates.prepare(data,ring,faces,
-            normal,deadline,masks,strength=strength,retained=retained,seam_axes=seam_axes))
-    else:
-        data.index()
-        boundary = {v: placed(data, v, positions).copy() for v in ring}
-        try:
-            if inset and all(
-                    data.source.flags['.select_poly'].item(f) if selected is None else f in selected
-                    for f in faces):
-                center, normal = Vector(), Vector()
-            else:
-                center, normal = batch_patch.plane(list(boundary.values()), set(border_ids))
-        except geometry.PatchProblem as error:
-            error.vertices = border_ids
-            raise
-        if faces and goal == 'ORIGINAL':
-            check(data, ring, faces, normal, goal, positions, source_ids, selected)
-        if boundary_quad:
-            # Every output position is fixed by the rim, so no source chart is needed.
-            direct = batch_patch.checked(Patch(4, tuple((p.x, p.y, p.z)
-                for p in boundary.values()), ((0, 1, 2, 3),)), normal, deadline)
-            if direct is not None and (not preserves_seam(direct, seam_axes)
-                    or not invariant(direct, masks, MIRROR_DISTANCE, deadline)):
-                direct = None
-        if inset is not None:
-            grid, loops, smooth, tris = inset
-            prepared=data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()}) if positions else data
-            inset_layout,inset_loops=batch_surface_rows.manual_inset(prepared,ring,faces,grid,
-                -1 if loops is None else loops,masks,seam_axes,smooth,deadline,tris)
-            fitted=inset_layout,None
-        if density_wanted is not None:
-            prepared=data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()}) if positions else data
-            odd,_,limited=batch_surface_rows.odd_inset(prepared,ring,faces,-1,masks,seam_axes,
-                finish_relax or status.relax_surface is not None,deadline,density_wanted)
-            status.search_limited |= limited
-            fitted=odd,None
-        if row_options is not None and direct is None:
-            labels,density,spacing,smooth=row_options
-            moved={v:(p.x,p.y,p.z) for v,p in positions.items() if data.point(v)!=p}
-            prepared=data.updated(moved) if moved else data
-            rows_py=batch_surface_rows.build(prepared,ring,faces,center,normal,list(labels),
-                                             masks,seam_axes,density,spacing,smooth,deadline)
-            if rows_py is not None:
-                fitted=rows_py[0],rows_py[1] if labels else None
-        coordinates = (surface_coordinates.prepare(data, ring, faces, normal, deadline, masks,
-                                                   positions=positions, strength=strength,
-                                                   concave_chart=charted, seam_axes=seam_axes)
-                       if charted is not None and faces and direct is None else None)
-        if planar is not None:
-            # Test the normal the chart decision used, before facing may tilt it.
-            planar[0] = bool(coordinates is None and charted is False and faces and direct is None
-                             and surface_coordinates.concave_border(
-                                 [placed(data, v, positions) for v in ring], normal))
-        require_fit(request,bool(faces),mixed,fitted is not None or direct is not None or planned)
-        if not mixed and coordinates is None and fitted is None:
-            normal = batch_patch.facing(list(boundary.values()), normal, deadline, masks,
-                                        set(border_ids))
+    data.index()
+    boundary = {v: placed(data, v, positions).copy() for v in ring}
+    try:
+        if inset and all(
+                data.source.flags['.select_poly'].item(f) if selected is None else f in selected
+                for f in faces):
+            center, normal = Vector(), Vector()
+        else:
+            center, normal = batch_patch.plane(list(boundary.values()), set(border_ids))
+    except geometry.PatchProblem as error:
+        error.vertices = border_ids
+        raise
+    if faces and goal == 'ORIGINAL':
         check(data, ring, faces, normal, goal, positions, source_ids, selected)
-        vertices = {v for f in faces for v in integer_list(data.corners(f))}
-        interior = vertices-set(ring)
-        edges = {e for f in faces for e in integer_list(data.face_edges(f))}
-        barriers = {e for a, b in zip(ring, ring[1:]+ring[:1])
-                    for e in integer_list(data.vertex_edges.at(a))
-                    if b in (data.source.edges.item(e, 0), data.source.edges.item(e, 1))}
-        counts = tuple((e, 1+sum(f not in faces for f in integer_list(data.edge_faces.at(e))))
-                       for e in barriers)
-        donors = tuple(sorted(faces if faces else
-            {f for e in barriers for f in integer_list(data.edge_faces.at(e))}))
-        donor_vertices = sorted({v for f in donors for v in integer_list(data.corners(f))})
+    if boundary_quad:
+        # Every output position is fixed by the rim.
+        direct = batch_patch.checked(Patch(4, tuple((p.x, p.y, p.z)
+            for p in boundary.values()), ((0, 1, 2, 3),)), normal, deadline)
+        if direct is not None and (not preserves_seam(direct, seam_axes)
+                or not invariant(direct, masks, MIRROR_DISTANCE, deadline)):
+            direct = None
+    if inset is not None:
+        grid, loops, smooth, tris = inset
+        prepared=data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()}) if positions else data
+        inset_layout,inset_loops=batch_surface_rows.manual_inset(prepared,ring,faces,grid,
+            -1 if loops is None else loops,masks,seam_axes,smooth,deadline,tris)
+        fitted=inset_layout,None
+    if density_wanted is not None:
+        prepared=data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()}) if positions else data
+        odd,_,limited=batch_surface_rows.odd_inset(prepared,ring,faces,-1,masks,seam_axes,
+            finish_relax or status.relax_surface is not None,deadline,density_wanted)
+        status.search_limited |= limited
+        fitted=odd,None
+    if row_options is not None and direct is None:
+        labels,density,spacing,smooth=row_options
+        moved={v:(p.x,p.y,p.z) for v,p in positions.items() if data.point(v)!=p}
+        prepared=data.updated(moved) if moved else data
+        target_area = (status.density_unit_area/status.density_factor
+                       if status.inset_density and status.density_factor
+                       and status.density_unit_area is not None
+                       and (status.density_recovery is None or status.density_recovery[1]==0)
+                       else None)
+        walk=request.density_walk
+        bounds=None if walk is None else (status.density_search_target(walk[2]),status.density_search_target(walk[3]))
+        token=batch_surface_rows.row_interval.set(bounds)
+        grid_token=batch_surface_rows.grid_interval.set(bounds)
+        whole_token=batch_surface_rows.whole_grid.set(True)
+        try:
+            rows_py=batch_surface_rows.build(prepared,ring,faces,center,normal,list(labels),
+                                             masks,seam_axes,density,spacing,smooth,deadline,
+                                             target_area=target_area)
+        except geometry.CircleRetry:
+            if not mixed:
+                raise
+            rows_py=None
+        finally:
+            batch_surface_rows.row_interval.reset(token)
+            batch_surface_rows.grid_interval.reset(grid_token)
+            batch_surface_rows.whole_grid.reset(whole_token)
+        if rows_py is not None:
+            fitted=rows_py[0],rows_py[1] if labels else None
+            if not mixed and density is None and status.coarse_auto and not fill_refinement.first_only.get():
+                try:
+                    stop=fill_refinement.deadline(deadline)
+                    grid_fit,loops_used=batch_surface_rows.manual_inset(
+                        prepared,ring,faces,True,-1,masks,seam_axes,smooth,stop,allow_tris)
+                    if batch_surface_rows.prefer_grid(prepared,ring,faces,grid_fit,rows_py[0],stop):
+                        fitted=grid_fit,None
+                        inset_loops=loops_used
+                except (geometry.CircleRetry,geometry.CalculationLimit):
+                    pass
+    require_fit(request,bool(faces),mixed,fitted is not None or direct is not None)
+    if not mixed and fitted is None:
+        normal = batch_patch.facing(list(boundary.values()), normal, deadline, masks,
+                                    set(border_ids))
+    check(data, ring, faces, normal, goal, positions, source_ids, selected)
+    vertices = {v for f in faces for v in integer_list(data.corners(f))}
+    interior = vertices-set(ring)
+    edges = {e for f in faces for e in integer_list(data.face_edges(f))}
+    barriers = {e for a, b in zip(ring, ring[1:]+ring[:1])
+                for e in integer_list(data.vertex_edges.at(a))
+                if b in (data.source.edges.item(e, 0), data.source.edges.item(e, 1))}
+    counts = tuple((e, 1+sum(f not in faces for f in integer_list(data.edge_faces.at(e))))
+                   for e in barriers)
+    donors = tuple(sorted(faces if faces else
+        {f for e in barriers for f in integer_list(data.edge_faces.at(e))}))
+    donor_vertices = sorted({v for f in donors for v in integer_list(data.corners(f))})
     if mode != 'RELAX' and capture is None:
         raise ValueError('Replacement planning requires a donor input callback')
-    retained_construction = owned is not None and mode != 'RELAX' and guide is None
     source = (capture(donors) if mode != 'RELAX' and capture is not None
-              and direct is None and not retained_construction else None)
+              and direct is None else None)
     result = Region(ring, tuple(sorted(faces)), tuple(sorted(edges-barriers)),
                     tuple(sorted(interior)), counts, {}, donor=source)
     try:
@@ -652,6 +539,8 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
         if fitted is not None:
             assert capture is not None
             result.layout,result.materials=fitted
+            if mixed and goal!='ORIGINAL':
+                result.layout=material_goal(data,ring,faces,request,result.layout,status,deadline)
             if source is None:
                 # Prepared rim positions move the donor as they do on the other routes.
                 result.donor=capture(donors)
@@ -671,9 +560,11 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
             return result
         if mixed and slots is not None:
             assert capture is not None
-            plan_material(data,ring,faces,request,deadline,status,capture,result,masks,positions,selected,owned,slots)
+            plan_material(data,ring,faces,request,deadline,status,capture,result,masks,positions,selected,slots)
             if result.donor is None:
                 result.donor = capture(donors)
+                if positions:
+                    result.donor.reposition(donor_vertices,positions)
             return result
         if direct is not None:
             result.layout = direct
@@ -682,47 +573,7 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
             if positions:
                 result.donor.reposition(donor_vertices, positions)
             return result
-        if owned is not None and mode!='RELAX' and guide is None:
-            engine=current_engine()
-            assert engine is not None
-            with geometry.native_call('constructing the patch', refusal=lambda error: source_refusal(
-                                error, source_ids, mismatch=True)):
-                completed = construct_disk(owned,data,result,request,deadline,status,masks,protected,
-                    coordinates,border_ids,positions)
-            assert capture is not None
-            completed.donor = capture(donors)
-            if positions:
-                completed.donor.reposition(donor_vertices, positions)
-            return completed
-        if coordinates is not None:
-            flat = ({} if coordinates.chart is not None else
-                    {v: Vector(p) for v, p in coordinates.positions.items()})
-            goal_guide = None
-        elif owned is not None and guide is None:
-            engine = current_engine()
-            assert engine is not None
-            with geometry.native_call('preparing the source goal', refusal=lambda error: source_refusal(
-                                error, source_ids, mismatch=False)):
-                owned_goal = owned.goal(goal,projection_factor,
-                    flat_fallback and mode!='RELAX',remaining_seconds(deadline))
-            flat = dict(zip(ring,(Vector(p) for p in owned_goal.flat()),strict=True))
-            if owned_goal.folded:
-                status.original_disabled = status.folded_source = True
-            projector,dome = owned_goal.surface(),owned_goal.dome()
-            goal_guide = None
-            if projector is not None:
-                goal_boundary = tuple(flat.values())
-                def legacy_goal() -> tuple[BVHTree,batch_surface.Fallback,float]:
-                    fallback = data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()}).source
-                    return batch_surface.capture(fallback.positions,fallback.face_offsets,
-                        fallback.corner_vertices,fallback.flags['.hide_vert'],fallback.flags['.hide_poly'],
-                        np.array(donors,dtype=np.int32),list(goal_boundary),projection_factor,normal,True)
-                goal_guide = SurfaceGuide.from_owned(projector,normal,legacy_goal)
-            elif dome is not None:
-                parameters = owned_goal.parameters()
-                assert parameters is not None
-                goal_guide = DomeGuide.from_owned(dome,parameters)
-        elif guide is None:
+        if guide is None:
             if source is None:
                 mesh = data.source
                 subset = Subset.capture(len(mesh.positions), len(mesh.edges), mesh.face_offsets,
@@ -755,17 +606,7 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
             goal_guide = guide
         if mode != 'RELAX':
             status.surface_spacing = isinstance(goal_guide, SurfaceGuide)
-            if coordinates is not None:
-                owned_project = coordinates.project_owned
-                preview = coordinates.preview
-                status.candidate_projection = MappedProjection(
-                    lambda patch: coordinates.project(patch, deadline),
-                    None if owned_project is None else
-                    lambda candidate: owned_project(candidate, deadline),
-                    None if preview is None else lambda patch: preview(patch,deadline),
-                    coordinates.chart,strength,coordinates.pullback,coordinates.metric,
-                    coordinates.keys)
-            elif (goal_guide is None and not protected
+            if (goal_guide is None and not protected
                     and all(flat[v] == p for v,p in boundary.items())):
                 # The prepared rim is already the fixed result rim. With no guide,
                 # projection would only rebuild identical coordinates and revalidate them.
@@ -773,27 +614,12 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
             else:
                 status.candidate_projection = candidate_projection(
                     goal_guide, strength, tuple((p.x, p.y, p.z) for p in boundary.values()), masks,
-                    deadline,
-                    flat_normal=normal)
-        if protected is not None and coordinates is None:
+                    deadline)
+        if protected is not None:
             boundary.update((v, placed(data, v, positions).copy()) for v in protected)
             flat.update((v, placed(data, v, positions)
                 -normal*(placed(data, v, positions)-center).dot(normal)) for v in protected)
         if mode == 'RELAX':
-            if owned is not None and (not isinstance(goal_guide,SurfaceGuide) or
-                                      goal_guide.native is not None):
-                engine = current_engine()
-                assert engine is not None
-                with geometry.native_call('relaxing the patch', refusal=lambda error: source_refusal(
-                                        error, source_ids, mismatch=True)):
-                    completed = owned.relax(goal_guide.native if isinstance(goal_guide,SurfaceGuide)
-                        else None,goal_guide.native_for(deadline) if isinstance(goal_guide,DomeGuide)
-                        else None,masks,protected,remaining_seconds(deadline))
-                result.coordinates = dict(completed.positions())
-                status.missed += completed.missed
-                status.outside += completed.outside
-                status.projection_started = completed.started
-                return result
             captured, rows = capture_relax(data, ring, faces, deadline, masks, source_ids,
                                            positions=positions, protected=protected, center=center,
                                            normal=normal, selected=selected)
@@ -801,71 +627,24 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
                 projected = captured.smooth(deadline,masks)
                 status.projection_started = (isinstance(goal_guide,SurfaceGuide)
                                              and goal_guide.distance>0)
-            elif coordinates is not None:
-                shaped = coordinates.smooth(captured.faces, captured.fixed, deadline)
-                if shaped is None:
-                    raise geometry.CircleRetry(
-                        'The relaxed surface contains crossed or collapsed faces.')
-                projected = {i: Vector(p) for i, p in enumerate(shaped.points)}
             else:
                 projected = captured.project(goal_guide, strength, status, deadline, masks)
             result.coordinates = {rows[i]: (p.x, p.y, p.z) for i, p in projected.items()}
             return result
-        density = None
-        graph_positions = {v:(p.x,p.y,p.z) for v,p in (positions|flat).items()}
-        graph = (adaptive_input.Graph.from_disk(owned,graph_positions,deadline) if owned is not None
-                 else adaptive_input.Graph.from_data(data,ring,deadline).prepared(
-                    len(ring),faces,edges-barriers,interior,graph_positions,
-                    None if coordinates is None else coordinates.chart))
-        working_boundary = (coordinates.rim(ring)
-                            if coordinates is not None else
-                            tuple((boundary[v].x, boundary[v].y, boundary[v].z) for v in ring))
-        rate = None if coordinates is None else coordinates.rate
+        # Keep surface-guided searches on the physical rim, including supplied guides.
+        target = boundary if isinstance(goal_guide,SurfaceGuide) else flat
+        graph_positions = {v:(p.x,p.y,p.z) for v,p in (positions|target).items()}
+        graph = adaptive_input.Graph.from_data(data,ring,deadline).prepared(
+            len(ring),faces,edges-barriers,interior,graph_positions)
         constructed = construct(
-            graph, border_ids, len(faces), mode, working_boundary,
-            Vector((0., 0., 1.)) if coordinates is not None else normal, goal_guide, strength,
-            deadline, status, coordinates.masks if coordinates is not None else masks, allow_tris,
-            finish_relax and coordinates is None, density,
-            rate=None if rate is None else lambda patch: rate(patch,deadline),
-            metric=None if coordinates is None or coordinates.metric is None else
-            grid_quality.Metric(coordinates.metric, coordinates.chart, strength,
-                                coordinates.keys),
-            accept=None if coordinates is None else
-            lambda patch: coordinates.valid(patch, deadline),
-            owned_accept=coordinates is not None and coordinates.chart is not None)
-        if isinstance(constructed.layout, Patch):
-            result.layout = constructed.layout
+            graph, border_ids, len(faces), mode,
+            tuple((boundary[v].x, boundary[v].y, boundary[v].z) for v in ring), normal, goal_guide,
+            strength, deadline, status, masks, allow_tris, finish_relax,
+            FitSurface.capture(data,faces) if status.density_factor is not None and goal=='ORIGINAL'
+            and not status.folded_source and guide is None and faces else None)
+        result.layout = exported(constructed.layout, len(ring))
         result.relaxed = (None if constructed.relaxed is None else
                           exported(constructed.relaxed, len(ring)))
-        if coordinates is not None and not constructed.mapped:
-            if result.layout is None:
-                raise ValueError('An unmapped construction lost its patch')
-            def mapped(patch: Patch) -> Patch:
-                stop = completion_deadline(mode, deadline)
-                shaped = coordinates.project(patch, stop)
-                if shaped is None:
-                    raise geometry.CircleRetry(
-                        'The generated surface contains crossed or collapsed faces.')
-                return shaped
-            result.layout = mapped(result.layout)
-        if coordinates is not None and finish_relax:
-            stop = completion_deadline(mode, deadline)
-            supported = False
-            if not isinstance(constructed.layout, Patch) and constructed.mapped:
-                with geometry.native_call('relaxing the completed surface', failure=True):
-                    supported, relaxed = relax_owned(constructed.layout, masks, stop)
-                if supported:
-                    if relaxed is None:
-                        raise geometry.CircleRetry('The completed-surface relaxation folded a face.')
-                    result.relaxed = exported(relaxed, len(ring))
-            if not supported:
-                if result.layout is None:
-                    result.layout = exported(constructed.layout, len(ring))
-                result.relaxed = physical_relax.relax(result.layout, masks, stop)
-        if result.layout is None:
-            result.layout = exported(constructed.layout, len(ring))
-        if coordinates is not None:
-            status.projection_started = True
         return result
     except BaseException:
         result.free()
@@ -875,207 +654,169 @@ def plan_region(data: MeshData, ring: tuple[int, ...], faces: set[int], request:
 def plan_material(data: MeshData, ring: tuple[int,...], faces: set[int], request: Request,
                   deadline: float | None, status: ProjectionStatus, capture: Donors,
                   result: Region, masks: tuple[int,...], positions: dict[int,Vector],
-                  selected: set[int] | None, owned: NativeDiskInput | None, slots: Integers) -> None:
+                  selected: set[int] | None, slots: Integers) -> None:
     guide, mode, finish_relax = request.guide,request.mode,request.finish_relax
     allow_tris=request.allow_tris
-    if request.goal!='ORIGINAL' or positions or guide is not None or request.relax_boundary:
-        raise geometry.CircleRetry('This material-preserving fill needs an unmoved Original Surface rim.')
+    if guide is not None:
+        raise geometry.CircleRetry('This material fill cannot yet follow the supplied projection guide.')
+    if positions:
+        data=data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()})
     assert capture is not None
-    levels: dict[int,tuple[int,...]] = {}
-    domain_report = material_plan.DomainReport(levels)
     density = status.density_factor
-    scan = status.density_scan
     joint_relax = finish_relax and mode in ('ADAPTIVE','GRID') and density is None
-    spacing = status.coarse_spacing
-    def build_material_part(border: tuple[int,...], members: set[int], stop: float | None,
-                            part_masks: tuple[int,...],whole: bool = False,
-                            multiring: bool = False) -> Patch:
-        part = replace(request,material_slots=None,finish_relax=finish_relax and not joint_relax)
-        wanted = None if density is None else len(members)*status.density_search_target(density)
-        if multiring:
-            raise geometry.CircleRetry('Material region has multiple borders.')
-        def fit(planned: bool) -> tuple[Region,ProjectionStatus]:
-            state = status.snapshot()
-            state.coarse_spacing = spacing
-            state.coarse_used.clear()
-            # A reduction trial settles the count only after the pieces join.
-            reductions = wanted is not None and wanted<len(members)
-            with fill_refinement.scope(False) if reductions else nullcontext():
-                return plan(data,border,members,replace(part,planned=planned),stop,state,capture,
-                            selected=selected,masks=part_masks),state
-        # Planning in working coordinates ranks whole layouts by their physical cells and
-        # answers well before surface rows, which cover a part that planning refuses.
-        try:
-            if mode=='ADAPTIVE':
-                try:
-                    record,substatus = fit(True)
-                except geometry.CircleRetry:
-                    record,substatus = fit(False)
-            else:
-                record,substatus = fit(False)
-        except geometry.CircleRetry:
-            raise
-        try:
-            built = record.relaxed or record.layout
-            assert built is not None
-            domain_report.limited |= substatus.search_limited
-            if substatus.coarse_used:
-                levels[-1 if whole else min(members)] = tuple(substatus.coarse_used)
-            return built
-        finally:
-            record.free()
+    options = material_contest.Options(
+        mode=mode,loops=status.loops if status.loops>=0 else None,goal='ORIGINAL',
+        density=None if density is None else (density,status.density_scan),
+        trial_factor=1. if density is None else status.density_search_target(density)*request.material_scale,
+        allow_tris=allow_tris,axes=status.seam_axes,relax=finish_relax and not joint_relax,
+        spacing=status.coarse_spacing,automatic=status.coarse_auto,
+        # Only Alt Density (Density without inset rings) compares rectangular layouts.
+        inset=density is None or status.inset_density,
+        joint_relax=joint_relax,walk=None if request.density_walk is None else
+            (status.density_search_target(request.density_walk[0]),request.density_walk[1]),
+        interval=None if request.density_walk is None else
+            (status.density_search_target(request.density_walk[2]),status.density_search_target(request.density_walk[3])))
+    fit = MaterialFit(request,status,capture)
+    rim = [data.point(v) for v in ring]
+    center,normal = batch_patch.plane(rim,set(ring))
+    disk = material_contest.MaterialDisk(data,ring,frozenset(faces),fit,center,normal)
     ordered = sorted(faces)
     labels = [slots.item(f) for f in ordered]
-    if (owned is not None and mode=='ADAPTIVE'
-            and (density is None or status.inset_density)):
-        # The engine fits every domain and the whole disk, assembles and ranks them.
-        result.layout,result.materials,limited,(fitted_levels,replaced,first_level) = material_plan.native_contest(
-            owned,ring,labels,masks,request.material_maps,selected,status,
-            finish_relax and not joint_relax,joint_relax,allow_tris,density,scan,deadline)
-    else:
-        def join() -> material_plan.Joined:
-            return material_plan.joined(data,ring,ordered,labels,
-                lambda border,members,part_masks,multiring: build_material_part(
-                    border,members,deadline,part_masks,multiring=multiring),deadline,
-                whole=(lambda stop:build_material_part(ring,faces,stop,masks,True)) if mode in ('ADAPTIVE','GRID') else None,
-                allow_tris=allow_tris or mode=="CONCENTRIC",masks=masks,maps=request.material_maps,
-                density=density,scan=scan,relax=joint_relax,
-                require_all=mode in ("CONCENTRIC","CONCENTRIC_GRID"))
-        try:
-            result.layout,result.materials,used,limited = join()
-        except geometry.CircleRetry as initial:
-            if mode!='ADAPTIVE' or density is not None or status.coarse_auto:
-                raise
-            spacing += 1
-            levels.clear()
+    result.layout,result.materials,limited,fitted_levels = disk.contest(
+        labels,masks,request.material_maps,selected,options,deadline,allow_tris)
+    if request.goal!='ORIGINAL':
+        assert result.layout is not None
+        result.layout=material_goal(data,ring,faces,request,result.layout,status,deadline)
+    status.search_limited |= limited or fit.limited
+    apply_material_use(status,fitted_levels)
+
+
+class MaterialFit(material_contest.Fit):
+    """Fit material domains with this module's single-material planner (native
+    `material_fit` and `band_build::prepare`)."""
+    def __init__(self, request: Request, status: ProjectionStatus, capture: Donors) -> None:
+        self.request: Request = request
+        self.status: ProjectionStatus = status
+        self.capture: Donors = capture
+        # A domain search was cut short.
+        self.limited: bool = False
+
+    def state(self, options: material_contest.Options) -> ProjectionStatus:
+        local = self.status.snapshot()
+        local.density_factor = None if options.density is None else options.density[0]
+        local.density_scan = 0
+        local.density_recovery = local.density_image_counts = None
+        local.density_unit_area = None
+        local.loops = -1 if options.loops is None else options.loops
+        local.coarse_spacing = options.spacing
+        local.coarse_auto = options.automatic
+        local.coarse_used.clear()
+        return local
+
+    @override
+    def domain(self, data: MeshData, border: tuple[int,...], members: set[int],
+               masks: tuple[int,...], selected: set[int] | None,
+               options: material_contest.Options,
+               deadline: float | None) -> tuple[Patch,int | None,bool]:
+        if options.mode=='ADAPTIVE':
+            # Adaptive domains are surface rows on the source, or the odd-rim inset.
+            spacing = 1 if options.automatic else max(1,options.spacing)
+            level = spacing if options.density is None else None
+            factor = None if options.density is None else options.trial_factor
+            if options.allow_tris and len(border)%2:
+                target = None if factor is None else factor*len(members)
+                layout,_,limited = batch_surface_rows.odd_inset(data,border,members,-1,masks,
+                    options.axes,options.relax,deadline,target)
+                self.limited |= limited
+                return layout,level,limited
+            center,normal = batch_patch.plane([data.point(v) for v in border],set(border))
+            token=batch_surface_rows.row_interval.set(options.interval)
             try:
-                result.layout,result.materials,used,limited = join()
-            except geometry.CircleRetry:
-                raise initial from None
-        fitted_levels = tuple(level for key in used for level in levels.get(key,()))
-        replaced = bool(used)
-        first_level = next(iter(levels.values()))[0] if levels else None
-    status.search_limited |= limited or domain_report.limited
-    apply_material_use(status,fitted_levels,replaced,first_level,mode)
+                rows = batch_surface_rows.build(data,border,members,center,normal,[],masks,options.axes,
+                                                factor,spacing,options.relax,deadline)
+            finally:
+                batch_surface_rows.row_interval.reset(token)
+            if rows is None:
+                raise geometry.CircleRetry('No tested layout fits this material region.')
+            return rows[0],level,False
+        # Simple Fill and the Inset modes fit their rows once, as on a whole disk.
+        grid = options.mode!='CONCENTRIC'
+        loops = 0 if options.mode=='GRID' else options.loops
+        level = 0 if options.mode=='GRID' else None
+        n = len(border)
+        # The inset rows are fitted first, as the native disk preparation fits them.
+        rows,_ = batch_surface_rows.manual_inset(data,border,members,grid,
+            -1 if loops is None else loops,masks,options.axes,options.relax,deadline,
+            options.allow_tris,direct=options.mode=='CONCENTRIC_GRID' and options.density is not None and loops==0)
+        odd_density = (options.density is not None and options.inset and options.allow_tris
+                       and n%2==1)
+        if n%2 and options.density is not None and not odd_density:
+            raise geometry.CircleRetry(geometry.odd_density_message(len(border)))
+        if n%2 and options.density is None and grid and not options.allow_tris:
+            batch_construction.require_grid_parity(n,False)
+        if options.mode=='GRID' and n==4:
+            # A single quad needs no surface samples.
+            _,normal = batch_patch.plane([data.point(v) for v in border],set(border))
+            points = tuple((p.x,p.y,p.z) for p in map(data.point,border))
+            quad = batch_patch.checked(Patch(4,points,((0,1,2,3),)),normal,deadline)
+            if quad is not None and invariant(quad,masks,MIRROR_DISTANCE,deadline):
+                return quad,level,False
+        limited = False
+        if odd_density:
+            rows,_,limited = batch_surface_rows.odd_inset(data,border,members,-1,masks,
+                options.axes,options.relax,deadline,options.trial_factor*len(members))
+        if (options.mode=='CONCENTRIC_GRID' and loops==0 and options.density is not None):
+            rows = batch_surface_rows.retarget_cap(data,border,members,rows,
+                options.trial_factor*len(members),masks,options.axes,options.relax,deadline)
+        self.limited |= limited
+        return rows,level,limited
+
+    @override
+    def band(self, data: MeshData, loops: list[list[int]], members: set[int],
+             fixed: tuple[int,...], options: material_contest.Options, rows: int | None,
+             deadline: float | None) -> Patch:
+        local = self.state(options)
+        adaptive_band = options.inset and options.density is None and sector_rims(loops)
+        # The band counts faces toward the domain's share (native `band_build::prepare`).
+        local.inset_density = options.density is not None or adaptive_band
+        # The first join needs every material. A mandatory band may need
+        # most of the time even when the remaining domains are cheap.
+        stop = deadline if local.inset_density else material_contest.fraction(deadline,.25)
+        record = replacement(data,tuple(map(tuple,loops)),frozenset(members),self.capture,stop,local,
+                             'ORIGINAL',{},fixed,options.allow_tris,requested_rows=rows,
+                             density=options.trial_factor,
+                             sectors=band_sectors.contender if adaptive_band else None,
+                             alternate_rows=False,widen=False)
+        try:
+            assert record.layout is not None
+            return record.layout
+        finally:
+            record.free()
 
 
-def apply_material_use(status: ProjectionStatus, fitted_levels: tuple[int,...], replaced: bool,
-                       first_level: int | None, mode: PatchInterior) -> None:
-    """Report the coarseness a mixed-material fill used, or that it kept its source."""
+def material_goal(data: MeshData, ring: tuple[int,...], faces: set[int], request: Request,
+                  layout: Patch, status: ProjectionStatus, deadline: float | None) -> Patch:
+    """Move a mixed-material fill built on the source toward its Flat or Dome goal."""
+    points=[Vector(p) for p in layout.points]
+    center,normal=batch_patch.plane(points[:len(ring)],set(ring))
+    flat={v:p-normal*(p-center).dot(normal) for v,p in enumerate(points)}
+    if request.goal=='DOME':
+        vertices=sorted({v for f in faces for v in integer_list(data.corners(f))})
+        dome=DomeGuide.around(center,normal,tuple(flat[v] for v in range(len(ring))),
+                              (data.point(v) for v in vertices))
+        flat=dome.project(flat,1.,deadline=deadline)
+    target=points[:len(ring)]+[flat[v] for v in range(len(ring),len(points))]
+    baseline=source_repair.exterior_contacts(data,faces,deadline)
+    shaped,fraction=fit_positions(layout,points,target,deadline,
+        lambda p:source_repair.layout_clear(data,ring,faces,p,deadline,lambda:baseline))
+    status.projection_fraction=min(status.projection_fraction,fraction)
+    return shaped
+
+
+def apply_material_use(status: ProjectionStatus, fitted_levels: Sequence[int]) -> None:
+    """Report the coarseness a mixed-material fill used."""
     status.coarse_used.extend(fitted_levels)
-    if not replaced and status.density_factor is None and mode in ('ADAPTIVE','GRID'):
-        status.material_coarse_retained = True
-        if first_level is not None and status.coarse_auto and status.coarse_start is None:
-            status.coarse_start = first_level
     status.coarse_fallback |= any(level!=status.coarse_spacing for level in status.coarse_used)
-
-
-def construct_disk(owned: NativeDiskInput, data: MeshData, result: Region, request: Request,
-                   deadline: float | None, status: ProjectionStatus,
-                   masks: tuple[int,...], protected: set[int] | None,
-                   coordinates: surface_coordinates.Coordinates | None,
-                   border_ids: tuple[int,...], positions: dict[int,Vector]) -> Region:
-    """Keep disk coordinates in their owner until a general consumer or publication needs them."""
-    mode, goal, strength, factor = (
-        request.mode, request.goal, FULL_STRENGTH, FULL_REACH)
-    allow_tris, finish_relax, flat_fallback = (
-        request.allow_tris, request.finish_relax, request.flat_fallback)
-    normal=Vector(owned.frame()[1])
-    goal_owner=None
-    guide:SurfaceGuide | None=None
-    completion:NativeGoalProjection | None=None
-    if coordinates is not None:
-        project=coordinates.project_owned
-        preview=coordinates.preview
-        status.candidate_projection=MappedProjection(lambda patch:coordinates.project(patch,deadline),
-            None if project is None else lambda candidate:project(candidate,deadline),
-            None if preview is None else lambda patch:preview(patch,deadline),
-            coordinates.chart,strength,coordinates.pullback,coordinates.metric,None)
-    else:
-        goal_owner=owned.goal(goal,factor,flat_fallback,remaining_seconds(deadline))
-        if goal_owner.folded:
-            status.original_disabled=status.folded_source=True
-        native_surface=goal_owner.surface()
-        if native_surface is not None:
-            def fallback_surface()->tuple[BVHTree,batch_surface.Fallback,float]:
-                source=data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()}).source
-                return batch_surface.capture(source.positions,source.face_offsets,
-                    source.corner_vertices,source.flags['.hide_vert'],source.flags['.hide_poly'],
-                    np.array(result.faces,dtype=np.int32),[Vector(p) for p in goal_owner.flat()],factor,normal,True)
-            guide=SurfaceGuide.from_owned(native_surface,normal,fallback_surface)
-        completion=owned.projection(goal_owner,strength,masks,False)
-        def general(patch:Patch)->ProjectedCandidate:
-            general_guide:SurfaceGuide | DomeGuide | None=guide
-            dome=goal_owner.dome()
-            if dome is not None:
-                parameters=goal_owner.parameters()
-                assert parameters is not None
-                general_guide=DomeGuide.from_owned(dome,parameters)
-            return candidate_projection(general_guide,strength,
-                tuple((p[0],p[1],p[2]) for p in owned.boundary()),masks,deadline,
-                flat_normal=normal)(patch)
-        def project_owned(candidate:NativeExpansion)->tuple[NativeExpansion,int] | None:
-            assert completion is not None
-            return completion.project(candidate,remaining_seconds(deadline))
-        def polish(candidate:NativeExpansion,outside:Outside | NativeSearchBoundary,seconds:float | None
-                   )->tuple[NativeExpansion,tuple[FlowMetrics,tuple[float,float,float]],int,int] | None:
-            assert completion is not None
-            if not isinstance(outside,Outside):
-                return completion.polish(candidate,outside,seconds)
-            projection=candidate_projection(guide,strength,tuple((p[0],p[1],p[2]) for p in owned.boundary()),masks,deadline)
-            assert isinstance(projection,RetainedProjection) and projection.polish is not None
-            return projection.polish(candidate,outside,seconds)
-        # The seam rule needs a goal to carry it, so a mirrored fill always projects.
-        if (guide is not None or goal_owner.dome() is not None or protected
-                or goal_owner.changes_boundary(owned) or status.seam_axes):
-            status.candidate_projection=RetainedProjection(general,project_owned,
-                polish if guide is not None else None,completion)
-        else:
-            status.candidate_projection=None
-        status.surface_spacing=guide is not None
-    fixed=protected or set()
-    density=None
-    graph=adaptive_input.Graph.constructed(owned,goal_owner,fixed,deadline)
-    metric=(None if coordinates is None or coordinates.metric is None else
-            grid_quality.Metric(coordinates.metric,coordinates.chart,strength,None))
-    rate=None if coordinates is None else coordinates.rate
-    completion_guide: SurfaceGuide | DomeGuide | None = guide
-    if goal_owner is not None and (dome := goal_owner.dome()) is not None:
-        parameters=goal_owner.parameters()
-        assert parameters is not None
-        completion_guide=DomeGuide.from_owned(dome,parameters)
-    constructed=construct(graph,border_ids,len(result.faces),mode,(),
-        Vector((0.,0.,1.)) if coordinates is not None else normal,completion_guide,strength,deadline,status,
-        coordinates.masks if coordinates is not None else masks,allow_tris,
-        finish_relax and coordinates is None,density,metric=metric,
-        rate=None if rate is None else lambda patch:rate(patch,deadline),
-        accept=None if coordinates is None else lambda patch:coordinates.valid(patch,deadline),
-        owned_accept=coordinates is not None and coordinates.chart is not None,
-        completion=completion,fallback_boundary=lambda:tuple((p[0],p[1],p[2]) for p in owned.boundary()))
-    result.layout=exported(constructed.layout,len(result.ring))
-    result.relaxed=None if constructed.relaxed is None else exported(constructed.relaxed,len(result.ring))
-    if coordinates is not None:
-        if not constructed.mapped:
-            shaped=coordinates.project(result.layout,completion_deadline(mode,deadline))
-            if shaped is None:
-                raise geometry.CircleRetry('The generated surface contains crossed or collapsed faces.')
-            result.layout=shaped
-        if finish_relax:
-            candidate=(constructed.layout.owner if isinstance(constructed.layout,Patch)
-                       else constructed.layout)
-            supported=False
-            if candidate is not None and constructed.mapped:
-                supported,relaxed=relax_owned(candidate,masks,
-                    completion_deadline(mode,deadline))
-                if supported:
-                    if relaxed is None:
-                        raise geometry.CircleRetry('The completed-surface relaxation folded a face.')
-                    result.relaxed=exported(relaxed,len(result.ring))
-            if not supported:
-                result.relaxed=physical_relax.relax(result.layout,masks,
-                    completion_deadline(mode,deadline))
-        status.projection_started=True
-    return result
 
 
 def completion_deadline(mode: PatchInterior, deadline: float | None) -> float | None:
@@ -1090,8 +831,7 @@ def completion_deadline(mode: PatchInterior, deadline: float | None) -> float | 
 def candidate_projection(
         guide: SurfaceGuide | DomeGuide | None, strength: float,
         boundary: tuple[tuple[float, float, float], ...], masks: tuple[int, ...],
-        deadline: float | None = None, *,
-        flat_normal: Vector | None = None) -> Callable[[Patch], ProjectedCandidate]:
+        deadline: float | None = None) -> Callable[[Patch], ProjectedCandidate]:
     """Rank candidates against this operation's fixed guide, strength and boundary.
 
     Keep one coordinate projection: topology-only moves often reuse all positions.
@@ -1128,116 +868,22 @@ def candidate_projection(
         check()
         target = Patch(patch.boundary, proposed, patch.faces)
         return ProjectedCandidate(target, missed, outside)
-    if guide is None and flat_normal is not None and using_native():
-        engine = current_engine()
-        assert engine is not None
-        goal = engine.GoalProjection(boundary,strength,masks,MIRROR_DISTANCE,False,
-                                     flat_normal=(flat_normal.x,flat_normal.y,flat_normal.z))
-        def owned_flat(candidate: NativeExpansion) -> tuple[NativeExpansion,int] | None:
-            with geometry.native_call('checking fixed-border candidates'):
-                return goal.project(candidate,remaining_seconds(deadline))
-        return RetainedProjection(project,owned_flat,native=goal)
-    if isinstance(guide,SurfaceGuide) and guide.native is not None:
-        native = guide.native
-        engine = current_engine()
-        assert engine is not None
-        goal = engine.GoalProjection(boundary,strength,masks,MIRROR_DISTANCE,
-                                     False,surface=native)
-        def owned(candidate: NativeExpansion) -> tuple[NativeExpansion,int] | None:
-            check()
-            with geometry.native_call('projecting adaptive candidates'):
-                return goal.project(candidate,remaining_seconds(deadline))
-        def polish(candidate: NativeExpansion, outside: Outside | NativeSearchBoundary,
-                   seconds: float | None
-                   ) -> tuple[NativeExpansion,tuple[FlowMetrics,tuple[float,float,float]],int,int
-                              ] | None:
-            try:
-                if not isinstance(outside,Outside):
-                    return goal.polish(candidate,outside,seconds)
-                return native.polish_expansion(candidate,
-                    (dict(outside.points),outside.faces,[(p.vertex,p.neighbor) for p in outside.ports]),
-                    boundary,strength,masks,MIRROR_DISTANCE,seconds)
-            except TimeoutError:
-                return None
-            except ValueError as error:
-                raise geometry.native_solve_failure(error, 'refining source-surface spacing') from error
-        return RetainedProjection(project,owned,polish=polish,
-                                  native=goal)
-    if isinstance(guide, DomeGuide) and using_native():
-        dome = guide.native_for(deadline)
-        assert dome is not None
-        engine = current_engine()
-        assert engine is not None
-        goal = engine.GoalProjection(boundary,strength,masks,MIRROR_DISTANCE,
-                                     False,dome=dome)
-        def owned_dome(candidate: NativeExpansion) -> tuple[NativeExpansion,int] | None:
-            geometry.check_deadline(deadline, 'projecting dome candidates')
-            with geometry.native_call('projecting dome candidates', failure=True):
-                return goal.project(candidate,remaining_seconds(deadline))
-        return RetainedProjection(project,owned_dome,native=goal)
     return project
 
 
 
 
-SEAM_HINT = ('Faces may not cross an enabled mirror plane. Symmetrize the mesh to add a '
-             + 'center seam, or choose Faces Across Mirror Plane in Allowances.')
+SEAM_HINT = ('The generated layout needs an edge seam on the enabled mirror plane. '
+             + 'Faces Across Mirror Plane in Allowances permits faces to span it.')
 
-
-def preserves_seam(patch: Patch, axes: tuple[int, ...]) -> bool:
-    return all(not (min(patch.points[v][axis] for v in face) < -MIRROR_DISTANCE
-                    and max(patch.points[v][axis] for v in face) > MIRROR_DISTANCE)
-               for face in patch.faces for axis in axes)
-
-
-def seam_checked(chart: NativeSurfaceCoordinates | None, axes: tuple[int, ...]) -> bool:
-    """Whether this Rust chart already refuses faces across exactly these mirror planes."""
-    return chart is not None and tuple(chart.seam_axes()) == axes
 
 
 def seam_projection(project: Callable[[Patch], ProjectedCandidate] | None,
                     axes: tuple[int, ...]) -> Callable[[Patch], ProjectedCandidate]:
-    """Reject disallowed physical layouts before they participate in ranking.
-
-    The Rust searches read a projection's `chart` or `native` goal rather than calling
-    it, so the rule travels inside those objects: a chart prepared with the seam axes is
-    returned unchanged, and a retained goal is replaced by its seam-checking copy. Only
-    a projection with neither keeps the Python check alone, which routes its searches
-    through the general Python paths.
-    """
-    if isinstance(project, MappedProjection) and seam_checked(project.chart, axes):
-        return project
+    """Reject disallowed physical layouts before they participate in ranking."""
     def checked(patch: Patch) -> ProjectedCandidate:
         result = ProjectedCandidate(patch) if project is None else project(patch)
         return replace(result, valid=result.valid and preserves_seam(result.patch, axes))
-    if isinstance(project, RetainedProjection):
-        def owned(candidate: NativeExpansion) -> tuple[NativeExpansion, int] | None:
-            result = project.owned(candidate)
-            return (result if result is not None
-                    and result[0].preserves_seam(axes, MIRROR_DISTANCE) else None)
-        polish = project.polish
-        def polished(candidate: NativeExpansion, outside: Outside | NativeSearchBoundary,
-                     seconds: float | None
-                     ) -> tuple[NativeExpansion,tuple[FlowMetrics,tuple[float,float,float]],int,int
-                                ] | None:
-            assert polish is not None
-            result = polish(candidate, outside, seconds)
-            return (result if result is not None
-                    and result[0].preserves_seam(axes, MIRROR_DISTANCE) else None)
-        return RetainedProjection(
-            checked, owned, None if polish is None else polished,
-            None if project.native is None else project.native.with_seam(axes, MIRROR_DISTANCE))
-    if project is None:
-        def unchanged(candidate: NativeExpansion) -> tuple[NativeExpansion, int] | None:
-            return ((candidate, 0) if candidate.preserves_seam(axes, MIRROR_DISTANCE) else None)
-        return RetainedProjection(checked, unchanged)
-    if isinstance(project, MappedProjection) and project.owned is not None:
-        def mapped(candidate: NativeExpansion) -> tuple[NativeExpansion, int] | None:
-            assert project.owned is not None
-            result = project.owned(candidate)
-            return ((result, 0) if result is not None
-                    and result.preserves_seam(axes, MIRROR_DISTANCE) else None)
-        return RetainedProjection(checked, mapped)
     return checked
 
 
@@ -1277,232 +923,64 @@ def capture_goal[K](
     elif goal_shape == 'DOME':
         positions: Floats = data.positions
         points: list[list[float]] = positions.tolist()
-        seed = min((Vector(row) for row in points),
-                   key=lambda co: (co-center).cross(normal).length_squared)
-        radii = [(co - center).length_squared for co in flat.values()]
-        circular = max(radii) - min(radii) < max(radii) * 2e-5
-        guide = DomeGuide(center, normal, sum(radii) / len(radii), (seed - center).dot(normal),
-                          () if circular else tuple(flat.values()))
+        guide = DomeGuide.around(center, normal, tuple(flat.values()),
+                                 (Vector(row) for row in points))
     return flat, guide
 
 
 
 
 
-def relax_owned(candidate: NativeExpansion, masks: tuple[int,...], stop: float | None
-                ) -> tuple[bool,NativeExpansion | None]:
-    return candidate.relax_completed(masks,MIRROR_DISTANCE,
-                                     None if stop is None else max(0.,stop-monotonic()))
-
-
-def finish_owned(candidate: NativeExpansion, mode: PatchInterior,
-                 guide: SurfaceGuide | DomeGuide | None, status: ProjectionStatus,
-                 masks: tuple[int, ...], deadline: float | None,
-                 finish_relax: bool, boundary: tuple[Point, ...],
-                 normal: Vector, metric: grid_quality.Metric | None,
-                 goal_strength: float, completion: NativeGoalProjection | None = None
-                 ) -> Construction | None:
-    projection = status.candidate_projection
-    if (not isinstance(projection,RetainedProjection) and using_native()
-            and (isinstance(guide,DomeGuide)
-                 or isinstance(guide,SurfaceGuide) and guide.native is not None)):
-        projection = candidate_projection(guide,goal_strength,boundary,masks,deadline)
-    chart = (projection.chart if isinstance(projection, MappedProjection) else
-             metric.chart if metric is not None else None)
-    strength = (projection.strength if isinstance(projection, MappedProjection) else
-                metric.strength if metric is not None else 1.)
-    if chart is not None and guide is None and not finish_relax:
-        stop = completion_deadline(mode, deadline)
-        with geometry.native_call('completing the retained surface', failure=True):
-            completed = chart.project_expansion(candidate,
-                strength, None if stop is None else max(0., stop-monotonic()))
-        if completed is None:
-            raise geometry.CircleRetry('The generated surface contains crossed or collapsed faces.')
-        return Construction(completed, mapped=True)
-    stop = completion_deadline(mode, deadline)
-    def seconds() -> float | None:
-        return remaining_seconds(stop)
-
-    native_projection = projection.native if isinstance(projection, RetainedProjection) else completion
-    flat = projection is None and guide is None and completion is None
-    projection_adjustment: tuple[int, int, float] | None = None
-    if flat:
-        with geometry.native_call('completing the retained fill', failure=True):
-            completed = candidate.finish_flat(boundary, (normal.x,normal.y,normal.z), seconds())
-        if completed is None:
-            raise geometry.CircleRetry('The fixed-border fill contains crossed or collapsed faces.')
-    elif native_projection is not None:
-        with geometry.native_call('completing the source surface', failure=True):
-            projected_surface = native_projection.complete(candidate, seconds())
-        if projected_surface is None:
-            raise geometry.CircleRetry('The projected source surface contains invalid faces.')
-        completed, missed, outside, fraction = projected_surface
-        previous_fraction = status.projection_fraction
-        projection_adjustment = missed, outside, previous_fraction
-        status.missed += missed
-        status.outside += outside
-        status.projection_fraction = min(previous_fraction, fraction)
-        if isinstance(guide, SurfaceGuide) and goal_strength != 0:
-            status.projection_started = guide.distance > 0
-    else:
-        return None
-    if not finish_relax:
-        return Construction(completed)
-    with geometry.native_call('relaxing the retained fill' if flat else 'relaxing the source surface',
-                              failure=True):
-        supported, relaxed_native = relax_owned(completed, masks, stop)
-    if supported:
-        if relaxed_native is None:
-            raise geometry.CircleRetry('The relaxed fill folded a face.' if flat else
-                                       'The relaxed source surface folded a face.')
-        return Construction(completed, relaxed_native)
-    # General completion will project again if native relaxation is unsupported.
-    if projection_adjustment is not None:
-        missed, outside, previous_fraction = projection_adjustment
-        status.missed -= missed
-        status.outside -= outside
-        status.projection_fraction = previous_fraction
-    return None
-
-
 def construct(graph: adaptive_input.Graph, source_border: tuple[int, ...], source_faces: int,
               mode: PatchInterior, boundary: tuple[Point, ...], normal: Vector,
               guide: SurfaceGuide | DomeGuide | None, strength: float, deadline: float | None,
               status: ProjectionStatus, masks: tuple[int, ...], allow_tris: bool,
-              finish_relax: bool, density_source: Patch | NativeExpansion | None = None, *,
-              accept: Callable[[Patch], bool] | None = None,
-              metric: grid_quality.Metric | None = None,
-              rate: batch_construction.Rate | None = None,
-              owned_accept: bool = False, completion: NativeGoalProjection | None = None,
-              fallback_boundary: Callable[[],tuple[Point,...]] | None = None) -> Construction:
+              finish_relax: bool, scoring: FitSurface | None = None) -> Construction:
     """Choose and finish a replacement from acquired geometry, including virtual source phases."""
     assert mode != 'RELAX'
-    completed_projection: ProjectedCandidate | None = None
-    # Seam axes the chartless Rust constructions apply to their own working layouts.
-    working_seam: tuple[int, ...] = ()
+    # Admission of a projected layout, for a mirrored non-Adaptive fill.
+    accept: Callable[[Patch], bool] | None = None
     if status.seam_axes:
         projection = seam_projection(status.candidate_projection, status.seam_axes)
         status.candidate_projection = projection
-        # A seam-checking chart already makes `accept`, `rate` and the Rust constructions
-        # refuse crossing layouts; otherwise admit through Python and keep them off the chart.
-        if mode != 'ADAPTIVE' and not seam_checked(None if metric is None else metric.chart,
-                                                   status.seam_axes):
-            previous_accept = accept
+        if mode != 'ADAPTIVE':
             def admit(patch: Patch) -> bool:
-                return (previous_accept is None or previous_accept(patch)) and projection(patch).valid
+                return projection(patch).valid
             accept = admit
-            owned_accept = False
-            if metric is not None:
-                metric = replace(metric, chart=None, working_keys=metric.keys)
-            elif previous_accept is None and rate is None:
-                working_seam = status.seam_axes
-                if isinstance(projection,RetainedProjection) and projection.native is not None:
-                    accept = batch_construction.GoalAdmission(projection.native,admit,deadline)
     count = len(source_border)
     if mode in ('GRID', 'CONCENTRIC_GRID'):
         batch_construction.require_grid_parity(count, allow_tris)
     try:
         if mode == 'ADAPTIVE':
             if status.density_factor is not None:
-                rim = grid_quality.Rim.from_graph(graph, count, metric)
-                if density_source is None:
-                    density_source=density_layout.lattice_fill(rim.points,normal,deadline)
-                chosen = density_layout.search_owned(rim, grid_quality.graph_hints(graph, tuple(range(count)), deadline),
+                rim = grid_quality.Rim.from_graph(graph, count)
+                chosen = density_layout.search_owned(rim, grid_quality.graph_hints(graph, tuple(range(count))),
                                                      normal, source_faces, status.density_search_target(status.density_factor),
-                                                     deadline, status, masks, source=density_source)
-                status.density_counts += ((source_faces, len(chosen.faces)
-                                          if isinstance(chosen, Patch) else chosen.face_count),)
+                                                     deadline, status, masks,graph.boundary(tuple(range(count)),deadline).outside,scoring)
+                status.density_counts += ((source_faces, len(chosen.faces)),)
             else:
                 candidate = adaptive_grid.choose(graph, count, normal, deadline,
                                               invariant_masks=masks, allow_tris=allow_tris,
                                               status=status)
-                completed_projection = candidate.completion
-                chosen = candidate.native if candidate.native is not None else candidate.patch
+                chosen = candidate.patch
         elif mode in ('CONCENTRIC','CONCENTRIC_GRID') and status.loops>=0:
             chosen = batch_construction.concentric(graph,tuple(range(count)),normal,
-                mode=='CONCENTRIC_GRID',deadline,masks=masks,accept=accept,metric=metric,rate=rate,
-                loops=status.loops,reference=source_faces,seam_axes=working_seam)
+                mode=='CONCENTRIC_GRID',deadline,masks=masks,accept=accept,
+                loops=status.loops,reference=source_faces)
             if (not invariant(chosen,masks,MIRROR_DISTANCE,deadline)
                     or accept is not None and not accept(chosen)):
                 raise geometry.CircleRetry('The requested concentric loops do not fit this surface.')
             status.fitted_loops = status.loops
-        elif (mode == 'CONCENTRIC' and using_native()
-                and (accept is None or working_seam or owned_accept and metric is not None
-                     and metric.chart is not None)):
-            engine = current_engine()
-            assert engine is not None
-            with geometry.native_call('selecting concentric rings'):
-                supported,chosen=graph.concentric(tuple(range(count)),(normal.x,normal.y,normal.z),
-                    masks,None if metric is None else metric.chart,
-                    1. if metric is None else metric.strength,deadline)
-                if not supported:
-                    chosen=engine.concentric_candidate(tuple(graph.points[v] for v in range(count)),
-                        (normal.x,normal.y,normal.z),masks,MIRROR_DISTANCE,
-                        remaining_seconds(deadline),None if metric is None else metric.chart,
-                        1. if metric is None else metric.strength)
-            if (chosen is not None and working_seam and accept is not None
-                    and not accept(exported(chosen,count))):
-                # The rings cross an enabled mirror plane: choose through the Python route,
-                # which admits each projected layout.
-                chosen,alternate = batch_construction.repair(
-                    graph,tuple(range(count)),normal,mode,deadline,allow_tris=allow_tris,
-                    masks=masks,accept=accept,metric=metric,rate=rate)
-                status.alternate_layout |= alternate
-            elif chosen is None:
-                chosen,_ = batch_construction.repair(
-                    graph,tuple(range(count)),normal,'GRID',deadline,allow_tris=allow_tris,
-                    masks=masks,accept=accept,metric=metric,rate=rate)
-                status.alternate_layout = True
         elif mode == 'GRID' and count % 2:
             candidate = adaptive_grid.search_mixed_input(
                 graph, tuple(range(count)), normal, deadline, invariant_masks=masks,
                 project=status.candidate_projection)
-            chosen = candidate.native if candidate.native is not None else candidate.patch
+            chosen = candidate.patch
         else:
-            supported,retained = False,None
-            unscreened = accept is None and rate is None or bool(working_seam)
-            if (mode=='GRID' and count%2==0 and using_native() and (metric is None or metric.chart is not None)
-                    and (unscreened or owned_accept and metric is not None
-                         and metric.chart is not None)):
-                supported,retained=graph.simple_grid(tuple(range(count)),(normal.x,normal.y,normal.z),
-                    masks,None if metric is None else metric.working_keys,
-                    None if metric is None else metric.chart,
-                    1. if metric is None else metric.strength,deadline,working_seam)
-            if (mode == 'CONCENTRIC_GRID' and (count%2==0 or allow_tris) and using_native()
-                    and (metric is None or metric.chart is not None)
-                    and (unscreened or owned_accept
-                         and metric is not None and metric.chart is not None)):
-                try:
-                    supported,retained = graph.concentric_grid(tuple(range(count)),
-                        (normal.x,normal.y,normal.z),masks,
-                        None if metric is None else metric.working_keys,
-                        grid_quality.graph_hints(graph,tuple(range(count)),deadline).symmetric,
-                        None if metric is None else metric.chart,
-                        1. if metric is None else metric.strength,deadline,working_seam)
-                except geometry.CircleRetry:
-                    supported = True
-            if (retained is not None and working_seam and accept is not None
-                    and not accept(exported(retained,count))):
-                # Projection moved a face across the plane the working layout respected.
-                # Search again through the Python route, which admits projected layouts.
-                supported,retained = False,None
-            if retained is not None:
-                chosen,alternate = retained,False
-            else:
-                chosen, alternate = batch_construction.repair(
-                    graph, tuple(range(count)), normal, mode, deadline,
-                    allow_tris=allow_tris, masks=masks, accept=accept, metric=metric, rate=rate,
-                    grid_exhausted=mode == 'GRID' and supported,
-                    auto_grid_rings_exhausted=mode=='CONCENTRIC_GRID' and supported)
+            chosen, alternate = batch_construction.repair(
+                graph, tuple(range(count)), normal, mode, deadline,
+                allow_tris=allow_tris, masks=masks, accept=accept)
             status.alternate_layout |= alternate
-        if isinstance(chosen,Patch) and chosen.owner is not None:
-            chosen = chosen.owner
-        if not isinstance(chosen, Patch):
-            completed = finish_owned(chosen, mode, guide, status, masks, deadline, finish_relax,
-                                     boundary, normal, metric, strength,completion)
-            if completed is not None:
-                return completed
-            chosen = exported(chosen, count)
     except geometry.CircleRetry as error:
         if isinstance(error, PatchProblem):
             error.vertices = source_border
@@ -1514,50 +992,17 @@ def construct(graph: adaptive_input.Graph, source_border: tuple[int, ...], sourc
             advise_seam(error)
         raise
     final_deadline = completion_deadline(mode, deadline)
-    if (fallback_boundary is not None
-            and status.candidate_projection is not None):
-        # General guided candidates still use the construction's working coordinates.
-        # Complete with the same mapper that admitted/scored them; replacing only
-        # their rim with physical coordinates mixes two different coordinate systems.
-        projected = (completed_projection if completed_projection is not None else
-                     status.candidate_projection(chosen))
-        target = (None if not projected.valid else projected.patch if projected.validated
-                  else batch_patch.checked(projected.patch,None,final_deadline))
-        if (target is None or not projected.validated
-                and not invariant(target,masks,MIRROR_DISTANCE,final_deadline)):
-            raise geometry.CircleRetry('The generated surface contains crossed or collapsed faces.')
-        status.missed += projected.missed
-        status.outside += projected.outside
-        relaxed = physical_relax.relax(target,masks,final_deadline) if finish_relax else None
-        return Construction(target,relaxed,mapped=True)
-    if fallback_boundary is not None:
-        boundary=fallback_boundary()
     chosen = batch_patch.finish(chosen, boundary, normal, guide, strength, status, masks,
                                 final_deadline)
-    relaxed = physical_relax.relax(chosen,masks,final_deadline) if finish_relax else None
+    relaxed = relax_fill(chosen,masks,final_deadline,status) if finish_relax else None
     return Construction(chosen, relaxed)
 
 
 def relax_routed(plan: FacePlan, deadline: float | None,
                  status: ProjectionStatus, goal: GoalShape,
                  constraints: Constraints | None) -> Region:
+    """Python Code Only's Relax of face-stepped patches; the engine relaxes them in `engine_relax`."""
     data = plan.data
-    native=data.native_regions(deadline)
-    if native is not None:
-        try:
-            completed=native.relax_routed([(ring,set(faces)) for ring,faces in plan.regions],
-                None if constraints is None else constraints.native_maps(),
-                goal,remaining_seconds(deadline))
-        except TimeoutError as error:
-            raise geometry.CalculationLimit('relaxing the face-stepped patches') from error
-        except ValueError as error:
-            relaxation_failure(error,constraints,status,deadline,len(plan.regions))
-        status.missed+=completed.missed
-        status.outside+=completed.outside
-        if goal=='ORIGINAL':
-            status.projection_started=completed.started
-        return Region(tuple(sorted({v for ring,_ in plan.regions for v in ring})),
-            tuple(sorted({f for _,faces in plan.regions for f in faces})),(),(),(),dict(completed.positions()))
     data.index()
     positions: dict[int, tuple[float, float, float]] = {}
     all_faces: set[int] = set()
@@ -1565,13 +1010,13 @@ def relax_routed(plan: FacePlan, deadline: float | None,
     rings = {frozenset(ring) for ring, _ in plan.regions}
     if len(rings) > 1:
         if constraints is None:
-            raise geometry.CircleRetry('Select one connected patch, or mirrored copies of it.')
+            raise geometry.SeparatePatches('Select one connected patch, or mirrored copies of it.')
         first = plan.regions[0][0]
         images = [{mask: other for other, mask in constraints.orbit(v)} for v in first]
         shared = set(images[0]).intersection(*(set(image) for image in images[1:]))
         related = {frozenset(image[mask] for image in images) for mask in shared}
         if not rings <= related:
-            raise geometry.CircleRetry('Select one connected patch, or mirrored copies of it.')
+            raise geometry.SeparatePatches('Select one connected patch, or mirrored copies of it.')
     for number, (ring, faces) in enumerate(plan.regions, 1):
         try:
             vertices = {v for f in faces for v in integer_list(data.corners(f))}
@@ -1590,11 +1035,7 @@ def relax_routed(plan: FacePlan, deadline: float | None,
             boundary = [p-normal*(p-center).dot(normal) for p in points[:len(ring)]]
             guide: DomeGuide | None = None
             if goal == 'DOME':
-                seed = min(points, key=lambda p: (p-center).cross(normal).length_squared)
-                radii = [(p-center).length_squared for p in boundary]
-                circular = max(radii)-min(radii) < max(radii)*2e-5
-                guide = DomeGuide(center, normal, sum(radii)/len(radii), (seed-center).dot(normal),
-                                  () if circular else tuple(boundary))
+                guide = DomeGuide.around(center, normal, tuple(boundary), points)
             if physical:
                 result = captured.smooth(deadline,masks)
                 status.projection_started = True
@@ -1622,21 +1063,8 @@ def advise_seam(error: geometry.CircleRetry) -> None:
         error.reasons |= geometry.Reason.SEAM_ADVISED
 
 
-def conform_failure(error:ValueError,deadline:float | None) -> Never:
-    face=failure_details(error).conform_face
-    if face is None:
-        raise ValueError('Native conformation failure lost its face diagnostic') from error
-    rows,points,normal,area=face
-    failure=geometry.polygon_failure([Vector(p) for p in points],Vector(normal),area,deadline)
-    if failure is None:
-        raise ValueError('Retained rim conformation disagreed with its diagnostic face') from error
-    raise geometry.PatchProblem.from_indices(
-        'Placing the rim on its exact mirror position would damage a face next to it: '
-        +failure.message+' Show Problem Vertices selects that face.',set(rows)) from error
-
-
 def relaxation_failure(error:ValueError,constraints:Constraints | None,status:ProjectionStatus,
-                       deadline:float | None,count:int) -> Never:
+                       count:int) -> Never:
     engine=current_engine()
     assert engine is not None
     details=failure_details(error)
@@ -1645,14 +1073,14 @@ def relaxation_failure(error:ValueError,constraints:Constraints | None,status:Pr
     status.outside+=progress[1]
     status.conformed+=details.conformed
     try:
-        if details.conform_face is not None:
-            conform_failure(error,deadline)
         if details.symmetry_mismatch:
             raise SymmetryMismatch(str(error)) from error
         if constraints is not None:
             constraints.refused(error)
         if isinstance(error,engine.SolveError):
             raise batch_boundary.native_refusal(error) from error
+        if isinstance(error,engine.ReflectionError):
+            raise geometry.native_reflection_failure(error) from error
         raise error
     except geometry.CircleRetry as refused:
         number=details.region_number
@@ -1671,8 +1099,8 @@ def conform(data: MeshData, targets: dict[int, Vector], replaced: set[int],
     hidden = {row for row in moved if data.hidden.item(row)}
     if hidden:
         raise geometry.PatchProblem.from_indices(
-            'Placing the rim on its exact mirror position would move hidden geometry. Reveal '
-            + 'the faces around the rim vertices involved; Show Problem Vertices selects them.',
+            'Placing the rim on its exact mirror position would move hidden geometry. Show Problem '
+            + 'Vertices selects the affected rim vertices. Reveal their faces or enable Ignore Symmetry.',
             hidden)
     affected = data.affected(np.array(sorted(moved), dtype=np.int32))
     for face in integer_list(affected):
@@ -1687,7 +1115,8 @@ def conform(data: MeshData, targets: dict[int, Vector], replaced: set[int],
         if failure is not None:
             raise geometry.PatchProblem.from_indices(
                 'Placing the rim on its exact mirror position would damage a face next to it: '
-                + failure.message+' Show Problem Vertices selects that face.', set(corners))
+                + failure.message+' Show Problem Vertices selects that face. Enable Ignore Symmetry '
+                + 'to skip mirrored rim placement.', set(corners))
     return moved
 
 
@@ -1696,29 +1125,10 @@ def relax_regions(data: MeshData, regions: list[tuple[tuple[int, ...], set[int]]
                   deadline: float | None,
                   status: ProjectionStatus, goal: GoalShape,
                   guide: SurfaceGuide | None = None) -> Region:
-    """Complete disjoint fixed-rim Relax components against one immutable source phase."""
-    native=data.native_regions(deadline)
-    if native is not None and (guide is None or guide.native is not None):
-        engine=current_engine()
-        assert engine is not None
-        try:
-            completed=native.relax_regions(regions,
-                [(v,(p.x,p.y,p.z)) for v,p in positions.items()],
-                None if constraints is None else constraints.native_maps(),
-                goal,None if guide is None else guide.native,remaining_seconds(deadline))
-        except TimeoutError as error:
-            raise geometry.CalculationLimit('relaxing the patch regions') from error
-        except ValueError as error:
-            if failure_details(error).reasons & geometry.Reason.RELAX_INTERSECTION.value:
-                for _,members in regions:
-                    source_repair.report_crossings(data,members,'Relax Patch could not untangle the surface.',deadline)
-            relaxation_failure(error,constraints,status,deadline,len(regions))
-        status.missed+=completed.missed
-        status.outside+=completed.outside
-        status.projection_started=completed.started
-        status.conformed+=completed.conformed
-        return Region(tuple(dict.fromkeys(v for ring,_ in regions for v in ring)),
-            tuple(sorted({f for _,faces in regions for f in faces})),(),(),(),dict(completed.positions()))
+    """Complete disjoint fixed-rim Relax components against one immutable source phase.
+
+    This is Python Code Only's Relax; the engine relaxes them in `engine_relax`.
+    """
     data.index()
     coordinates: dict[int, tuple[float, float, float]] = {}
     initial = dict(positions)

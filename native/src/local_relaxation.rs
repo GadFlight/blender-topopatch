@@ -121,6 +121,8 @@ struct Reflection {
 }
 struct Reference {
     table: Polygons,
+    /// The table's geometry on `source`, which every final check compares with.
+    geometry: Vec<(Point, f32)>,
     source: Vec<Point>,
     points: Vec<Point>,
     mapping: Vec<(usize, usize)>,
@@ -136,7 +138,6 @@ impl From<Error> for Failure {
     }
 }
 
-#[pyclass]
 pub(crate) struct LocalRelaxation {
     source_mesh: Option<crate::mesh_input::MeshInput>,
     source_rows: Vec<usize>,
@@ -146,8 +147,17 @@ pub(crate) struct LocalRelaxation {
     table: Polygons,
     reflection: Option<Reflection>,
     reference: Option<Reference>,
+    /// For each moving vertex, the two boundary neighbours it may only slide between,
+    /// when one side of the boundary has no vertex off the ring to balance the other.
+    /// Empty when no vertex is constrained.
+    slides: Vec<Option<(usize, usize)>>,
 }
+fn sweep_passes(tangent: bool) -> usize {
+    if tangent { 30 } else { 20 }
+}
+
 impl LocalRelaxation {
+    #[allow(clippy::too_many_arguments)]
     fn run_source_owned(
         &mut self,
         tolerance: f64,
@@ -155,10 +165,11 @@ impl LocalRelaxation {
         nearby: &[usize],
         preserved: &HashSet<usize>,
         original: Option<&crate::surface_projector::TriangleDistance>,
+        passes: usize,
         budget: &Budget,
     ) -> Result<border::Finished, Error> {
         let result = (|| {
-            let points = self.run_owned(tolerance, tangent, original, budget)?;
+            let points = self.run_owned(tolerance, tangent, original, passes, budget)?;
             source::check(self, &points, nearby, preserved, budget)?;
             Ok::<_, Failure>(
                 self.moving
@@ -188,6 +199,19 @@ impl LocalRelaxation {
     ) -> Result<Vec<Point>, Error> {
         let owner = Self::from_source(mesh, vertices.to_vec(), Vec::new(), None, budget)?;
         owner.table.normals(&owner.source, &owner.moving, budget)
+    }
+    /// Restrict the given source vertices to slide between their two source boundary
+    /// neighbours (see `slides`).
+    pub(crate) fn set_slides(&mut self, slides: &HashMap<usize, (usize, usize)>) {
+        let row = |v: usize| self.source_rows.binary_search(&v).ok();
+        self.slides = self
+            .moving
+            .iter()
+            .map(|&v| {
+                let (a, b) = slides.get(&self.source_rows[v])?;
+                Some((row(*a)?, row(*b)?))
+            })
+            .collect();
     }
     pub(crate) fn from_source(
         mesh: &crate::mesh_input::MeshInput,
@@ -340,7 +364,7 @@ impl LocalRelaxation {
                     .blocked(
                         &reference.points,
                         &reference.source,
-                        Some(&reference.table.geometry(&reference.source, budget)?),
+                        Some(&reference.geometry),
                         budget,
                     )?
                     .into_iter()
@@ -411,6 +435,7 @@ impl LocalRelaxation {
         tolerance: f64,
         tangent: bool,
         original: Option<&crate::surface_projector::TriangleDistance>,
+        passes: usize,
         budget: &Budget,
     ) -> Result<Vec<Point>, Failure> {
         budget.check()?;
@@ -424,10 +449,10 @@ impl LocalRelaxation {
         if tangent && surface.is_none() {
             return Ok(positions);
         }
-        for _ in 0..if tangent { 30 } else { 20 } {
+        for _ in 0..passes {
             budget.check()?;
             let mut proposal = positions.clone();
-            for (&v, neighbors) in self.moving.iter().zip(&self.neighbors) {
+            for (index, (&v, neighbors)) in self.moving.iter().zip(&self.neighbors).enumerate() {
                 budget.check()?;
                 let mut sum = [0f32; 3];
                 for &n in neighbors {
@@ -442,6 +467,19 @@ impl LocalRelaxation {
                         (f64::from(sum[a]) / neighbors.len() as f64 - f64::from(positions[v][a]))
                             as f32
                     })
+                };
+                // A boundary vertex balanced on one side only moves along the boundary.
+                let delta = match self.slides.get(index).copied().flatten() {
+                    Some((a, b)) => {
+                        let along = sub(positions[b], positions[a]);
+                        let length = dot(along, along);
+                        if length > 0. {
+                            along.map(|x| x * (dot(delta, along) / length))
+                        } else {
+                            [0.; 3]
+                        }
+                    }
+                    None => delta,
                 };
                 for (a, &d) in delta.iter().enumerate() {
                     proposal[v][a] += if tangent { 0.5 * d } else { 0.8 * d };
@@ -469,51 +507,50 @@ impl LocalRelaxation {
     }
 }
 
-#[pymethods]
 impl LocalRelaxation {
-    #[allow(clippy::too_many_arguments)]
-    fn phase_border(
-        &self,
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn run_source(
+        &mut self,
         py: Python<'_>,
-        phase: &crate::region_context::RegionContext,
-        repair: &crate::repair_topology::RepairContext,
-        maps: &Bound<'_, PyAny>,
-        originals: pyo3::buffer::PyBuffer<i32>,
-        vertices: pyo3::buffer::PyBuffer<i32>,
-        excluded: HashSet<usize>,
-        protected: HashSet<usize>,
-        boundary: Vec<usize>,
+        tolerance: f64,
+        tangent: bool,
+        nearby: Vec<usize>,
+        preserved: HashSet<usize>,
         seconds: Option<f64>,
-    ) -> PyResult<(LocalRelaxation, Vec<usize>)> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid phase surroundings budget").into());
+    ) -> PyResult<(Vec<(usize, Point)>, Option<orbits::Failure>)> {
+        if !crate::budget::valid_seconds(seconds) || !tolerance.is_finite() || tolerance < 0. {
+            return Err(Error::Invalid("Invalid source relaxation budget/tolerance").into());
         }
-        let mesh = self
-            .source_mesh
-            .as_ref()
-            .ok_or(Error::Invalid("Phase surroundings have no source"))?;
-        if !std::sync::Arc::ptr_eq(&mesh.topology, &phase.mesh.topology)
-            || !std::sync::Arc::ptr_eq(&mesh.positions, &phase.mesh.positions)
-        {
-            return Err(
-                Error::Invalid("Phase surroundings belong to another geometry phase").into(),
-            );
-        }
-        let budget = Budget::start(seconds);
-        let maps = crate::source_constraints::border_maps(py, maps, phase, true, &budget)?;
-        let originals = crate::source_constraints::originals(py, originals, phase)?;
-        let vertices = crate::source_constraints::vertices(py, vertices, phase)?;
-        crate::region_context::report(
-            py,
-            py.detach(|| {
-                border::phase(
-                    self, repair, maps, originals, vertices, excluded, protected, boundary, &budget,
-                )
-            }),
-        )
+        py.detach(|| {
+            self.run_source_owned(
+                tolerance,
+                tangent,
+                &nearby,
+                &preserved,
+                None,
+                sweep_passes(tangent),
+                &Budget::start(seconds),
+            )
+        })
+        .map_err(Into::into)
     }
+
+    pub(crate) fn set_source_reference(
+        &mut self,
+        py: Python<'_>,
+        mesh: &crate::mesh_input::MeshInput,
+        complete: Vec<(usize, Point)>,
+        seconds: Option<f64>,
+    ) -> PyResult<()> {
+        if !crate::budget::valid_seconds(seconds) {
+            return Err(Error::Invalid("Invalid reference capture budget").into());
+        }
+        py.detach(|| source::reference(self, mesh, complete, &Budget::start(seconds)))
+            .map_err(Into::into)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn set_source_reflection(
+    pub(crate) fn set_source_reflection(
         &mut self,
         groups: Vec<Vec<(usize, u8)>>,
         hidden: Vec<usize>,
@@ -557,19 +594,7 @@ impl LocalRelaxation {
             groups, hidden, open, active, boundary, false, tolerance, base,
         )
     }
-    pub(crate) fn set_source_reference(
-        &mut self,
-        py: Python<'_>,
-        mesh: &crate::mesh_input::MeshInput,
-        complete: Vec<(usize, Point)>,
-        seconds: Option<f64>,
-    ) -> PyResult<()> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid reference capture budget").into());
-        }
-        py.detach(|| source::reference(self, mesh, complete, &Budget::start(seconds)))
-            .map_err(Into::into)
-    }
+
     pub(crate) fn source_tolerance(
         &self,
         py: Python<'_>,
@@ -581,30 +606,5 @@ impl LocalRelaxation {
         }
         py.detach(|| source::tolerance(self, &ring, &Budget::start(seconds)))
             .map_err(Into::into)
-    }
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn run_source(
-        &mut self,
-        py: Python<'_>,
-        tolerance: f64,
-        tangent: bool,
-        nearby: Vec<usize>,
-        preserved: HashSet<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<(Vec<(usize, Point)>, Option<orbits::Failure>)> {
-        if !crate::budget::valid_seconds(seconds) || !tolerance.is_finite() || tolerance < 0. {
-            return Err(Error::Invalid("Invalid source relaxation budget/tolerance").into());
-        }
-        py.detach(|| {
-            self.run_source_owned(
-                tolerance,
-                tangent,
-                &nearby,
-                &preserved,
-                None,
-                &Budget::start(seconds),
-            )
-        })
-        .map_err(Into::into)
     }
 }

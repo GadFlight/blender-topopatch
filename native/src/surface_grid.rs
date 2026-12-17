@@ -1,102 +1,184 @@
 use super::*;
 
-pub(super) type Key = (Vec<usize>, Vec<usize>, usize, usize);
-pub(super) struct Map {
-    tree: TriangleDistance,
-    uv: Vec<[Point; 3]>,
-    physical: Vec<[Point; 3]>,
+pub(super) fn density_error(layout: &Expanded, target_area: f64) -> f64 {
+    let (_, points, faces) = layout.input.as_ref();
+    let (mut area, mut error) = (0., 0.);
+    for face in faces {
+        let size = f64::from(crate::density_inset::newell_area(
+            face.iter().map(|&v| points[v]),
+        ));
+        if size > 0. {
+            area += size;
+            error += size * (size / target_area).ln().abs();
+        }
+    }
+    error / area.max(f64::MIN_POSITIVE)
 }
 
-impl Map {
-    fn new(disk: &DiskInput, corner: usize, w: usize, budget: &Budget) -> Result<Self, Error> {
-        let n = disk.ring.len();
-        let h = n / 2 - w;
-        let mut vertices = disk.ring.clone();
-        let boundary: BTreeSet<_> = vertices.iter().copied().collect();
-        vertices.extend(disk.vertices.difference(&boundary).copied());
-        let local: BTreeMap<_, _> = vertices.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-        let physical: Vec<_> = vertices.iter().map(|&v| disk.source.point(v)).collect();
-        let polygons: Vec<Vec<_>> = disk
-            .faces
-            .iter()
-            .map(|&f| {
-                disk.source
-                    .corners(f)
-                    .iter()
-                    .map(|&v| local[&(v as usize)])
-                    .collect()
-            })
-            .collect();
-        let mut uv = vec![[0.; 3]; vertices.len()];
-        for i in 0..n {
-            let (x, y) = if i < w {
-                (i, 0)
-            } else if i < w + h {
-                (w, i - w)
-            } else if i < 2 * w + h {
-                (2 * w + h - i, h)
-            } else {
-                (0, n - i)
+pub(super) type Key = (Vec<usize>, Vec<usize>, usize, usize);
+
+/// The field whose rows cross a `w` by `h` grid cornered at rim station `corner`.
+fn field(
+    disk: &DiskInput,
+    corner: usize,
+    w: usize,
+    budget: &Budget,
+) -> Result<crate::surface_field::SurfaceField, Error> {
+    let n = disk.ring.len();
+    let h = n / 2 - w;
+    let mut vertices = disk.ring.clone();
+    let boundary: BTreeSet<_> = vertices.iter().copied().collect();
+    vertices.extend(disk.vertices.difference(&boundary).copied());
+    let local: BTreeMap<_, _> = vertices.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    let polygons: Vec<Vec<_>> = disk
+        .faces
+        .iter()
+        .map(|&f| {
+            disk.source
+                .corners(f)
+                .iter()
+                .map(|&v| local[&(v as usize)])
+                .collect()
+        })
+        .collect();
+    let at = |i: usize| (corner + i) % n;
+    let lower: Vec<_> = (0..=w).map(at).collect();
+    let upper: Vec<_> = (0..=w).map(|i| at(2 * w + h - i)).collect();
+    let left: Vec<_> = (0..=h).map(|j| (at(n - j), j as f64 / h as f64)).collect();
+    let right: Vec<_> = (0..=h).map(|j| (at(w + j), j as f64 / h as f64)).collect();
+    crate::surface_field::SurfaceField::open(
+        vertices.iter().map(|&v| disk.source.point(v)).collect(),
+        &polygons,
+        &lower,
+        &upper,
+        [&left, &right],
+        &[],
+        true,
+        budget,
+    )
+}
+/// Place a fresh strip on connected 3D sections between opposite rim arcs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fit_sections(
+    disk: &DiskInput,
+    border: &[Point],
+    wanted: f64,
+    slot: i32,
+    masks: &[u8],
+    axes: &[usize],
+    relax: bool,
+    budget: &Budget,
+) -> Result<Option<(Expanded, Vec<i32>)>, Error> {
+    let n = border.len();
+    let (_, _, bends) = inset::corners(border);
+    let ranked = partitions(border, &bends, budget)?;
+    let source = RowSource::shared(disk, budget)?;
+    let eps = perimeter(border) * 1e-6;
+    let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
+    for (_, start, h) in ranked.into_iter().take(6) {
+        for (start, w, h) in [(start + h, n / 2 - h, h), (start, h, n / 2 - h)] {
+            budget.check()?;
+            let ring: Vec<_> = (0..n).map(|i| border[(start + i) % n]).collect();
+            // The arcs run opposite ways around the ring: the second is sampled from its
+            // far end (`sample(u, 2w+h, true)`), so its direction is from 2w+h to w+h.
+            let direction = crate::vector::mathutils_normalized(crate::vector::add(
+                sub(ring[w], ring[0]),
+                sub(ring[w + h], ring[2 * w + h]),
+            ));
+            let sample = |u: f64, end: usize, reverse: bool| {
+                let k = u * w as f64;
+                let i = (k.floor() as usize).min(w - 1);
+                let at = |j| {
+                    if reverse {
+                        ring[(end + n - j) % n]
+                    } else {
+                        ring[(end + j) % n]
+                    }
+                };
+                mix(at(i), at(i + 1), k - i as f64)
             };
-            uv[(corner + i) % n] = [x as f64 / w as f64, y as f64 / h as f64, 0.];
-        }
-        crate::surface_coordinates::harmonic(&mut uv, n, &polygons, Some(&physical), budget)?;
-        let mut flat = Vec::new();
-        let mut surface = Vec::new();
-        for face in &polygons {
-            let coords: Vec<_> = face.iter().map(|&v| physical[v]).collect();
-            for t in crate::tessellation::polygon_checked(&coords, &|| budget.check())? {
-                let p = t.map(|i| uv[face[i]].map(|v| v as f32));
-                if determinant(p) == 0. {
-                    continue;
+            let spec = (w, h, Vec::new(), 0);
+            let rows = ((wanted - (w * h) as f64) / n as f64).round().max(0.) as usize;
+            let count = w * h + rows * n;
+            if count > 65536 || (count as f64 - wanted).abs() > 1.5 * n as f64 {
+                continue;
+            }
+            let (_, _, _, stations, mut faces, _) = if rows == 0 {
+                crate::layout::generate(&spec, n, || budget.check())?
+            } else {
+                crate::density_plan::band::fitted(&spec, [0, 0, rows], true, false, || {
+                    budget.check()
+                })?
+            };
+            let mut profiles = HashMap::new();
+            let mut points = border.to_vec();
+            for &[u, v] in &stations[n..] {
+                let key = u.to_bits();
+                if let std::collections::hash_map::Entry::Vacant(entry) = profiles.entry(key) {
+                    let a = sample(u, 0, false);
+                    let b = sample(u, 2 * w + h, true);
+                    let across = crate::vector::mathutils_normalized(sub(b, a));
+                    let normal = sub(
+                        direction,
+                        crate::vector::scale(across, f64::from(dot(direction, across))),
+                    );
+                    let profile = transverse::profile(&source, a, b, normal, eps, budget)?;
+                    entry.insert(profile);
                 }
-                flat.push(p);
-                surface.push(t.map(|i| coords[i]));
+                let Some(profile) = &profiles[&key] else {
+                    break;
+                };
+                points.push(profile.at(v));
+            }
+            if points.len() != stations.len() {
+                continue;
+            }
+            for v in faces.iter_mut().flatten().filter(|v| **v < n) {
+                *v = (*v + start) % n;
+            }
+            let labels = vec![slot; faces.len()];
+            match verified(
+                n,
+                points,
+                faces,
+                labels,
+                masks,
+                axes,
+                relax,
+                &[],
+                source.area,
+                &source,
+                budget,
+            ) {
+                Ok((layout, labels))
+                    if crate::region_context::untangle::layout_clear(
+                        &disk.source,
+                        &disk.ring,
+                        &disk.faces,
+                        &layout.input.1,
+                        &layout.input.2,
+                        budget,
+                    )? =>
+                {
+                    if trace {
+                        eprintln!(
+                            "surface sections {w}x{h} admitted {} faces",
+                            layout.input.2.len()
+                        );
+                    }
+                    return Ok(Some((layout, labels)));
+                }
+                Ok(_) | Err(Error::Solve(..)) => (),
+                Err(error) => return Err(error),
             }
         }
-        if flat.is_empty() {
-            return Err(Error::Solve("No area between the row coordinates.", 0));
-        }
-        Self::from_triangles(flat, surface, budget)
     }
-
-    pub(super) fn from_triangles(
-        flat: Vec<[Point; 3]>,
-        surface: Vec<[Point; 3]>,
-        budget: &Budget,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            tree: TriangleDistance::new(flat.clone(), budget)?,
-            uv: flat,
-            physical: surface,
-        })
-    }
-
-    pub(super) fn place(&self, station: [f64; 2], budget: &Budget) -> Result<Point, Error> {
-        let p = [station[0] as f32, station[1] as f32, 0.];
-        let (_, indices, dist) = self.tree.nearest(p, budget)?;
-        if dist > 1e-5 {
-            return Err(Error::Solve("A row crossing missed the source.", 0));
-        }
-        let i = indices[0] / 3;
-        let [a, b, c] = self.uv[i];
-        let det = determinant([a, b, c]);
-        let u = determinant([a, p, c]) / det;
-        let t = determinant([a, b, p]) / det;
-        let [a, b, c] = self.physical[i];
-        Ok(std::array::from_fn(|k| {
-            a[k] + (b[k] - a[k]) * u + (c[k] - a[k]) * t
-        }))
-    }
-}
-
-fn determinant([a, b, c]: [Point; 3]) -> f32 {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    Ok(None)
 }
 
 /// A notch can put the two sharpest turns two edges apart. Score all four side
 /// arcs together before fixing a rectangular grid to those corners.
-fn partitions(
+pub(super) fn partitions(
     points: &[Point],
     bends: &[f32],
     budget: &Budget,
@@ -127,7 +209,9 @@ fn partitions(
             ranked.push((cost, c, w));
         }
     }
-    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    // Symmetric starts can differ only in the rounding of arc lengths.
+    ranked
+        .sort_by_key(|&(cost, start, width)| ((cost * 1e6).round_ties_even() as i64, start, width));
     Ok(ranked)
 }
 
@@ -137,7 +221,7 @@ struct GridProgress {
     inset: usize,
     mapped: usize,
     best: Option<Expanded>,
-    score: Option<f64>,
+    score: Option<(f64, f64, f64)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,17 +240,53 @@ pub(super) fn fit(
     let border: Vec<_> = disk.ring.iter().map(|&v| disk.source.point(v)).collect();
     let (corner, w, bends) = inset::corners(&border);
     let manual_core = w * (n / 2 - w);
+    let outside = crate::flow::OutsideContext::new(crate::material_source::outside(
+        &disk.source,
+        &disk.ring,
+        &disk.faces.iter().copied().collect::<Vec<_>>(),
+        budget,
+    )?);
+    let source = RowSource::shared(disk, budget)?;
+    let rank = |layout: &Expanded,
+                jump: f64,
+                physical: f64|
+     -> Result<crate::candidate_audit::Score, Error> {
+        let (flow, _) = crate::flow::rank_input(&layout.input, &outside, &|| budget.check())?;
+        let gap = layout_gap(layout, &source, budget)?;
+        let rank = crate::fill_score::Rank::measured(
+            0.,
+            factor.map(|f| f * disk.faces.len() as f64),
+            layout.input.2.len(),
+            flow.cost(Default::default()),
+            gap / (source.area / disk.faces.len() as f64).sqrt(),
+            budget,
+        )
+        .adjusted(0.5 * jump + physical);
+        let score = crate::candidate_audit::Score::ranked(rank)
+            .flow(&flow)
+            .term("jump", jump)
+            .term("area_error", physical);
+        if let Some([lo, hi]) = budget.grid_interval {
+            let ratio = layout.input.2.len() as f64 / disk.faces.len() as f64;
+            let distance = (lo - ratio).max(ratio - hi).max(0.);
+            return Ok(score
+                .term("lower", lo)
+                .term("upper", hi)
+                .term("ratio", ratio)
+                .ordered([distance, rank.cost, rank.density]));
+        }
+        Ok(score)
+    };
     if let Some(factor) = factor
         && fixed_corners.is_none()
     {
-        let target = disk.faces.len() as f64 * factor;
         let (_, c, width) = partitions(&border, &bends, budget)?[0];
         let mut pairs = vec![(corner, w)];
         if (c, width) != (corner, w) {
             pairs.push((c, width));
         }
         let mut best = None;
-        let mut error = f64::INFINITY;
+        let mut error = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
         for pair in pairs {
             match fit(
                 disk,
@@ -180,18 +300,51 @@ pub(super) fn fit(
                 budget,
             ) {
                 Ok(Some(candidate)) => {
-                    let miss = (candidate.0.input.2.len() as f64 - target).abs();
-                    if miss < error {
-                        error = miss;
-                        best = Some(candidate);
-                        if miss <= (0.01 * target).max(0.5) {
-                            break;
-                        }
+                    let score = match rank(&candidate.0, 0., 0.) {
+                        Err(Error::Timeout) => return Ok(best.or(Some(candidate))),
+                        result => result?,
+                    };
+                    let grid = candidate
+                        .0
+                        .assessed(budget, "grid partition", score, &candidate.1);
+                    let key = (grid.key()[0], grid.key()[1], grid.key()[2]);
+                    if key < error {
+                        error = key;
+                        best = Some((grid, candidate.1));
                     }
                 }
                 Err(Error::Timeout) if best.is_some() => break,
                 Err(e) => return Err(e),
                 Ok(None) => (),
+            }
+        }
+        if budget.whole_grid
+            && let Some((layout, labels)) = &best
+        {
+            let improve = || -> Result<Option<Expanded>, Error> {
+                let Some(proposal) = spread_turns(layout, &source, masks, axes, budget)? else {
+                    return Ok(None);
+                };
+                let score = rank(&proposal, 0., 0.)?;
+                let proposal = proposal.assessed(budget, "grid turn redistribution", score, labels);
+                if proposal.key() < layout.key()
+                    && crate::region_context::untangle::layout_clear(
+                        &disk.source,
+                        &disk.ring,
+                        &disk.faces,
+                        &proposal.input.1,
+                        &proposal.input.2,
+                        budget,
+                    )?
+                {
+                    return Ok(Some(proposal));
+                }
+                Ok(None)
+            };
+            match improve() {
+                Ok(Some(fit)) => return Ok(Some((fit, labels.clone()))),
+                Ok(None) | Err(Error::Timeout | Error::Solve(..)) => (),
+                Err(e) => return Err(e),
             }
         }
         return Ok(best);
@@ -209,7 +362,6 @@ pub(super) fn fit(
     if target > 65536. || w * h > 65536 {
         return Ok(None);
     }
-    let source = RowSource::shared(disk, budget)?;
     let area = source.area;
     let mut local = GridProgress::default();
     let progress = &mut local;
@@ -219,12 +371,14 @@ pub(super) fn fit(
             (layout.clone(), labels)
         })
     };
-    let offer = |progress: &mut GridProgress, layout: Expanded| -> Result<(), Error> {
+    let assess = |progress: &mut GridProgress,
+                  layout: Expanded|
+     -> Result<Option<Expanded>, Error> {
         // A density request moves the face count toward its target; a layout on the
         // other side of the source count, or level with it, is no step in that direction.
         let (made, source) = (layout.input.2.len() as f64, disk.faces.len() as f64);
         if factor.is_some() && (made - source) * (target - source) <= 0. && target != source {
-            return Ok(());
+            return Ok(None);
         }
         let points = layout
             .input
@@ -238,18 +392,28 @@ pub(super) fn fit(
             .iter()
             .map(|f| <[usize; 4]>::try_from(f.as_slice()).unwrap())
             .collect::<Vec<_>>();
-        let (_, size, shape, tail, jump) =
+        let (_, _, _, _, jump) =
             crate::density_quality::measure(&points, &faces, Some(area / target))
                 .map_err(|message| Error::Solve(message, 0))?;
-        let rating =
-            3. * size + shape + tail + 0.5 * jump + 4. * (faces.len() as f64 / target).ln().abs();
+        let physical = if factor.is_some() {
+            density_error(&layout, area / target)
+        } else {
+            0.
+        };
+        let score = rank(&layout, jump, physical)?;
+        let layout = layout.assessed(budget, "surface grid", score, &[]);
+        let rating = (layout.key()[0], layout.key()[1], layout.key()[2]);
         if trace {
             eprintln!(
-                "fill rows offer count={} score={rating:.6} peel={peel}",
+                "fill rows offer count={} score={rating:?} area_error={physical:.6} peel={peel}",
                 faces.len()
             );
         }
-        if rating < progress.score.unwrap_or(f64::INFINITY) {
+        if rating
+            < progress
+                .score
+                .unwrap_or((f64::INFINITY, f64::INFINITY, f64::INFINITY))
+        {
             let clear = crate::region_context::untangle::layout_clear(
                 &disk.source,
                 &disk.ring,
@@ -262,10 +426,35 @@ pub(super) fn fit(
                 eprintln!("fill rows count={} exterior_clear={clear}", faces.len());
             }
             if !clear {
-                return Ok(());
+                return Ok(None);
             }
             progress.score = Some(rating);
-            progress.best = Some(layout);
+            progress.best = Some(layout.clone());
+        }
+        Ok((budget.whole_grid
+            && factor.is_some()
+            && made <= 4096.
+            && physical > 1.25f64.ln()
+            && rating.0 == 0.
+            && (made - target).abs() < 0.16 * target)
+            .then_some(layout))
+    };
+    let offer = |progress: &mut GridProgress, layout: Expanded| -> Result<(), Error> {
+        if let Some(layout) = assess(progress, layout)? {
+            match balance_area(
+                disk,
+                &layout,
+                masks,
+                axes,
+                15.min(4096 / layout.input.2.len()),
+                budget,
+            ) {
+                Ok(Some(fit)) => {
+                    assess(progress, fit)?;
+                }
+                Ok(None) | Err(Error::Solve(..)) => (),
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     };
@@ -284,9 +473,9 @@ pub(super) fn fit(
             if manual_core + k * n > 65536 {
                 continue;
             }
-            match inset::build(disk, true, Some(k), masks, axes, relax, budget) {
-                Ok((layout, _)) => offer(progress, layout)?,
-                Err(Error::Solve(..)) => (),
+            let built = inset::build(disk, true, Some(k), masks, axes, relax, false, budget);
+            match built.and_then(|(layout, _)| offer(progress, layout)) {
+                Ok(()) | Err(Error::Solve(..)) => (),
                 Err(Error::Timeout) => return Ok(result(progress)),
                 Err(e) => return Err(e),
             }
@@ -301,15 +490,27 @@ pub(super) fn fit(
             w,
         );
         let map = retained(&disk.source.row_cache.grids, key, || {
-            Map::new(disk, corner, w, budget).map(Arc::new)
+            field(disk, corner, w, budget).map(Arc::new)
         })?;
         let mut specs = Vec::new();
-        specs.push(((w * h) as f64 - target, 0, 0, 0, true));
+        specs.push(((w * h) as f64 - target, 0, 0, 0, true, false));
         if factor.is_some() {
             for x in 0..=3.min(w / 2) {
                 for y in 0..=3.min(h / 2) {
                     let (cw, ch) = (w + 2 * x, h + 2 * y);
                     let first = cw * ch + n + 2 * (x + y);
+                    // Preserve regular rows near the rim by making the
+                    // transition on the last ring instead of the first.
+                    if x + y > 0 && budget.whole_grid {
+                        let late = ((target - first as f64) / n as f64)
+                            .round_ties_even()
+                            .max(1.) as usize
+                            + 1;
+                        let count = first + (late - 1) * n;
+                        if count <= 65536 {
+                            specs.push((count as f64 - target, x, y, late, true, true));
+                        }
+                    }
                     let stride = 2 * (cw + ch);
                     let near = ((target - first as f64) / stride as f64)
                         .round_ties_even()
@@ -318,7 +519,7 @@ pub(super) fn fit(
                     for k in near.saturating_sub(1).max(1)..=near + 1 {
                         let count = first + (k - 1) * stride;
                         if count <= 65536 {
-                            specs.push((count as f64 - target, x, y, k, true));
+                            specs.push((count as f64 - target, x, y, k, true, false));
                         }
                     }
                 }
@@ -338,7 +539,7 @@ pub(super) fn fit(
                             break;
                         }
                         if k > 1 {
-                            specs.push((count as f64 - target, xp, yp, k, false));
+                            specs.push((count as f64 - target, xp, yp, k, false, false));
                         }
                         if count as f64 >= target {
                             break;
@@ -359,18 +560,22 @@ pub(super) fn fit(
         });
         specs.truncate(8);
         if factor.is_some() && ((w * h) as f64) < target && !specs.iter().any(|s| s.3 == 0) {
-            specs.push(((w * h) as f64 - target, 0, 0, 0, true));
+            specs.push(((w * h) as f64 - target, 0, 0, 0, true, false));
         }
-        for (index, (_, x, y, k, uniform)) in specs.into_iter().enumerate().skip(progress.mapped) {
+        for (index, (_, x, y, k, uniform, inner)) in
+            specs.into_iter().enumerate().skip(progress.mapped)
+        {
             let spec = (w, h, Vec::new(), 0);
             let (_, _, _, uv, mut faces, _) = if k == 0 {
                 crate::layout::generate(&spec, n, || budget.check())?
             } else {
-                crate::density_plan::band::fitted(&spec, [x, y, k], uniform, || budget.check())?
+                crate::density_plan::band::fitted(&spec, [x, y, k], uniform, inner, || {
+                    budget.check()
+                })?
             };
             let mut points = border.clone();
             let stations = &uv[n..];
-            let place = |&station| map.place(station, budget);
+            let place = |&[u, v]: &[f64; 2]| map.place(u, v, budget);
             let interior = if stations.len() >= 1024 {
                 // The ordered results preserve the serial candidate's first refusal.
                 stations
@@ -460,23 +665,160 @@ pub(super) fn regular(
         .map(|&v| disk.source.point(v))
         .collect::<Vec<_>>();
     let (_, _, bends) = inset::corners(&border);
-    for (_, corner, width) in partitions(&border, &bends, budget)? {
-        if let Some((layout, _)) = fit(
-            disk,
-            &[],
-            masks,
-            axes,
-            None,
-            relax,
-            false,
-            Some((corner, width)),
-            budget,
-        )? {
-            return Ok(layout);
+    let chords = partitions(&border, &bends, budget)?;
+    let mut trials = chords.clone();
+    // On curled surfaces long sides have short chords. Prefer two strong
+    // pairs of turns to the chord estimate for this last grid sweep.
+    let half = border.len() / 2;
+    trials.sort_by(|&(_, a, w), &(_, b, h)| {
+        bends[b]
+            .min(bends[(b + h) % half])
+            .total_cmp(&bends[a].min(bends[(a + w) % half]))
+    });
+    // A sharp corner may yield a valid grid which misses the guide.
+    // Compare the arc-ranked partition before reporting that miss.
+    let source = RowSource::shared(disk, budget)?;
+    let mut tried = BTreeSet::new();
+    let mut closest = None;
+    let mut best = f64::INFINITY;
+    'orders: for order in [trials, chords] {
+        for (_, corner, width) in order {
+            if !tried.insert((corner, width)) {
+                continue;
+            }
+            let corners = Some((corner, width));
+            let layout = match fit(disk, &[], masks, axes, None, relax, false, corners, budget) {
+                Ok(Some((layout, _))) => layout,
+                Ok(None) => continue,
+                Err(Error::Timeout) if closest.is_some() => break 'orders,
+                Err(error) => return Err(error),
+            };
+            let gap = match layout_gap(&layout, &source, budget) {
+                Err(Error::Timeout) => return Ok(closest.unwrap_or(layout)),
+                result => result?,
+            };
+            let gap = gap * (layout.input.2.len() as f64 / source.area).sqrt();
+            let score = crate::candidate_audit::Score::new(
+                budget,
+                None,
+                vec![
+                    ("gap", gap),
+                    ("corner", corner as f64),
+                    ("columns", width as f64),
+                ],
+                vec![gap],
+            );
+            let layout = layout.assessed(budget, "grid surface gap", score, &[]);
+            if gap <= budget.surface_tolerance {
+                return Ok(layout);
+            }
+            if gap < best {
+                closest = Some(layout);
+                best = gap;
+            }
+            break;
         }
+    }
+    if let Some(layout) = closest {
+        return Ok(layout);
     }
     Err(Error::Solve(
         "No tested rectangular grid passed the checks on the original surface.",
         0,
     ))
+}
+
+// Distribute a sharp turn over adjacent triangles on the actual guide.
+// The derivative of the normal dot product at a corner is the opposite
+// edge crossed with the other normal's tangent component, divided by
+// twice the triangle area. Weight by that area to limit skinny-cell steps.
+fn spread_turns(
+    layout: &Expanded,
+    source: &RowSource,
+    masks: &[u8],
+    axes: &[usize],
+    budget: &Budget,
+) -> Result<Option<Expanded>, Error> {
+    use crate::vector::{add, cross, mathutils_dot, mathutils_normalized, scale, sub};
+    let (rim, points, faces) = layout.input.as_ref();
+    let mut trial = points.clone();
+    let mut maps = None;
+    let passes = 24.min(4096 / faces.len());
+    for pass in 0..=passes {
+        let mut sides = BTreeMap::new();
+        let mut moves = vec![[0.; 3]; points.len()];
+        let mut sharp = false;
+        for face in faces {
+            budget.check()?;
+            let polygon: Vec<_> = face.iter().map(|&i| trial[i]).collect();
+            for tri in crate::face_checks::triangles(&polygon) {
+                let ids = tri.map(|i| face[i]);
+                let [a, b, c] = ids.map(|i| trial[i]);
+                let normal = mathutils_normalized(cross(sub(b, a), sub(c, a)));
+                for j in 0..3 {
+                    let (u, v) = (ids[j], ids[(j + 1) % 3]);
+                    let Some((other, n)) = sides.insert((u.min(v), u.max(v)), (ids, normal)) else {
+                        continue;
+                    };
+                    let dot = mathutils_dot(n, normal);
+                    sharp |= dot <= 0.;
+                    if dot >= 0.25 {
+                        continue;
+                    }
+                    for (vertices, p, q) in [(ids, normal, n), (other, n, normal)] {
+                        let tangent = scale(sub(q, scale(p, dot)), 0.25 - dot);
+                        for (i, &v) in vertices.iter().enumerate() {
+                            let edge =
+                                sub(trial[vertices[(i + 1) % 3]], trial[vertices[(i + 2) % 3]]);
+                            moves[v] = add(moves[v], cross(edge, tangent));
+                        }
+                    }
+                }
+            }
+        }
+        if !sharp {
+            if pass == 0 {
+                return Ok(None);
+            }
+            let (result, _) = verified(
+                *rim,
+                trial,
+                faces.clone(),
+                Vec::new(),
+                masks,
+                axes,
+                false,
+                &[],
+                source.area,
+                source,
+                budget,
+            )?;
+            return Ok(Some(result.with_origins_from(layout)));
+        }
+        if pass == passes {
+            break;
+        }
+        if maps.is_none() {
+            maps = layout.reflection_maps(masks, crate::reflection::MIRROR_DISTANCE, budget)?;
+        }
+        let Some(maps) = &maps else { return Ok(None) };
+        for (i, delta) in moves.into_iter().enumerate().skip(*rim) {
+            if delta != [0.; 3] {
+                trial[i] = source
+                    .guide
+                    .nearest(add(trial[i], scale(delta, 0.12)), budget)?
+                    .0;
+            }
+        }
+        if !maps.is_empty() {
+            crate::reflection::fit_partners(&mut trial, *rim, masks, maps);
+            for map in maps.iter() {
+                for &v in &map[..*rim] {
+                    trial[v] = points[v];
+                }
+            }
+            trial[..*rim].copy_from_slice(&points[..*rim]);
+        }
+    }
+    Ok(None)
 }

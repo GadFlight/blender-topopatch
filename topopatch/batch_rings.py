@@ -2,7 +2,6 @@
 from mathutils import Vector
 from . import batch_trials as trials
 from . import geometry
-from .analysis_engine import current_engine, using_native
 
 
 def inset(points: list[Vector], normal: Vector, distance: float) -> list[Vector] | None:
@@ -35,14 +34,11 @@ def area_center(points: list[Vector]) -> Vector:
 
 
 def fan_center(points: list[Vector], normal: Vector) -> Vector:
-    if using_native():
-        engine = current_engine()
-        assert engine is not None
-        with geometry.native_call('placing the fan center', retry=True):
-            return Vector(engine.fan_center(tuple((p.x,p.y,p.z) for p in points),
-                                            (normal.x,normal.y,normal.z)))
     origin = points[0]
-    u = (points[1]-origin).normalized()
+    normal = normal.normalized()
+    helper = Vector((0, 0, 0))
+    helper[min(range(3), key=lambda i: abs(normal[i]))] = 1
+    u = helper.cross(normal).normalized()
     v = normal.cross(u)
     projected = [Vector(((p-origin).dot(u), (p-origin).dot(v), 0)) for p in points]
     extent = max(point.length for point in projected)*2

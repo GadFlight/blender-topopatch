@@ -6,12 +6,15 @@ mod allocation;
 mod area;
 mod area_fit;
 mod band_build;
-mod band_chart;
+mod band_field;
+mod band_goal;
 mod band_intersection;
 mod band_relax;
 mod border_recovery;
 mod boundary_fill;
 mod budget;
+mod candidate_archive;
+mod candidate_audit;
 mod circle_construction;
 mod circle_coordinates;
 mod circle_finish;
@@ -40,6 +43,8 @@ mod errors;
 mod explore;
 mod face_checks;
 mod face_set;
+mod fill_origins;
+mod fill_score;
 mod flow;
 mod full_search;
 mod geometric;
@@ -48,6 +53,7 @@ mod graph_context;
 mod inner;
 mod layout;
 mod local_relaxation;
+mod material_contours;
 mod material_crossings;
 mod material_layout;
 mod material_source;
@@ -85,7 +91,7 @@ mod simple_grid;
 mod source_constraints;
 mod source_reflection;
 mod splice;
-mod surface_coordinates;
+mod surface_field;
 mod surface_projector;
 mod surface_spacing;
 mod tessellation;
@@ -116,15 +122,21 @@ fn _analysis(module: &Bound<'_, PyModule>) -> PyResult<()> {
     solve_error.setattr("job_id", module.py().None())?;
     module.add("SolveError", solve_error)?;
     // Must equal `INTERFACE` in analysis_engine.py; raise both when an export changes.
-    module.add("INTERFACE", 108)?;
+    module.add("INTERFACE", 149)?;
+    module.add_function(wrap_pyfunction!(fill_origins::fill_origins, module)?)?;
     module.add_class::<digest::Digest>()?;
-    module.add_function(wrap_pyfunction!(budget::set_surface_tolerance, module)?)?;
-    module.add_function(wrap_pyfunction!(budget::set_fill_elapsed, module)?)?;
-    module.add_function(wrap_pyfunction!(face_set::free_face_set, module)?)?;
+    module.add_function(wrap_pyfunction!(candidate_audit::start_candidates, module)?)?;
     module.add_function(wrap_pyfunction!(
-        region_context::images::face_cycle_keys,
+        candidate_audit::discard_candidates,
         module
     )?)?;
+    module.add_function(wrap_pyfunction!(
+        candidate_audit::finish_candidates,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(budget::set_surface_fit, module)?)?;
+    module.add_function(wrap_pyfunction!(budget::set_fill_elapsed, module)?)?;
+    module.add_function(wrap_pyfunction!(face_set::free_face_set, module)?)?;
     module.add_class::<errors::Failure>()?;
     module.add_function(wrap_pyfunction!(errors::failure_details, module)?)?;
     module.add("MIRROR_DISTANCE", reflection::MIRROR_DISTANCE)?;
@@ -133,115 +145,21 @@ fn _analysis(module: &Bound<'_, PyModule>) -> PyResult<()> {
         "ReflectionError",
         module.py().get_type::<errors::ReflectionError>(),
     )?;
-    module.add_function(wrap_pyfunction!(screening::suspect_faces, module)?)?;
-    module.add_function(wrap_pyfunction!(face_checks::intrinsic_faces, module)?)?;
-    module.add_function(wrap_pyfunction!(coarse::expand_coarse, module)?)?;
-    module.add_function(wrap_pyfunction!(concentric::concentric_layout, module)?)?;
-    module.add_function(wrap_pyfunction!(concentric::concentric_candidate, module)?)?;
-    module.add_function(wrap_pyfunction!(screening::suspect_indexed, module)?)?;
-    module.add_function(wrap_pyfunction!(validation::candidate_possible, module)?)?;
-    module.add_function(wrap_pyfunction!(validation::quad_checks, module)?)?;
-    module.add_function(wrap_pyfunction!(validation::trial_checks, module)?)?;
-    module.add_function(wrap_pyfunction!(band_intersection::band_valid, module)?)?;
-    module.add_function(wrap_pyfunction!(goal_projection::flat_frame, module)?)?;
-    module.add_function(wrap_pyfunction!(validation::checked_faces, module)?)?;
-    module.add_function(wrap_pyfunction!(partition::boundary_partitions, module)?)?;
-    module.add_function(wrap_pyfunction!(diffusion::solve_diffusion, module)?)?;
-    module.add_function(wrap_pyfunction!(material_layout::material_reflect, module)?)?;
     module.add_function(wrap_pyfunction!(point_index::nearest_rows, module)?)?;
     module.add_function(wrap_pyfunction!(point_index::matching_faces, module)?)?;
     module.add_function(wrap_pyfunction!(
         surface_projector::attribute_samples,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(material_layout::material_domains, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        material_crossings::material_crossings,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(density_inset::density_stop, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        density_inset::density_neighborhoods,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(material_strips::material_strips, module)?)?;
-    module.add_function(wrap_pyfunction!(material_layout::material_repairs, module)?)?;
-    module.add_function(wrap_pyfunction!(material_layout::material_choices, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        material_layout::material_assemble,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        material_layout::material_diagonals,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(material_layout::material_layout, module)?)?;
-    module.add_function(wrap_pyfunction!(flow::score_candidates, module)?)?;
-    module.add_function(wrap_pyfunction!(inner::circularize, module)?)?;
-    module.add_function(wrap_pyfunction!(flow::rank_quad_candidates, module)?)?;
-    module.add_class::<explore::Neighborhood>()?;
-    module.add_class::<explore::RotationPlan>()?;
-    module.add_class::<work_queue::LayoutQueue>()?;
-    module.add_class::<mixed_positions::EarPositions>()?;
-    module.add_class::<search_boundary::SearchBoundary>()?;
-    module.add_class::<goal_projection::GoalProjection>()?;
-    module.add_class::<graph_context::GraphContext>()?;
-    module.add_class::<border_recovery::BorderRecoveries>()?;
-    module.add_function(wrap_pyfunction!(
-        search_boundary::retained_boundary,
-        module
-    )?)?;
-    module.add_class::<dome::DomeProjector>()?;
-    module.add_function(wrap_pyfunction!(clipped_grid::has_clipped_grid, module)?)?;
-    module.add_class::<work_queue::Fitted>()?;
     module.add_class::<work_queue::Expanded>()?;
-    module.add_class::<coarse_queue::CoarseQueue>()?;
-    module.add_class::<adaptive::RankedPreview>()?;
-    module.add_class::<adaptive::FullResolutionQueue>()?;
-    module.add_class::<adaptive::PreviewPortfolio>()?;
-    module.add_class::<adaptive::PreviewFits>()?;
-    module.add_class::<preview_plan::FullPlan>()?;
-    module.add_class::<preview_plan::DeferredQueue>()?;
-    module.add_class::<explore::RotationQueue>()?;
-    module.add_class::<region::Region>()?;
     module.add_class::<region_context::RegionContext>()?;
-    module.add_class::<disk_input::DiskInput>()?;
     module.add_class::<source_constraints::SourceConstraints>()?;
     module.add_class::<circle_finish::CircleFinished>()?;
-    module.add_class::<region_context::recovery::RecoverySearch>()?;
-    module.add_function(wrap_pyfunction!(reflection::retains_reflection, module)?)?;
-    module.add_function(wrap_pyfunction!(validation::repair_faces_valid, module)?)?;
-    module.add_function(wrap_pyfunction!(reflection::reflection_maps, module)?)?;
     module.add_function(wrap_pyfunction!(reflection::mesh_reflection_maps, module)?)?;
-    module.add_function(wrap_pyfunction!(physical_relax::smooth_patch, module)?)?;
-    module.add_function(wrap_pyfunction!(density_inset::inset_search, module)?)?;
-    module.add_function(wrap_pyfunction!(density_plan::minimum_quads, module)?)?;
-    module.add_function(wrap_pyfunction!(concentric::fan_center, module)?)?;
-    module.add_function(wrap_pyfunction!(concentric_grid::fixed_rings, module)?)?;
-    module.add_function(wrap_pyfunction!(concentric_grid::loops_layout, module)?)?;
-    module.add_class::<diffusion::Diffusion>()?;
-    module.add_class::<repair_topology::RepairContext>()?;
     module.add_class::<mesh_input::MeshInput>()?;
     module.add_class::<mesh_input::IndexBuffer>()?;
     module.add_class::<mesh_input::MeshBuffer>()?;
     module.add_class::<region::plan::RepairPlan>()?;
-    module.add_class::<surface_coordinates::Chart>()?;
-    module.add_class::<surface_projector::SurfaceProjector>()?;
-    module.add_class::<rim_quality::RimQueue>()?;
-    module.add_class::<density_plan::DensityPlan>()?;
-    module.add_class::<density_plan::DensityQueue>()?;
-    module.add_class::<density_inset::InsetCache>()?;
     module.add_class::<density_inset::DensityBrowser>()?;
-    module.add_function(wrap_pyfunction!(rim_quality::score_layout, module)?)?;
-    module.add_function(wrap_pyfunction!(neighborhood::adaptive_boundary, module)?)?;
-    module.add_class::<area::PolygonArea>()?;
-    module.add_class::<local_relaxation::LocalRelaxation>()?;
-    module.add_function(wrap_pyfunction!(circle_fit::circle_fit, module)?)?;
-    module.add_function(wrap_pyfunction!(tessellation::tessellate, module)?)?;
-    module.add_function(wrap_pyfunction!(mesh_input::selected_rows, module)?)?;
-    module.add_function(wrap_pyfunction!(density_quality::density_quality, module)?)?;
-    module.add_function(wrap_pyfunction!(virtual_graph::graph_prepared, module)?)?;
-    module.add_function(wrap_pyfunction!(virtual_graph::graph_with_face, module)?)?;
-    module.add_class::<orbits::Orbits>()?;
     Ok(())
 }

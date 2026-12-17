@@ -5,7 +5,6 @@ use crate::repair_topology::RepairContext;
 use crate::source_reflection::SourceReflection;
 use crate::vector::sub;
 use crate::{Point, budget::Budget, diffusion::Diffusion, errors::Error, mesh_input::MeshInput};
-use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -107,37 +106,39 @@ impl RepairPlan {
             return Err(Error::Invalid("Invalid retained repair solve").into());
         }
         let budget = Budget::start(seconds);
-        let point = |v: usize| self.mesh.point(v);
-        let mut fixed: Moves = protected
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|v| (v, point(v)))
-            .collect();
-        let mut indices: HashMap<_, _> = fixed
-            .iter()
-            .enumerate()
-            .map(|(i, (v, _))| (*v, i))
-            .collect();
-        let target_ids: Vec<_> = targets.iter().map(|&(v, _)| v).collect();
-        for (v, p) in targets {
-            if let Some(&row) = indices.get(&v) {
-                fixed[row].1 = p;
-            } else {
-                indices.insert(v, fixed.len());
-                fixed.push((v, p));
+        let mesh = &self.mesh;
+        let point = |v: usize| mesh.point(v);
+        // Concurrent searches may be waiting for Python: hold it only for Python-facing steps.
+        let (fixed, target_ids, faces) = py.detach(|| {
+            let mut fixed: Moves = protected
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|v| (v, point(v)))
+                .collect();
+            let mut indices: HashMap<_, _> = fixed
+                .iter()
+                .enumerate()
+                .map(|(i, (v, _))| (*v, i))
+                .collect();
+            let target_ids: Vec<_> = targets.iter().map(|&(v, _)| v).collect();
+            for (v, p) in targets {
+                if let Some(&row) = indices.get(&v) {
+                    fixed[row].1 = p;
+                } else {
+                    indices.insert(v, fixed.len());
+                    fixed.push((v, p));
+                }
             }
-        }
-        let excluded: HashSet<_> = excluded.into_iter().collect();
-        let faces = py.detach(|| {
             self.mesh.prepare_neighborhood(&|| budget.check())?;
             let mut faces = BTreeSet::new();
             for v in fixed.iter().map(|(v, _)| v).chain(&movable) {
                 budget.check()?;
                 faces.extend(self.mesh.vertex_face_rows(*v).iter().map(|&f| f as usize));
             }
-            Ok::<Vec<_>, Error>(faces.into_iter().collect())
+            Ok::<_, Error>((fixed, target_ids, faces.into_iter().collect::<Vec<_>>()))
         })?;
+        let excluded: HashSet<_> = excluded.into_iter().collect();
         let missing: Vec<_> = faces
             .iter()
             .copied()
@@ -170,67 +171,80 @@ impl RepairPlan {
             } else {
                 diffusion.solve(py, movable.clone(), displacements, budget.remaining())?
             };
-        let mut positions = self.region.base.clone();
-        let mut active = vec![false; positions.len()];
-        let mut pinned = active.clone();
-        let mut target_fixed = active.clone();
-        for v in target_ids {
-            target_fixed[self.region.source_rows[&v]] = true;
-        }
-        let mut export = Vec::new();
-        for (v, p) in fixed {
-            let row = self.region.source_rows[&v];
-            positions[row] = p;
-            active[row] = true;
-            pinned[row] = true;
-            export.push((v, row));
-        }
-        for (v, delta) in movable.into_iter().zip(displacement) {
-            let row = self.region.source_rows[&v];
-            let base = point(v);
-            positions[row] = std::array::from_fn(|a| base[a] + delta[a] as f32);
-            if positions[row].iter().any(|x| !x.is_finite()) {
-                return Err(Error::Invalid("A moved vertex position is not finite").into());
-            }
-            active[row] = true;
-            export.push((v, row));
-        }
-        let active_faces: Vec<_> = faces
-            .iter()
-            .filter(|f| !excluded.contains(f))
-            .map(|f| self.faces[f])
-            .collect();
-        let validation_faces = faces.iter().map(|f| self.faces[f]).collect();
-        let edges = self.region.active_edges(&active_faces);
-        if let Some(reflection) = &mut self.reflection {
-            let sources: Vec<_> = export.iter().map(|&(v, _)| v).collect();
-            reflection.register(&sources, &self.mesh, &budget)?;
-            let mapping: Vec<_> = export
-                .iter()
-                .filter_map(|&(v, row)| reflection.projection_row(v).map(|orbit| (row, orbit)))
-                .collect();
-            let boundary = reflection.boundary_rows();
-            let (_, failure) = repair::Reflection {
-                orbits: &reflection.orbits,
-                mapping: &mapping,
-                tolerance: reflection.tolerance,
-                boundary: boundary.as_deref(),
-            }
-            .project(&mut positions, &active);
-            self.projection_failure = failure.map(|(code, rows, distance)| {
-                (
-                    code,
-                    rows.into_iter()
-                        .map(|row| reflection.sources[row])
-                        .collect(),
-                    distance,
-                )
-            });
-        }
-        let worst = py.detach(|| {
-            budget.check()?;
-            Ok::<_, Error>(worst_stretch(&positions, &pinned, &edges))
-        })?;
+        let (positions, active, pinned, target_fixed, export, edges, validation_faces, worst) = py
+            .detach(|| -> PyResult<_> {
+                let mut positions = self.region.base.clone();
+                let mut active = vec![false; positions.len()];
+                let mut pinned = active.clone();
+                let mut target_fixed = active.clone();
+                for v in target_ids {
+                    target_fixed[self.region.source_rows[&v]] = true;
+                }
+                let mut export = Vec::new();
+                for (v, p) in fixed {
+                    let row = self.region.source_rows[&v];
+                    positions[row] = p;
+                    active[row] = true;
+                    pinned[row] = true;
+                    export.push((v, row));
+                }
+                for (v, delta) in movable.into_iter().zip(displacement) {
+                    let row = self.region.source_rows[&v];
+                    let base = point(v);
+                    positions[row] = std::array::from_fn(|a| base[a] + delta[a] as f32);
+                    if positions[row].iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Invalid("A moved vertex position is not finite").into());
+                    }
+                    active[row] = true;
+                    export.push((v, row));
+                }
+                let active_faces: Vec<_> = faces
+                    .iter()
+                    .filter(|f| !excluded.contains(f))
+                    .map(|f| self.faces[f])
+                    .collect();
+                let validation_faces: Vec<_> = faces.iter().map(|f| self.faces[f]).collect();
+                let edges = self.region.active_edges(&active_faces);
+                if let Some(reflection) = &mut self.reflection {
+                    let sources: Vec<_> = export.iter().map(|&(v, _)| v).collect();
+                    reflection.register(&sources, &self.mesh, &budget)?;
+                    let mapping: Vec<_> = export
+                        .iter()
+                        .filter_map(|&(v, row)| {
+                            reflection.projection_row(v).map(|orbit| (row, orbit))
+                        })
+                        .collect();
+                    let boundary = reflection.boundary_rows();
+                    let (_, failure) = repair::Reflection {
+                        orbits: &reflection.orbits,
+                        mapping: &mapping,
+                        tolerance: reflection.tolerance,
+                        boundary: boundary.as_deref(),
+                    }
+                    .project(&mut positions, &active);
+                    self.projection_failure = failure.map(|(code, rows, distance)| {
+                        (
+                            code,
+                            rows.into_iter()
+                                .map(|row| reflection.sources[row])
+                                .collect(),
+                            distance,
+                        )
+                    });
+                }
+                budget.check()?;
+                let worst = worst_stretch(&positions, &pinned, &edges);
+                Ok((
+                    positions,
+                    active,
+                    pinned,
+                    target_fixed,
+                    export,
+                    edges,
+                    validation_faces,
+                    worst,
+                ))
+            })?;
         self.trial = Some(Trial {
             positions,
             active,
@@ -397,7 +411,34 @@ impl RepairPlan {
 
 #[pymethods]
 impl RepairPlan {
-    #[new]
+    fn reflection_failure(&self) -> Option<Failure> {
+        self.projection_failure.clone()
+    }
+
+    pub(crate) fn geometry(&self) -> PyResult<Moves> {
+        let trial = self.trial_ref()?;
+        Ok(trial
+            .export
+            .iter()
+            .map(|&(source, row)| (source, trial.positions[row]))
+            .collect())
+    }
+
+    /// Why the face a failed repair left invalid fails its check
+    /// (`validation::face_damage`), when the repair recorded one.
+    fn failed_face(&self) -> PyResult<Option<String>> {
+        let Some((_, polygon, normal, area)) = &self.trial_ref()?.diagnostic else {
+            return Ok(None);
+        };
+        Ok(Some(
+            crate::validation::face_damage(polygon, *normal, *area, &|| Ok(()))?.ok_or(
+                Error::Invalid("Native repair disagreed with its diagnostic predicate"),
+            )?,
+        ))
+    }
+}
+
+impl RepairPlan {
     pub(crate) fn new(mesh: &MeshInput) -> Self {
         Self {
             mesh: MeshInput {
@@ -411,72 +452,9 @@ impl RepairPlan {
             projection_failure: None,
         }
     }
+}
 
-    fn set_reflection(
-        &mut self,
-        py: Python<'_>,
-        maps: &Bound<'_, PyAny>,
-        context: &RepairContext,
-        tolerance: f64,
-    ) -> PyResult<()> {
-        self.trial = None;
-        self.projection_failure = None;
-        if !context.belongs_to(&self.mesh) {
-            return Err(Error::Invalid("Reflection flags do not belong to the repair mesh").into());
-        }
-        let maps = crate::source_constraints::read_maps(
-            py,
-            maps,
-            &self.mesh.topology,
-            self.mesh.positions.len() / 3,
-            &Budget::start(None),
-        )?;
-        self.reflection = Some(SourceReflection::new(
-            maps,
-            context.hidden.clone(),
-            context.open_rim.clone(),
-            tolerance,
-            self.mesh.positions.len() / 3,
-        )?);
-        Ok(())
-    }
-
-    fn reflection_failure(&self) -> Option<Failure> {
-        self.projection_failure.clone()
-    }
-
-    pub(crate) fn reflection_source(&self) -> Option<usize> {
-        self.reflection
-            .as_ref()
-            .and_then(|reflection| reflection.failed)
-    }
-
-    fn set_phase_reflection(
-        &mut self,
-        py: Python<'_>,
-        maps: &Bound<'_, PyAny>,
-        context: &RepairContext,
-        tolerance: f64,
-        active: PyBuffer<u8>,
-        boundary: Vec<usize>,
-    ) -> PyResult<()> {
-        let active = crate::mesh_input::read(py, active, 1)?;
-        let count = self.mesh.positions.len() / 3;
-        if active.len() != count
-            || active.iter().any(|&v| v > 1)
-            || boundary.iter().any(|&v| v >= count)
-        {
-            return Err(Error::Invalid("Invalid phase reflection domain").into());
-        }
-        self.set_reflection(py, maps, context, tolerance)?;
-        self.reflection.as_mut().unwrap().phase = Some(crate::source_reflection::PhaseDomain {
-            active,
-            boundary: boundary.into_iter().collect(),
-            projected: HashSet::new(),
-        });
-        Ok(())
-    }
-
+impl RepairPlan {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn grow(
         &mut self,
@@ -519,83 +497,106 @@ impl RepairPlan {
         }
         let budget = Budget::start(seconds);
         budget.check()?;
-        let target_rows: HashSet<_> = targets.iter().map(|(v, _)| *v).collect();
-        if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
-            let roots: Vec<_> = target_rows.iter().copied().collect();
-            if reflection.expand(&roots, &budget)? != target_rows {
-                return Ok((0, 0., "partial_reflection", Vec::new()));
-            }
-        }
-        let protected: HashSet<_> =
+        // Concurrent searches may be waiting for Python: reflection expansion, layer
+        // growth and the movable split run detached.
+        let prepared = py.detach(|| -> PyResult<_> {
+            let target_rows: HashSet<_> = targets.iter().map(|(v, _)| *v).collect();
             if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
-                frontier = reflection.expand(&frontier, &budget)?.into_iter().collect();
-                reflection.expand(&protected, &budget)?
-            } else {
-                protected.into_iter().collect()
-            };
-        let mut vertices = target_rows.clone();
-        let mut layers = 0;
-        frontier.sort_unstable();
-        frontier.dedup();
-        for _ in 0..initial_layers {
-            frontier = py.detach(|| context.next_layer(&frontier, &vertices, &budget))?;
-            if frontier.is_empty() {
-                break;
+                let roots: Vec<_> = target_rows.iter().copied().collect();
+                if reflection.expand(&roots, &budget)? != target_rows {
+                    return Ok(None);
+                }
             }
-            vertices.extend(&frontier);
-            layers += 1;
-        }
+            let protected: HashSet<_> =
+                if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
+                    frontier = reflection.expand(&frontier, &budget)?.into_iter().collect();
+                    reflection.expand(&protected, &budget)?
+                } else {
+                    protected.into_iter().collect()
+                };
+            let mut vertices = target_rows.clone();
+            let mut layers = 0;
+            frontier.sort_unstable();
+            frontier.dedup();
+            for _ in 0..initial_layers {
+                frontier = context.next_layer(&frontier, &vertices, &budget)?;
+                if frontier.is_empty() {
+                    break;
+                }
+                vertices.extend(&frontier);
+                layers += 1;
+            }
+            Ok(Some((target_rows, protected, vertices, layers)))
+        })?;
+        let Some((target_rows, protected, mut vertices, mut layers)) = prepared else {
+            return Ok((0, 0., "partial_reflection", Vec::new()));
+        };
         let mut unchecked: Vec<_> = vertices.iter().copied().collect();
         let mut previous: Option<(f64, usize)> = None;
         let mut stalled = false;
         let mut pinned = HashSet::new();
+        enum Step {
+            Junctions(Vec<usize>),
+            Partial,
+            Ready(Vec<usize>, Vec<usize>),
+        }
         loop {
-            budget.check()?;
-            let junctions = py.detach(|| context.junction_rows(&unchecked, &budget))?;
-            if !junctions.is_empty() {
-                return Ok((layers, 0., "nonmanifold", junctions));
-            }
-            if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
-                for &v in &unchecked {
-                    if target_rows.contains(&v) {
-                        continue;
-                    }
-                    let orbit = reflection.orbit(v, &budget)?;
-                    if orbit.iter().any(|&(v, _)| !context.is_movable(v)) {
-                        pinned.extend(orbit.iter().map(|&(v, _)| v));
+            let step = py.detach(|| -> PyResult<_> {
+                budget.check()?;
+                let junctions = context.junction_rows(&unchecked, &budget)?;
+                if !junctions.is_empty() {
+                    return Ok(Step::Junctions(junctions));
+                }
+                if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
+                    for &v in &unchecked {
+                        if target_rows.contains(&v) {
+                            continue;
+                        }
+                        let orbit = reflection.orbit(v, &budget)?;
+                        if orbit.iter().any(|&(v, _)| !context.is_movable(v)) {
+                            pinned.extend(orbit.iter().map(|&(v, _)| v));
+                        }
                     }
                 }
-            }
-            unchecked.clear();
-            let mut fixed: Vec<_> = vertices
-                .iter()
-                .copied()
-                .filter(|v| protected.contains(v) || pinned.contains(v))
-                .collect();
-            fixed.sort_unstable();
-            let mut movable: Vec<_> = vertices
-                .iter()
-                .copied()
-                .filter(|v| {
-                    !protected.contains(v)
-                        && !pinned.contains(v)
-                        && !target_rows.contains(v)
-                        && context.is_movable(*v)
-                })
-                .collect();
-            movable.sort_unstable();
-            if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
-                let active: HashSet<_> = movable
+                unchecked.clear();
+                let mut fixed: Vec<_> = vertices
                     .iter()
-                    .chain(&fixed)
-                    .chain(&target_rows)
                     .copied()
+                    .filter(|v| protected.contains(v) || pinned.contains(v))
                     .collect();
-                let rows: Vec<_> = active.iter().copied().collect();
-                if reflection.expand(&rows, &budget)? != active {
-                    return Ok((layers, 0., "partial_reflection", Vec::new()));
+                fixed.sort_unstable();
+                let mut movable: Vec<_> = vertices
+                    .iter()
+                    .copied()
+                    .filter(|v| {
+                        !protected.contains(v)
+                            && !pinned.contains(v)
+                            && !target_rows.contains(v)
+                            && context.is_movable(*v)
+                    })
+                    .collect();
+                movable.sort_unstable();
+                if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
+                    let active: HashSet<_> = movable
+                        .iter()
+                        .chain(&fixed)
+                        .chain(&target_rows)
+                        .copied()
+                        .collect();
+                    let rows: Vec<_> = active.iter().copied().collect();
+                    if reflection.expand(&rows, &budget)? != active {
+                        return Ok(Step::Partial);
+                    }
                 }
-            }
+                Ok(Step::Ready(fixed, movable))
+            })?;
+            let (fixed, movable) = match step {
+                Step::Junctions(junctions) => {
+                    return Ok((layers, 0., "nonmanifold", junctions));
+                }
+                Step::Partial => return Ok((layers, 0., "partial_reflection", Vec::new())),
+                Step::Ready(fixed, movable) => (fixed, movable),
+            };
             let mut worst = self.solve(
                 py,
                 diffusion,
@@ -690,16 +691,9 @@ impl RepairPlan {
         }
     }
 
-    pub(crate) fn geometry(&self) -> PyResult<Moves> {
-        let trial = self.trial_ref()?;
-        Ok(trial
-            .export
-            .iter()
-            .map(|&(source, row)| (source, trial.positions[row]))
-            .collect())
-    }
-
-    fn diagnostic(&self) -> PyResult<Option<Diagnostic>> {
-        Ok(self.trial_ref()?.diagnostic.clone())
+    pub(crate) fn reflection_source(&self) -> Option<usize> {
+        self.reflection
+            .as_ref()
+            .and_then(|reflection| reflection.failed)
     }
 }

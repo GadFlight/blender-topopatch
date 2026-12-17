@@ -1,5 +1,7 @@
 """Smooth a crossed source patch and validate the adjoining mesh before publication."""
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from heapq import heappop, heappush
 from itertools import pairwise
 from math import sqrt
@@ -10,11 +12,24 @@ from .adaptive_topology import Patch
 from .batch_arrays import Flags,Floats,FloatVector,Integers,integer_list
 from .batch_data import MeshData
 from . import batch_boundary, batch_face_checks, batch_patch
-from .candidate_symmetry import invariant, reflection_maps
-from .geometry_core import PatchProblem, check_deadline, native_call, remaining_seconds
+from .candidate_symmetry import invariant, reflection_maps, reversed_winding
+from .geometry_core import CircleRetry, PatchProblem, check_deadline
 from .patch_intersections import triangles_clear
 from .surface import covers, surface_area, triangle_source
 from .symmetry import MIRROR_DISTANCE
+
+
+_replacement_scope: ContextVar[tuple[Integers,frozenset[int]] | None] = ContextVar(
+    'contact_replacement_scope',default=None)
+
+
+@contextmanager
+def replacing_together(data: MeshData, members: Iterable[int]) -> Generator[None]:
+    token=_replacement_scope.set((data.source.corner_vertices,frozenset(members)))
+    try:
+        yield
+    finally:
+        _replacement_scope.reset(token)
 
 
 def layout(points: np.ndarray[tuple[int,...],np.dtype[np.float32]],faces: list[tuple[int,...]]) -> Patch:
@@ -32,25 +47,38 @@ def face_indices(faces: list[tuple[int,...]]) -> tuple[Integers,Integers]:
 
 def report_crossings(data: MeshData,members: set[int] | frozenset[int],action: str,
                      deadline: float | None) -> None:
-    """Refuse with the selected faces that already intersect, when any do."""
-    native=data.native_regions(deadline)
-    if native is not None:
-        with native_call('locating intersections on the starting surface',retry=True):
-            found=set(native.crossing_vertices(sorted(members),remaining_seconds(deadline)))
-    else:
-        faces=[integer_list(data.corners(f)) for f in sorted(members)]
-        vertices=sorted({v for face in faces for v in face})
-        indices={v:i for i,v in enumerate(vertices)}
-        layout=Patch(0,tuple((p.x,p.y,p.z) for p in map(data.point,vertices)),
-                     tuple(tuple(indices[v] for v in face) for face in faces))
-        found=set[int]()
-        def record(a: int,b: int) -> None:
-            found.update(faces[a],faces[b])
-        _=triangles_clear(layout,deadline,record)
+    """Refuse with the selected faces that already intersect, when any do.
+
+    Python Code Only; the Rust helper returns the same evidence with its refusal
+    (`region_untangle.rs` `crossing_evidence`).
+    """
+    faces=[integer_list(data.corners(f)) for f in sorted(members)]
+    vertices=sorted({v for face in faces for v in face})
+    indices={v:i for i,v in enumerate(vertices)}
+    layout=Patch(0,tuple((p.x,p.y,p.z) for p in map(data.point,vertices)),
+                 tuple(tuple(indices[v] for v in face) for face in faces))
+    found=set[int]()
+    def record(a: int,b: int) -> None:
+        found.update(faces[a],faces[b])
+    _=triangles_clear(layout,deadline,record)
     if found:
-        raise PatchProblem(
-            f'{action} The starting surface already has intersecting faces. Show Problem Vertices '
-            + 'selects their corners. Enable Repair Intersections under Allowances, or use Smooth Vertices on the highlighted area.',found)
+        message=('Faces in the selected patch already intersect. Show Problem Vertices highlights '
+                 + 'their corners. Enable Repair Intersections to let Topopatch adjust the starting surface.')
+    else:
+        contacts=exterior_contacts(data,set(members),deadline)
+        if not contacts:
+            return
+        found={v for pair in contacts for face in pair for v in integer_list(data.corners(face))}
+        message=(f'Selected faces already intersect unselected faces ({len(contacts)} face pairs). '
+                 + 'Show Problem Vertices highlights the corners involved. Enable Repair Intersections '
+                 + 'to let Topopatch adjust the starting surface.')
+    raise PatchProblem(' '.join(filter(None,(action,message))),found)
+
+
+def adjacent(data: MeshData,vertex: int) -> Iterable[int]:
+    for edge in integer_list(data.vertex_edges.at(vertex)):
+        a,b = batch_boundary.ends(data,edge)
+        yield b if vertex==a else a
 
 
 def repair(data: MeshData,deadline: float | None,*,members: set[int] | None = None) -> dict[int,Vector]:
@@ -58,24 +86,18 @@ def repair(data: MeshData,deadline: float | None,*,members: set[int] | None = No
           if members is None else sorted(members))
     if not rows:
         return {}
-    native=data.native_regions(deadline)
-    if native is not None:
-        with native_call('repairing intersecting source faces',refusal=batch_boundary.native_refusal):
-            return {v:Vector(p) for v,p in native.repair_intersections(rows,remaining_seconds(deadline))}
     data.index()
     polygons=[tuple(integer_list(data.corners(f))) for f in rows]
     original=data.source.positions
-    crossed: set[int]=set()
+    corners, offsets = face_indices(polygons)
+    invalid = batch_face_checks.failures(original[corners],offsets,deadline)
+    crossed = {v for face in invalid for v in polygons[face]}
     candidates=neighbors(data,original,polygons,set(rows))
     def record(a: int,b: int) -> None:
         crossed.update(candidates[a],candidates[b])
     _=triangles_clear(layout(original,candidates),deadline,record,active_faces=len(polygons))
     if not crossed:
         return {}
-    def adjacent(v: int) -> Iterable[int]:
-        for e in integer_list(data.vertex_edges.at(v)):
-            a,b=batch_boundary.ends(data,e)
-            yield b if v==a else a
     bands: list[list[set[int]]]=[]
     anchors: dict[int,FloatVector]={}
     unseen=crossed.copy()
@@ -85,7 +107,7 @@ def repair(data: MeshData,deadline: float | None,*,members: set[int] | None = No
         group={start}
         pending=[start]
         while pending:
-            for u in adjacent(pending.pop()):
+            for u in adjacent(data,pending.pop()):
                 if u in unseen:
                     unseen.remove(u)
                     group.add(u)
@@ -95,7 +117,7 @@ def repair(data: MeshData,deadline: float | None,*,members: set[int] | None = No
         rings=[group]
         for _ in range(5):
             check_deadline(deadline,'finding the repair neighborhood')
-            expanded=rings[-1]|{u for v in rings[-1] for u in adjacent(v)}
+            expanded=rings[-1]|{u for v in rings[-1] for u in adjacent(data,v)}
             if expanded==rings[-1]:
                 break
             rings.append(expanded)
@@ -128,10 +150,15 @@ def repair(data: MeshData,deadline: float | None,*,members: set[int] | None = No
         if points is None:
             seeds = {v for rings in local for v in rings[0]}
             raise PatchProblem(
-                'Could not separate the crossing faces within five surrounding edge rings.',seeds)
+                'Topopatch could not move the affected faces into a usable shape. '
+                + 'Show Problem Vertices marks their corners.',
+                seeds)
         repairs.update(points)
         groups += 1
     if groups > 1 and not clear_repair(data,repairs,deadline):
+        fitted = fit_bands(data,bands,anchors,deadline)
+        if fitted is not None:
+            return fitted
         raise PatchProblem('The combined repair still intersects or collapses a face.',crossed)
     return repairs
 
@@ -143,11 +170,18 @@ def fit_bands(data: MeshData,bands: list[list[set[int]]],anchors: dict[int,Float
     zero=(0,)*len(bands)
     queue: list[tuple[int,tuple[int,...]]]=[(len(footprint(zero)),zero)]
     seen: set[tuple[int,...]]={zero}
+    exhausted: set[int] = set()
+    hidden_contact = None
     while queue:
         check_deadline(deadline,'repairing intersecting source faces')
         _,widths=heappop(queue)
         moving=footprint(widths)
-        batch_boundary.require_visible(data,moving)
+        try:
+            batch_boundary.require_visible(data,moving)
+        except CircleRetry as error:
+            # Widening this combination cannot remove the hidden contact.
+            hidden_contact = error
+            continue
         moving={v for v in moving
                 if all(1<=len(data.edge_faces.at(e))<=2 for e in integer_list(data.vertex_edges.at(v)))}
         if moving:
@@ -155,11 +189,25 @@ def fit_bands(data: MeshData,bands: list[list[set[int]]],anchors: dict[int,Float
             if fitted is not None:
                 return fitted
         for i,w in enumerate(widths):
+            rings = bands[i]
+            if w+1==len(rings) and i not in exhausted:
+                last = rings[w]
+                frontier = last - rings[w-1] if w else last
+                outer = last.copy()
+                for vertex in frontier:
+                    check_deadline(deadline,'finding the repair neighborhood')
+                    outer.update(adjacent(data,vertex))
+                if outer==last:
+                    exhausted.add(i)
+                else:
+                    rings.append(outer)
             if w+1<len(bands[i]):
                 expanded=widths[:i]+(w+1,)+widths[i+1:]
                 if expanded not in seen:
                     seen.add(expanded)
                     heappush(queue,(len(footprint(expanded)),expanded))
+    if hidden_contact is not None:
+        raise hidden_contact
     return None
 
 
@@ -226,6 +274,12 @@ type Contacts = dict[tuple[int,int],tuple[float,float]]
 
 def worsened(before: Contacts, after: Contacts, map_row: Callable[[int],int] | None = None) -> set[int]:
     """Generated rows that increase crossing length or overlap area on a retained face."""
+    return {inside for inside,_ in worsened_pairs(before,after,map_row)}
+
+
+def worsened_pairs(before: Contacts, after: Contacts,
+                   map_row: Callable[[int],int] | None = None) -> set[tuple[int,int]]:
+    """Crossing pairs on retained faces whose contact increased."""
     def totals(contacts: Contacts, remap: Callable[[int],int] | None) -> dict[int,tuple[float,float]]:
         result: dict[int,tuple[float,float]]={}
         for (_,outside),(length,area) in sorted(contacts.items()):
@@ -236,16 +290,11 @@ def worsened(before: Contacts, after: Contacts, map_row: Callable[[int],int] | N
     old=totals(before,map_row)
     worse={row for row,(length,area) in totals(after,None).items()
            if row not in old or length>old[row][0]*(1.+1e-5) or area>old[row][1]*(1.+1e-5)}
-    return {inside for inside,outside in after if outside in worse}
+    return {(inside,outside) for inside,outside in after if outside in worse}
 
 
 def exterior_contacts(data: MeshData,active: set[int],deadline: float | None) -> Contacts:
     """Pairs of generated and retained faces, with transverse length and coplanar area."""
-    native = data.native_regions(deadline)
-    if native is not None:
-        with native_call('checking crossings with unselected faces',refusal=batch_boundary.native_refusal):
-            return {pair:(m[0],m[1]) for pair,m in
-                    native.exterior_contacts(active,remaining_seconds(deadline)).items()}
     rows = sorted(active)
     faces = [tuple(integer_list(data.corners(f))) for f in rows]
     return {(rows[a],b):measure for (a,b),measure in
@@ -254,6 +303,9 @@ def exterior_contacts(data: MeshData,active: set[int],deadline: float | None) ->
 
 def crossed_outside(data: MeshData,points: Floats,faces: list[tuple[int,...]],replaced: set[int],
                     deadline: float | None) -> Contacts:
+    scope=_replacement_scope.get()
+    if scope is not None and scope[0] is data.source.corner_vertices:
+        replaced=replaced.union(scope[1])
     outside = neighbor_rows(data,points,faces,replaced)
     candidates = faces+[tuple(integer_list(data.corners(f))) for f in outside]
     crossed: Contacts = {}
@@ -289,8 +341,9 @@ def layout_crossings(data: MeshData,ring: tuple[int,...],members: set[int],fitte
 def join_material(data: MeshData,ring: tuple[int,...],members: set[int],fitted: Patch,
                   slots: tuple[int,...],masks: tuple[int,...],maps: tuple[tuple[int,...],...] | None,
                   deadline: float | None) -> Patch | None:
-    """Rotate a crossed same-material pair and its mirror, preserving its six outer edges."""
-    crossed = layout_crossings(data,ring,members,fitted,deadline)
+    """Repair crossed material cells together with their reflected partners."""
+    outside,inside = material_contacts(data,ring,members,fitted,deadline)
+    crossed = outside | {f for pair in inside for f in pair}
     if not crossed:
         return fitted
     if maps is None:
@@ -301,6 +354,58 @@ def join_material(data: MeshData,ring: tuple[int,...],members: set[int],fitted: 
     relaxed = relax_crossing(data,ring,members,fitted,slots,masks,mirror,crossed,deadline)
     if relaxed is not None:
         return relaxed
+    return rotate_joined_quads(data,ring,members,fitted,slots,mirror,crossed,deadline,
+                              contacts=(outside,inside))
+
+
+def material_contacts(data: MeshData,ring: tuple[int,...],members: set[int],layout: Patch,
+                      deadline: float | None) -> tuple[set[int],set[tuple[int,int]]]:
+    outside = layout_crossings(data,ring,members,layout,deadline)
+    inside: set[tuple[int,int]] = set()
+    def record(a: int,b: int) -> None:
+        inside.add((min(a,b),max(a,b)))
+    _ = triangles_clear(layout,deadline,record)
+    return outside,inside
+
+
+def rotate_joined_quads(data: MeshData,ring: tuple[int,...],members: set[int],fitted: Patch,
+                        slots: tuple[int,...],mirror: tuple[int,...] | None,
+                        crossed: set[int],deadline: float | None, *,
+                        contacts: tuple[set[int],set[tuple[int,int]]] | None=None) -> Patch | None:
+    outside,inside = material_contacts(data,ring,members,fitted,deadline) if contacts is None else contacts
+    trial = fitted
+    while outside or inside:
+        def admit(layout: Patch) -> bool:
+            nonlocal outside,inside
+            # If no old internal contact disappears and there are no exterior
+            # contacts, a rotation cannot improve this join. Check the affected
+            # pairs before rebuilding intersection data for the entire patch.
+            if not outside and inside:
+                def persists(pair: tuple[int,int]) -> bool:
+                    i,j=pair
+                    cells=layout.faces[i],layout.faces[j]
+                    if cells==(trial.faces[i],trial.faces[j]):
+                        return True
+                    return not triangles_clear(Patch(layout.boundary,layout.points,cells),deadline)
+                if all(map(persists,inside)):
+                    return False
+            a,b = material_contacts(data,ring,members,layout,deadline)
+            if len(a)+len(b)>=len(outside)+len(inside) or not a<=outside or not b<=inside:
+                return False
+            outside,inside=a,b
+            return True
+        rotated = rotate_material(trial,slots,mirror,crossed,deadline,admit)
+        if rotated is None:
+            return None
+        trial = rotated
+        crossed = outside | {f for pair in inside for f in pair}
+    return trial
+
+
+
+def rotate_material(fitted: Patch,slots: tuple[int,...],mirror: tuple[int,...] | None,
+                    crossed: set[int],deadline: float | None,admit: Callable[[Patch],bool]) -> Patch | None:
+    """Try a shared-edge rotation within the eligible faces and their reflected partners."""
     owners: dict[frozenset[int], list[int]] = {}
     keys = {frozenset(face):i for i,face in enumerate(fitted.faces)} if mirror is not None else {}
     for i,face in enumerate(fitted.faces):
@@ -315,7 +420,7 @@ def join_material(data: MeshData,ring: tuple[int,...],members: set[int],fitted: 
             if len(linked)!=2:
                 continue
             other = linked[linked[0]==i]
-            if other<=i or other not in crossed or slots[i]!=slots[other]:
+            if (other<=i and other in crossed) or slots[i]!=slots[other]:
                 continue
             for pair in batch_face_checks.quad_edge_rotations(face,fitted.faces[other],j):
                 a,b = pair[0][0],pair[0][3]
@@ -331,14 +436,14 @@ def join_material(data: MeshData,ring: tuple[int,...],members: set[int],fitted: 
                     if (p in (i,other) or q in (i,other) or slots[p]!=slots[i] or slots[q]!=slots[i]
                             or frozenset((mirror[a],mirror[b])) in owners):
                         continue
-                    reflected = tuple((mirror[f[0]],*(mirror[v] for v in reversed(f[1:])))
+                    reflected = tuple(tuple(mirror[v] for v in reversed_winding(f))
                                       for f in checked.faces)
                     test = batch_patch.checked(Patch(fitted.boundary,fitted.points,reflected),None,deadline)
                     if test is None or test.faces!=reflected:
                         continue
                     rows[p],rows[q] = reflected
                 result = Patch(fitted.boundary,fitted.points,tuple(rows))
-                if layout_clear(data,ring,members,result,deadline) and triangles_clear(result,deadline):
+                if admit(result):
                     return result
     return None
 
@@ -439,18 +544,13 @@ def clear_nearby(data: MeshData,points: Floats,faces: list[tuple[int,...]],affec
 def clear_repair(data: MeshData,moved: dict[int,Vector],deadline: float | None) -> bool:
     if not moved:
         return True
-    native=data.native_regions(deadline)
-    if native is not None:
-        with native_call('checking mirrored source repair',refusal=batch_boundary.native_refusal):
-            valid=native.valid_repair([(v,(p.x,p.y,p.z)) for v,p in moved.items()],remaining_seconds(deadline))
-    else:
-        affected=set(integer_list(data.affected(np.asarray(sorted(moved),dtype=np.int32))))
-        faces=[tuple(integer_list(data.corners(f))) for f in sorted(affected)]
-        points=data.source.positions.copy()
-        for v,p in moved.items():
-            points[v]=p.x,p.y,p.z
-        corners,offsets=face_indices(faces)
-        valid=not batch_face_checks.failures(points[corners],offsets,deadline) and clear_nearby(data,points,faces,affected,deadline)
+    affected=set(integer_list(data.affected(np.asarray(sorted(moved),dtype=np.int32))))
+    faces=[tuple(integer_list(data.corners(f))) for f in sorted(affected)]
+    points=data.source.positions.copy()
+    for v,p in moved.items():
+        points[v]=p.x,p.y,p.z
+    corners,offsets=face_indices(faces)
+    valid=not batch_face_checks.failures(points[corners],offsets,deadline) and clear_nearby(data,points,faces,affected,deadline)
     return valid
 
 

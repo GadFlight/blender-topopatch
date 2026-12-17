@@ -2,12 +2,10 @@
 //!
 //! This is a parity port of `adaptive_topology.evaluate`; keep the walk and the summation
 //! order in step with the Python reference.
-use crate::budget::{Budget, valid_seconds};
+use crate::budget::Budget;
 use crate::errors::Error;
 use crate::vector::distance;
-use pyo3::exceptions::{PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
-use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Point64;
@@ -133,8 +131,19 @@ pub(crate) struct Score {
     pub(crate) poles: usize,
     pub(crate) length_quality: f64,
     pub(crate) path_cost: f64,
+    pub(crate) cells: crate::fill_score::Cells,
 }
 impl Score {
+    pub(crate) fn cost(&self, goal: crate::fill_score::Goal) -> f64 {
+        crate::fill_score::cost(
+            self.path_cost,
+            self.considered,
+            self.exits,
+            self.poles,
+            self.cells.cost,
+        ) + goal.penalty(self.cells.triangles)
+    }
+
     fn rows(self) -> ScoreRows {
         (
             self.considered,
@@ -155,22 +164,6 @@ impl<'py> IntoPyObject<'py> for Score {
     type Error = <ScoreRows as IntoPyObject<'py>>::Error;
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         self.rows().into_pyobject(py)
-    }
-}
-
-/// The ranking entry points' budget, validated with their shared message.
-fn ranking_budget(seconds: Option<f64>) -> PyResult<Budget> {
-    if !valid_seconds(seconds) {
-        return Err(PyValueError::new_err("Invalid ranking budget"));
-    }
-    Ok(Budget::start(seconds))
-}
-
-fn ranking_error(message: Error) -> PyErr {
-    if message == Error::Timeout {
-        PyTimeoutError::new_err("Adaptive ranking calculation limit reached")
-    } else {
-        PyErr::from(message)
     }
 }
 
@@ -322,6 +315,7 @@ fn evaluate_prepared(
         losses,
     } = flows;
     Ok(Score {
+        cells: crate::fill_score::cells(points, polygons, check)?,
         considered,
         exits: left_count,
         worst_bend: turns.iter().copied().fold(0.0, f64::max),
@@ -590,7 +584,8 @@ impl Flows {
 /// A seam move changes cell conditions and turns along existing paths, but leaves
 /// the path routing fixed. Reduce contributions in the original face and port order.
 pub(crate) struct SeamScore {
-    faces: Vec<(f64, f64, f64)>,
+    faces: Vec<(f64, f64)>,
+    topology: f64,
     paths: Vec<(Vec<i64>, f64)>,
 }
 
@@ -621,9 +616,18 @@ impl SeamScore {
         let mut faces = Vec::with_capacity(g.1.len());
         for face in &g.1 {
             check()?;
-            faces.push(crate::explore::face_shape(&g.0, face));
+            faces.push(crate::fill_score::cell(&g.0, face));
         }
-        Ok(Self { faces, paths })
+        let poles = adjacency.regular.iter().filter(|v| v.is_none()).count();
+        let exits = paths.iter().filter(|(p, _)| !p.is_empty()).count();
+        let topology = crate::fill_score::cost(0., paths.len(), exits, poles, 0.)
+            + crate::fill_score::Goal::default()
+                .penalty(g.1.iter().filter(|f| f.len() == 3).count());
+        Ok(Self {
+            faces,
+            paths,
+            topology,
+        })
     }
 
     pub(crate) fn cost(
@@ -633,21 +637,19 @@ impl SeamScore {
         source: &[Point64],
         budget: &Budget,
     ) -> Result<f64, Error> {
-        let mut weighted = 0.;
-        let mut areas = 0.;
-        let mut worst = 1_f64;
+        let mut values = Vec::with_capacity(self.faces.len());
+        let mut defects = 0.;
         for (i, (face, &base)) in g.1.iter().zip(&self.faces).enumerate() {
             if i % 256 == 0 {
                 budget.check()?;
             }
-            let (condition, area, _) = if face.iter().any(|&v| g.0[v] != source[v]) {
-                crate::explore::face_shape(&g.0, face)
+            let (cell, extra) = if face.iter().any(|&v| g.0[v] != source[v]) {
+                crate::fill_score::cell(&g.0, face)
             } else {
                 base
             };
-            weighted += condition * area;
-            areas += area;
-            worst = worst.max(condition);
+            values.push(cell);
+            defects += extra;
         }
         let mut total = 0.;
         let mut peak = 0_f64;
@@ -677,11 +679,10 @@ impl SeamScore {
             total += loss;
             peak = peak.max(loss);
         }
-        Ok(layout_cost(
-            if areas > 0. { weighted / areas } else { worst },
-            worst,
-            total / self.paths.len().max(1) as f64 + 0.25 * peak,
-        ))
+        Ok(self.topology
+            + total / self.paths.len().max(1) as f64
+            + 0.25 * peak
+            + crate::fill_score::distribution(values, defects))
     }
 }
 
@@ -765,53 +766,55 @@ pub(crate) fn validate(
     check()
 }
 
-#[pyfunction]
-#[pyo3(signature = (inputs, outside, faces, ports, seconds=None))]
-pub fn score_candidates(
-    py: Python<'_>,
-    inputs: Vec<Geometry>,
-    outside: BTreeMap<i64, Point64>,
-    faces: Vec<Vec<i64>>,
-    ports: Vec<Port>,
-    seconds: Option<f64>,
-) -> PyResult<Vec<Score>> {
-    let budget = ranking_budget(seconds)?;
-    py.detach(move || {
-        let check = || budget.check();
-        validate(&inputs, &outside, &faces, &ports, &check)?;
-        let score = |p: &Geometry| evaluate(p, &outside, &faces, &ports, &check);
-        if inputs.len() <= 1 {
-            // Avoid queueing a lone ranking behind the shared pool's in-flight queue jobs.
-            inputs.iter().map(score).collect::<Result<Vec<_>, _>>()
-        } else {
-            inputs.par_iter().map(score).collect::<Result<Vec<_>, _>>()
-        }
-    })
-    .map_err(ranking_error)
-}
-
 pub(crate) type LayoutAssessment = (Score, (f64, f64, f64));
 
-pub(crate) fn layout_cost(mean_cell: f64, worst_cell: f64, path_cost: f64) -> f64 {
-    // Shape outweighs bounded flow loss; keep search and completed acceptance aligned.
-    2. * mean_cell.max(1.).ln() + 0.5 * worst_cell.max(1.).ln() + path_cost
-}
-
-pub(crate) fn unknown_rank(ports: usize) -> LayoutAssessment {
-    (
-        Score {
-            considered: ports,
-            exits: 0,
-            worst_bend: f64::INFINITY,
-            mean_bend: f64::INFINITY,
-            mean_winding: f64::INFINITY,
-            worst_winding: f64::INFINITY,
-            poles: usize::MAX,
-            length_quality: f64::INFINITY,
-            path_cost: f64::INFINITY,
-        },
-        (f64::INFINITY, f64::INFINITY, f64::INFINITY),
-    )
+/// Upper-tail turning angle along opposite edges at regular interior vertices.
+pub(crate) fn interior_turn(input: &crate::adaptive::Input) -> f64 {
+    let (boundary, points, faces) = input;
+    let mut fans = vec![Vec::new(); points.len() - boundary];
+    for face in faces {
+        for (i, &v) in face.iter().enumerate() {
+            if v >= *boundary {
+                fans[v - boundary].push((
+                    face[(i + face.len() - 1) % face.len()],
+                    face[(i + 1) % face.len()],
+                ));
+            }
+        }
+    }
+    let mut turns = Vec::new();
+    for (i, fan) in fans.iter().enumerate() {
+        let [(a, b), ..] = fan.as_slice() else {
+            continue;
+        };
+        if fan.len() != 4 {
+            continue;
+        }
+        let mut neighbors: Vec<_> = fan.iter().flat_map(|&(a, b)| [a, b]).collect();
+        neighbors.sort_unstable();
+        neighbors.dedup();
+        if neighbors.len() != 4 {
+            continue;
+        }
+        for &v in [a, b] {
+            if let Some(&w) = neighbors
+                .iter()
+                .find(|&&w| w != v && !fan.contains(&(v, w)) && !fan.contains(&(w, v)))
+            {
+                let angle = bend(
+                    points[v].map(f64::from),
+                    points[i + boundary].map(f64::from),
+                    points[w].map(f64::from),
+                );
+                turns.push((1. - angle).clamp(-1., 1.).acos());
+            }
+        }
+    }
+    turns.sort_unstable_by(f64::total_cmp);
+    turns
+        .get(9 * turns.len().saturating_sub(1) / 10)
+        .copied()
+        .unwrap_or(std::f64::consts::FRAC_PI_2)
 }
 
 pub(crate) fn rank_input(
@@ -853,16 +856,6 @@ pub(crate) fn rank_polygon_input(
     ))
 }
 
-/// Shared per-candidate ranking; callers validate owned input before scheduling it.
-pub(crate) fn rank_one(
-    p: &Geometry,
-    outside: &BTreeMap<i64, Point64>,
-    faces: &[Vec<i64>],
-    ports: &[Port],
-    check: &(impl Fn() -> Result<(), Error> + Sync),
-) -> Result<LayoutAssessment, Error> {
-    rank_prepared(p, outside, faces, ports, None, check)
-}
 fn rank_prepared(
     p: &Geometry,
     outside: &BTreeMap<i64, Point64>,
@@ -886,31 +879,6 @@ fn rank_prepared(
         evaluate_prepared(p, outside, faces, ports, seed, check)?,
         (mean, worst, sine),
     ))
-}
-
-#[pyfunction]
-#[pyo3(signature = (inputs, outside, faces, ports, seconds=None))]
-pub fn rank_quad_candidates(
-    py: Python<'_>,
-    inputs: Vec<Geometry>,
-    outside: BTreeMap<i64, Point64>,
-    faces: Vec<Vec<i64>>,
-    ports: Vec<Port>,
-    seconds: Option<f64>,
-) -> PyResult<Vec<LayoutAssessment>> {
-    let budget = ranking_budget(seconds)?;
-    py.detach(move || {
-        let check = || budget.check();
-        validate(&inputs, &outside, &faces, &ports, &check)?;
-        let rank = |p: &Geometry| rank_one(p, &outside, &faces, &ports, &check);
-        if inputs.len() <= 1 {
-            // Guided search ranks one candidate at a time while queue jobs occupy the pool.
-            inputs.iter().map(rank).collect::<Result<Vec<_>, _>>()
-        } else {
-            inputs.par_iter().map(rank).collect::<Result<Vec<_>, _>>()
-        }
-    })
-    .map_err(ranking_error)
 }
 
 #[cfg(test)]

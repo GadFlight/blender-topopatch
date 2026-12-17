@@ -108,6 +108,36 @@ fn nearest_queries_match_exhaustive_faces_and_distance_ties() {
 }
 
 #[test]
+fn nearest_breaks_exact_ties_by_coordinates_not_tree_order() {
+    let budget = Budget::start(None);
+    // Two walls equally far from the axis between them, and a flat quad split on a diagonal.
+    let walls = [
+        [[0., 1., -1.], [4., 1., -1.], [0., 1., 1.]],
+        [[0., -1., -1.], [4., -1., -1.], [0., -1., 1.]],
+    ];
+    let quad = [
+        [[0., 0., 0.], [2., 0., 0.], [2., 2., 0.]],
+        [[0., 0., 0.], [2., 2., 0.], [0., 2., 0.]],
+    ];
+    for reversed in [false, true] {
+        let order = |pair: [[Point; 3]; 2]| {
+            let mut pair = pair.to_vec();
+            if reversed {
+                pair.reverse();
+            }
+            pair
+        };
+        let tree = TriangleDistance::new(order(walls), &budget).unwrap();
+        let (hit, _, distance, tied) = tree.nearest_tied([0.5, 0., 0.], &budget).unwrap();
+        assert_eq!((hit, distance, tied.len()), ([0.5, 1., 0.], 1., 2));
+        // A point over the shared diagonal is as near both halves.
+        let tree = TriangleDistance::new(order(quad), &budget).unwrap();
+        let (hit, _, _, tied) = tree.nearest_tied([1., 1., 1.], &budget).unwrap();
+        assert_eq!((hit, tied.len()), ([1., 1., 0.], 2));
+    }
+}
+
+#[test]
 #[ignore = "opt-in production-profile nearest-surface timing"]
 fn curved_surface_queries() {
     let budget = Budget::start(None);
@@ -136,6 +166,50 @@ fn curved_surface_queries() {
         );
         black_box(result);
     }
+    // The resolved query adds the tie search to the rounded traversal.
+    let start = Instant::now();
+    let result: Vec<_> = queries
+        .iter()
+        .map(|&p| tree.nearest(black_box(p), &budget).unwrap())
+        .collect();
+    eprintln!(
+        "curved surface: nearest with tie resolution query={:?}",
+        start.elapsed()
+    );
+    black_box(result);
+}
+
+#[test]
+#[ignore = "opt-in production-profile two-sided ray timing"]
+fn curved_surface_rays() {
+    let budget = Budget::start(None);
+    let tree = TriangleDistance::new(curved_grid(256), &budget).unwrap();
+    let mut stack = Vec::new();
+    let start = Instant::now();
+    let mut checksum = 0f64;
+    for i in 0..65536 {
+        let x = (i % 256) as f32 / 255.;
+        let y = (i / 256) as f32 / 255.;
+        let origin = [x, y, 0.15 * (6. * x).sin() * (6. * y).cos() + 0.01];
+        if let Some(p) = tree
+            .tree
+            .hit(
+                &tree.source,
+                black_box(origin),
+                [0., 0., 1.],
+                1.,
+                &budget,
+                &mut stack,
+            )
+            .unwrap()
+        {
+            checksum += f64::from(p[2]);
+        }
+    }
+    eprintln!(
+        "curved surface rays: rays=65536 elapsed={:?} checksum={checksum:.9}",
+        start.elapsed()
+    );
 }
 
 #[test]

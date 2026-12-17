@@ -305,8 +305,25 @@ fn filled_boundary(
 ) -> Result<Vec<usize>, Problem> {
     let facts = ctx.facts(&chosen.faces, budget)?;
     if chosen.vertices != facts.vertices || !chosen.edges.is_subset(&facts.edges) {
+        let extra: BTreeSet<_> = chosen
+            .vertices
+            .difference(&facts.vertices)
+            .copied()
+            .chain(
+                chosen
+                    .edges
+                    .difference(&facts.edges)
+                    .flat_map(|&e| ctx.ends(e)),
+            )
+            .collect();
+        if !extra.is_empty() {
+            return Err(Problem::vertices(
+                "The selection includes edges or vertices outside the selected faces. Show Problem Vertices highlights them. Select just the faces or just the path to smooth.",
+                extra,
+            ));
+        }
         return Err(Problem::message(
-            "The selection mixes filled faces with extra paths or vertices. Select one filled patch to smooth its boundary, or select only the path you want to reshape.",
+            "Some corners of the selected faces are deselected. Select the faces again or select a path to smooth.",
         ));
     }
     if facts
@@ -332,8 +349,8 @@ fn filled_boundary(
         ));
     }
     if ctx.components(&chosen.faces, budget)?.len() != 1 {
-        return Err(Problem::message(
-            "The selected faces form separate patches. This command needs one connected area or matching copies under the enabled mesh symmetry axes.",
+        return Err(Problem::SeparatePatches(
+            "The selected faces form separate patches. This command needs one connected area or matching copies under the enabled mesh symmetry axes.".into(),
         ));
     }
     if facts.boundary.is_empty() {
@@ -341,13 +358,21 @@ fn filled_boundary(
             "The selection covers a whole closed surface, so there is no outside border for a local patch to attach to. Topopatch does not rebuild whole objects.",
         ));
     }
-    if facts.boundary.iter().any(|&e| {
-        ctx.linked(e)
-            .iter()
-            .any(|&f| ctx.flags.hidden_faces[f as usize] != 0)
-    }) {
-        return Err(Problem::message(
-            "The patch border touches hidden faces. Repairing that join could alter faces you cannot see. Reveal them with Alt+H to include them in the repair.",
+    let hidden: BTreeSet<_> = facts
+        .boundary
+        .iter()
+        .copied()
+        .filter(|&e| {
+            ctx.linked(e)
+                .iter()
+                .any(|&f| ctx.flags.hidden_faces[f as usize] != 0)
+        })
+        .flat_map(|e| ctx.ends(e))
+        .collect();
+    if !hidden.is_empty() {
+        return Err(Problem::vertices(
+            "The selected border touches hidden faces. Show Problem Vertices highlights the contact. Reveal the neighboring faces with Alt+H.",
+            hidden,
         ));
     }
     ctx.require_visible(facts.vertices.iter().copied(), budget)?;
@@ -375,7 +400,7 @@ fn filled_boundary(
     if facts.vertices.len() as isize - facts.edges.len() as isize + chosen.faces.len() as isize != 1
     {
         return Err(Problem::vertices(
-            "The selection contains an unselected inner region or extra internal connections, and Topopatch could not isolate a replacement from the surrounding mesh. Show Problem Vertices selects the patch; inspect it for duplicate faces or overlapping sheets. No geometry was changed.",
+            "The selected faces have internal connections that prevent smoothing them as one patch. Select the border edges directly, or inspect the selected faces for a handle or surfaces joined at a point.",
             facts.vertices,
         ));
     }
@@ -411,13 +436,20 @@ pub(super) fn path(ctx: &RegionContext, budget: &Budget) -> Result<(Vec<usize>, 
             isolated,
         ));
     }
-    let count = components(graph, budget)?.len();
-    if count > 1 {
-        return Err(Problem::Refused(
-            format!(
-                "The selection contains {count} separate paths or loops. Select one path or closed loop; its mirror moves automatically."
+    let mut paths = components(graph, budget)?;
+    if paths.len() > 1 {
+        paths.sort_by_key(|path| (std::cmp::Reverse(path.len()), path.first().copied()));
+        let sizes = paths
+            .iter()
+            .map(|path| path.len().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Problem::vertices(
+            &format!(
+                "The selection contains {} separate paths or loops ({sizes} vertices). Select one path or loop. Show Problem Vertices highlights the other paths.",
+                paths.len()
             ),
-            None,
+            vertices.difference(&paths[0]).copied(),
         ));
     }
     let junctions: BTreeSet<_> = graph
@@ -453,7 +485,7 @@ pub(super) fn path(ctx: &RegionContext, budget: &Budget) -> Result<(Vec<usize>, 
                 Err(Problem::Calculation(error)) => return Err(error.into()),
                 Err(_) => {
                     return Err(Problem::vertices(
-                        "The selection branches at junction vertices (Show Problem Vertices selects them), and Topopatch could not resolve one path through them. Keep only the branch you want to reshape selected.",
+                        "The selection branches, and Topopatch could not find one path through it. Show Problem Vertices highlights the junctions. Select only the path you want to smooth.",
                         junctions,
                     ));
                 }
@@ -466,16 +498,22 @@ pub(super) fn path(ctx: &RegionContext, budget: &Budget) -> Result<(Vec<usize>, 
     } else {
         chain.clone()
     };
-    if checked.iter().any(|&v| {
-        ctx.mesh
-            .topology
-            .vertex_faces()
-            .at(v)
-            .iter()
-            .any(|&f| ctx.flags.hidden_faces[f as usize] != 0)
-    }) {
-        return Err(Problem::message(
-            "Moving this path would also affect hidden faces. Reveal them with Alt+H if you want them reshaped; their hidden state was preserved.",
+    let hidden: BTreeSet<_> = checked
+        .iter()
+        .copied()
+        .filter(|&v| {
+            ctx.mesh
+                .topology
+                .vertex_faces()
+                .at(v)
+                .iter()
+                .any(|&f| ctx.flags.hidden_faces[f as usize] != 0)
+        })
+        .collect();
+    if !hidden.is_empty() {
+        return Err(Problem::vertices(
+            "Moving this path would also move corners of hidden faces. Show Problem Vertices highlights the contact. Reveal the neighboring faces with Alt+H.",
+            hidden,
         ));
     }
     ctx.require_visible(checked.iter().copied(), budget)?;
@@ -487,7 +525,7 @@ pub(super) fn path(ctx: &RegionContext, budget: &Budget) -> Result<(Vec<usize>, 
         .collect();
     if !bad.is_empty() {
         return Err(Problem::vertices(
-            "More than two faces meet along edges of this path; Show Problem Vertices selects their ends. Smoothing preserves their connections and cannot separate overlapping sheets. Use Topopatch on the surrounding faces to replace that damaged area.",
+            "More than two faces share an edge next to the path. Show Problem Vertices highlights the ends of those edges. Inspect them for stray or overlapping faces before smoothing.",
             bad,
         ));
     }
@@ -589,16 +627,20 @@ pub(super) fn stepped_regions(
                 .any(|&e| ctx.flags.hidden_edges[e as usize] != 0)
         {
             return Err(Problem::message(
-                "Hidden geometry touches the face-stepped border. Reveal it first.",
+                "Hidden geometry touches the selected path. Reveal the neighboring faces with Alt+H.",
             ));
         }
-        if ctx
+        let junctions: BTreeSet<_> = ctx
             .face_edges(f)
             .iter()
-            .any(|&e| ctx.linked(e as usize).len() > 2)
-        {
-            return Err(Problem::message(
-                "The face-stepped border touches nonmanifold geometry.",
+            .map(|&e| e as usize)
+            .filter(|&e| ctx.linked(e).len() > 2)
+            .flat_map(|e| ctx.ends(e))
+            .collect();
+        if !junctions.is_empty() {
+            return Err(Problem::vertices(
+                "More than two faces meet at an edge next to the selected path. Show Problem Vertices selects its ends.",
+                junctions,
             ));
         }
     }

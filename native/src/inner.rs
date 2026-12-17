@@ -390,10 +390,15 @@ pub(crate) fn targets(
     let mut prepared =
         py.detach(|| prepare(mesh, flags, &faces, &ring, fixed, pin_source, &budget, disk))?;
     if !prepared.movable.is_empty() {
-        let mut diffusion = crate::diffusion::Diffusion::new(mesh, prepared.tolerance)?;
-        if let Some(disk) = disk {
-            diffusion.add_neighbor_rows(prepared.movable.clone(), disk)?;
-        }
+        let (tolerance, movable) = (prepared.tolerance, &prepared.movable);
+        // Building the Laplacian needs no Python; its errors are lazy.
+        let mut diffusion = py.detach(|| -> PyResult<_> {
+            let mut diffusion = crate::diffusion::Diffusion::new(mesh, tolerance)?;
+            if let Some(disk) = disk {
+                diffusion.add_neighbor_rows(movable.clone(), disk)?;
+            }
+            Ok(diffusion)
+        })?;
         let solved = diffusion.distribute(
             py,
             prepared.movable.clone(),
@@ -407,7 +412,6 @@ pub(crate) fn targets(
     Ok((prepared.fixed, prepared.layers))
 }
 
-#[pyfunction]
 pub(crate) fn circularize(
     py: Python<'_>,
     graph: crate::virtual_graph::Graph,

@@ -3,7 +3,9 @@ from math import inf
 from collections.abc import Iterator
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from .surface_nearest import nearest_point
 from . import batch_face_checks
+from .candidate_symmetry import reversed_winding
 from .geometry_core import check_deadline
 from .symmetry import MIRROR_DISTANCE
 import numpy as np
@@ -123,7 +125,7 @@ def bridge(outer: list[Vector],inner: list[Vector],tree: BVHTree,masks: tuple[in
         middle: list[int]=[]
         for i,j in route[0]:
             p=initial[a[i]]*(1-fraction)+initial[b[j]]*fraction
-            hit=tree.find_nearest(p)[0]
+            hit=nearest_point(tree,p)[0]
             if hit is None:
                 return
             if mirror is not None and (i,j) in ((0,0),(len(a)-1,len(b)-1)):
@@ -164,5 +166,5 @@ def bridge(outer: list[Vector],inner: list[Vector],tree: BVHTree,masks: tuple[in
                             q[mirror]*=-1
                             reflected[i]=len(coords)
                             coords.append(q)
-                    faces.extend([tuple(reflected[v] for v in reversed(f)) for f in faces])
+                    faces.extend([tuple(reflected[v] for v in reversed_winding(f)) for f in faces])
                 yield coords,faces

@@ -31,7 +31,7 @@ impl fmt::Display for Error {
             Self::Timeout => "Native search deadline expired",
             Self::Cancelled => "Native queue cancelled",
             Self::Mismatch => "Reflection correspondence mismatch",
-            Self::Reflection => "The surroundings contain missing or conflicting mirror matches.",
+            Self::Reflection => "Some vertices have missing or conflicting mirror matches. Enable Ignore Symmetry to work on the selection alone.",
             Self::Solve(message, _) | Self::Invalid(message) => message,
             Self::Panicked => "Native queue worker panicked",
             Self::Disconnected => "Native queue disconnected",
@@ -62,16 +62,15 @@ type Face = (Vec<crate::Point>, crate::Point, f64);
 /// messages; the bits travel in `Failure::reasons`, so no consumer reads message text.
 pub(crate) mod reason {
     pub(crate) const RELAX_INTERSECTION: u8 = 1;
-    pub(crate) const SURFACE_MISS: u8 = 2;
-    pub(crate) const SURFACE_SPAN: u8 = 4;
     pub(crate) const SEAM_CROSSING: u8 = 8;
+    pub(crate) const SEPARATE_PATCHES: u8 = 64;
+    pub(crate) const MATERIAL_DOMAIN: u8 = 128;
     /// The message is a heading followed by each layout's own reason.
+    #[cfg(test)]
     pub(crate) const LISTS_LAYOUTS: u8 = 16;
 
-    pub(crate) const RELAX_INTERSECTS: &str = "The relaxed patch intersects itself.";
-    pub(crate) const SPANS_TOO_FAR: &str =
-        "The generated faces span too far from the selected surface at this row spacing.";
-    pub(crate) const CROSSES_SEAM: &str = "An inset face crosses a protected mirror plane.";
+    pub(crate) const RELAX_INTERSECTS: &str = "The starting faces of the patch intersect.";
+    pub(crate) const CROSSES_SEAM: &str = "A generated face crosses a protected mirror plane.";
 }
 /// What the engine knows about a failure beyond its message, carried by the exception.
 ///
@@ -93,6 +92,7 @@ pub(crate) struct Failure {
     pub(crate) projection_status: Option<(usize, usize)>,
     /// `reason` bits: this refusal's own, or of every refusal an aggregate lists.
     pub(crate) reasons: u8,
+    pub(crate) diagnostic: Option<String>,
     vertices: Option<Py<PyAny>>,
     constraint_rows: Option<Py<PyAny>>,
     projection_failure: Option<Py<PyAny>>,
@@ -100,9 +100,15 @@ pub(crate) struct Failure {
     repair_owner: Option<Py<PyAny>>,
     constraint_face: Option<Py<PyAny>>,
     pinned_face: Option<Py<PyAny>>,
-    conform_face: Option<Py<PyAny>>,
     band_steps: Option<Py<PyAny>>,
     repair_phase: Option<Py<PyAny>>,
+}
+
+/// The reason `face` fails its face check (`validation::face_damage`); a face that passes
+/// it contradicts the refusal that reported it.
+fn worded((points, normal, area): &Face, disagreement: &'static str) -> Result<String, Error> {
+    crate::validation::face_damage(points, *normal, *area, &|| Ok(()))?
+        .ok_or(Error::Invalid(disagreement))
 }
 
 fn object<'py, T: IntoPyObjectExt<'py>>(py: Python<'py>, value: T) -> PyResult<Option<Py<PyAny>>> {
@@ -127,6 +133,17 @@ impl Failure {
         self.projection_failure = object(py, failure)?;
         Ok(())
     }
+    /// Whether this refusal reports mirrored positions that disagree, as
+    /// `batch_circle_repair.failure` classifies a refusal that is not a `ReflectionError`:
+    /// a strict orbit projection mismatch, else, with no damaged constraint face, the
+    /// mismatch flag.
+    pub(crate) fn mirrored_disagreement(&self, py: Python<'_>) -> PyResult<bool> {
+        if let Some(failure) = &self.projection_failure {
+            let (code, _, _): crate::orbits::Failure = failure.extract(py)?;
+            return Ok(code == crate::orbits::STRICT_MISMATCH);
+        }
+        Ok(self.constraint_face.is_none() && self.symmetry_mismatch)
+    }
     /// An incomplete repair: layers, worst stretch, outcome, junctions and stretch limit,
     /// with the plan that owns the partial result.
     pub(crate) fn repair(
@@ -139,34 +156,37 @@ impl Failure {
         self.repair_owner = object(py, Py::new(py, owner)?)?;
         Ok(())
     }
-    /// A face the constraints damage: polygon, reference normal and reference area.
+    /// A face the constraints damage (polygon, reference normal and reference area), kept
+    /// as the reason it fails.
     pub(crate) fn constraint_face(&mut self, py: Python<'_>, face: Face) -> PyResult<()> {
-        self.constraint_face = object(py, face)?;
+        self.constraint_face = object(
+            py,
+            worded(
+                &face,
+                "Native constraint validation disagreed with its diagnostic predicate",
+            )?,
+        )?;
         Ok(())
     }
-    /// An invalid fixed face: whether it is inside the patch, then its `Face`.
+    /// An invalid fixed face: whether it is inside the patch and the reason its `Face`
+    /// fails.
     pub(crate) fn pinned_face(
         &mut self,
         py: Python<'_>,
-        face: (bool, Vec<crate::Point>, crate::Point, f64),
+        (inside, points, normal, area): (bool, Vec<crate::Point>, crate::Point, f64),
     ) -> PyResult<()> {
-        self.pinned_face = object(py, face)?;
+        let reason = worded(
+            &(points, normal, area),
+            "Native pinned-face validation disagreed with its diagnostic predicate",
+        )?;
+        self.pinned_face = object(py, (inside, reason))?;
         Ok(())
     }
-    /// A neighboring face damaged by exact mirrored-rim placement: its vertices, then its `Face`.
-    pub(crate) fn conform_face(
-        &mut self,
-        py: Python<'_>,
-        face: (Vec<usize>, Vec<crate::Point>, crate::Point, f64),
-    ) -> PyResult<()> {
-        self.conform_face = object(py, face)?;
-        Ok(())
-    }
-    /// Each attempted band relaxation step with the face that refused it, if any.
+    /// Each attempted band relaxation step with the reason of the face that refused it.
     pub(crate) fn band_steps(
         &mut self,
         py: Python<'_>,
-        steps: Vec<(f64, Option<Face>)>,
+        steps: Vec<(f64, Option<String>)>,
     ) -> PyResult<()> {
         self.band_steps = object(py, steps)?;
         Ok(())
@@ -209,6 +229,13 @@ pub(crate) fn reasons(py: Python<'_>, error: &PyErr) -> u8 {
         .ok()
         .and_then(|payload| payload.cast_into::<Failure>().ok())
         .map_or(0, |payload| payload.borrow().reasons)
+}
+
+pub(crate) fn diagnostic(py: Python<'_>, error: &PyErr) -> Option<String> {
+    failure_details(error.value(py))
+        .ok()
+        .flatten()
+        .and_then(|details| details.bind(py).borrow().diagnostic.clone())
 }
 
 /// `error` carrying `bits` beside its own reasons, for a refusal that reports others.

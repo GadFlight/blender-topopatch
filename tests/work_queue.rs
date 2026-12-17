@@ -25,12 +25,13 @@ fn mirror_seam_admission_rejects_only_faces_straddling_the_plane() {
     let rim = vec![[-1., 0., 0.], [0., -1., 0.], [1., 0., 0.], [0., 1., 0.]];
     let straddling = Expanded::mapped(4, rim.clone(), vec![vec![0, 1, 2, 3]]);
     let split = Expanded::mapped(4, rim.clone(), vec![vec![0, 1, 3], vec![1, 2, 3]]);
-    assert!(!straddling.preserves_seam(vec![0], 1e-5).unwrap());
-    assert!(split.preserves_seam(vec![0], 1e-5).unwrap());
+    let seam = |layout: &Expanded, axes: &[usize]| {
+        preserves_seam(&layout.input.1, &layout.input.2, axes, 1e-5)
+    };
+    assert!(!seam(&straddling, &[0]));
+    assert!(seam(&split, &[0]));
     // Only the listed axes are checked: nothing here straddles the Z plane.
-    assert!(straddling.preserves_seam(vec![2], 1e-5).unwrap());
-    assert!(straddling.preserves_seam(vec![3], 1e-5).is_err());
-    assert!(straddling.preserves_seam(vec![0], f64::NAN).is_err());
+    assert!(seam(&straddling, &[2]));
     // A goal carrying the rule refuses the same layout inside every search that maps through it.
     {
         let flat = || {
@@ -70,36 +71,6 @@ fn rim_reflection_extends_only_through_matching_connectivity() {
     // A layout the walk cannot judge is left to the fitted reflection test.
     assert!(crate::reflection::extends(&[1, 0, 2], 3, &[vec![0, 1, 2]]));
 }
-pub(crate) fn inject(queue: &mut LayoutQueue, result: Result<Built, Error>) -> PyResult<usize> {
-    queue.jobs.submit(move |_| result)
-}
-
-#[test]
-fn first_valid_fitting_geometry_is_selected_without_exporting_rejected_trials() {
-    Python::initialize();
-    Python::attach(|py| {
-        let points = vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
-        let faces = vec![vec![0, 1, 2, 3]];
-        let bad = vec![points[0], points[2], points[1], points[3]];
-        let fitted = Fitted::from((points.clone(), faces.clone(), vec![bad, points.clone()]));
-        let (supported, result) = fitted
-            .validated_geometry(py, [0., 0., 1.], vec![], 1e-5, None)
-            .unwrap();
-        assert!(supported);
-        assert_eq!(result, Some((points, faces)));
-        assert_eq!(
-            fitted
-                .validated_geometry(py, [0., 0., -1.], vec![], 1e-5, None)
-                .unwrap(),
-            (true, None)
-        );
-        let expired = fitted
-            .validated_geometry(py, [0., 0., 1.], vec![], 1e-5, Some(0.))
-            .unwrap_err();
-        assert!(expired.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py));
-    });
-}
-
 fn receive(queue: &LayoutQueue) -> Message {
     queue
         .jobs
@@ -108,25 +79,6 @@ fn receive(queue: &LayoutQueue) -> Message {
         .unwrap()
         .recv_timeout(Duration::from_secs(5))
         .expect("job hung")
-}
-
-#[test]
-fn rejected_batches_preserve_failed_completion_and_admission() {
-    let mut queue = LayoutQueue::new(None, 4, false, false, vec![], 1e-5).unwrap();
-    let first = queue.jobs.submit(|_| Ok((vec![], vec![], vec![]))).unwrap();
-    let failed = queue
-        .jobs
-        .submit(|_| Err(Error::Solve("injected", 0)))
-        .unwrap();
-    idle(&queue);
-    let (discarded, ready) = queue.valid_batch().unwrap();
-    assert_eq!(discarded, vec![first]);
-    assert!(ready.is_none());
-    assert_eq!(
-        queue.valid_batch().unwrap_err(),
-        (Some(failed), Error::Solve("injected", 0))
-    );
-    assert!(queue.jobs.pending.is_empty());
 }
 
 #[test]

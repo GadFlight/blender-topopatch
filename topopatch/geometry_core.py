@@ -10,7 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 from mathutils import Vector
 from .mesh_utils import RefusedInput
-from .analysis_engine import current_engine, failure_details, using_native
+from .analysis_engine import NativeFailure, current_engine, failure_details
 from .batch_geometry import ngon_triangles, triangles as indexed_triangles
 
 type Rows = np.ndarray[tuple[int, int], np.dtype[np.float64]]
@@ -22,15 +22,20 @@ class Reason(Flag):
     A refusal that reports several others carries all of theirs. The values are the
     engine's `reason` bits (native/src/errors.rs).
     """
-    RELAX_INTERSECTION = 1  # A relaxed patch intersects itself.
-    SURFACE_MISS = 2  # The density fallback leaves the selected surface.
-    SURFACE_SPAN = 4  # Generated faces span too far from the selected surface.
+    RELAX_INTERSECTION = 1  # The starting faces of the patch intersect.
     SEAM_CROSSING = 8  # A generated face crosses a protected mirror plane.
     LISTS_LAYOUTS = 16  # The message is a heading followed by each layout's own reason.
     SEAM_ADVISED = 32  # The message already names the seam remedy (set in Python only).
+    SEPARATE_PATCHES = 64  # Selecting one connected patch can resolve this refusal.
+    MATERIAL_DOMAIN = 128  # A fill failed while preserving a named material region.
 
 
 NO_REASON = Reason(0)
+
+
+def odd_density_message(count: int) -> str:
+    return (f'This density mode needs an even boundary. The border has {count} edges. '
+            + 'Use Adaptive Density with Allow Tris, or select an even boundary.')
 
 
 class CircleRetry(RefusedInput):
@@ -53,7 +58,6 @@ class CalculationLimit(RefusedInput):
     Code that does treat a timeout as one failed trial names this class explicitly.
     """
     stage: str
-    diagnostic: str = ''
     detail: str = ''
 
     def __init__(self, stage: str) -> None:
@@ -66,14 +70,25 @@ class SolveFailure(CircleRetry):
     """A numerical solve failed; search may discard this candidate without losing others."""
 
 
+class SymmetryError(CircleRetry):
+    """The complete reflected plan cannot safely satisfy the enabled symmetry settings."""
 
-def failed_solve_job(error: ValueError) -> int:
-    """Recover only typed numerical failures that identify their completed queue admission."""
-    engine = current_engine()
-    if engine is None or not isinstance(error, engine.SolveError) or error.job_id is None:
-        raise error
-    return error.job_id
 
+class SeparatePatches(CircleRetry):
+    """The selection contains independent patches that cannot run as one operation."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, reasons=Reason.SEPARATE_PATCHES)
+
+
+class SourceSymmetryError(SymmetryError):
+    """Source correspondence cannot change by requesting another density."""
+
+    vertices: tuple[int, ...]
+
+    def __init__(self, message: str, vertices: tuple[int, ...] = ()) -> None:
+        super().__init__(message)
+        self.vertices = vertices
 
 
 def native_solve_failure(error: ValueError, stage: str) -> CircleRetry:
@@ -81,7 +96,27 @@ def native_solve_failure(error: ValueError, stage: str) -> CircleRetry:
     engine = current_engine()
     if engine is None or not isinstance(error, engine.SolveError):
         raise error
-    return SolveFailure(f'{error} while {stage}')
+    return native_solve_evidence(SolveFailure(f'While {stage}, {str(error).rstrip(".")}.'),
+                                 failure_details(error))
+
+
+def native_reflection_failure(error: ValueError) -> SymmetryError:
+    """Preserve source vertex evidence when translating an engine reflection error."""
+    message = str(error) or 'The plan could not satisfy the enabled mirror symmetry.'
+    vertex = failure_details(error).source_reflection_vertex
+    return SymmetryError(message) if vertex is None else SourceSymmetryError(message, (vertex,))
+
+
+def native_solve_evidence(refused: CircleRetry, details: NativeFailure) -> CircleRetry:
+    """Retain source rows and reason flags when a caller adds context to a solve refusal."""
+    refused.reasons |= Reason(details.reasons)
+    if details.vertices is not None and not refused.vertices:
+        refused.vertices = tuple(sorted(set(details.vertices)))
+    if details.diagnostic:
+        refused.diagnostic = '\n'.join(filter(None,(refused.diagnostic,details.diagnostic)))
+    if details.constraint_rows is not None and not refused.diagnostic:
+        refused.diagnostic = f'Face vertex rows: {details.constraint_rows!r}'
+    return refused
 
 
 
@@ -123,31 +158,32 @@ def native_call(stage: str, *, failure: str | bool = False, retry: bool = False,
     """Translate the errors of the engine calls made inside the block.
 
     An engine timeout becomes `CalculationLimit(stage)`. With `handle`, every other
-    `ValueError` is passed to it, and it raises. With `failure`, every other
+    `ValueError` is passed to it, and it raises. Reflection errors become symmetry
+    refusals, with `reflection` available for caller-specific wording. With `failure`, a
     `ValueError` passes through `native_solve_failure` (a solve error becomes a
     `SolveFailure` naming `failure`, or `stage` when it is True; anything else is
-    re-raised). Otherwise an engine reflection error becomes whatever `reflection` builds
-    from it, and an engine solve error becomes `CircleRetry` with `retry`, or whatever
+    re-raised). Otherwise an engine solve error becomes `CircleRetry` with `retry`, or whatever
     `refusal` builds from it. Errors that match none of these propagate unchanged.
     """
     try:
         yield
     except TimeoutError as error:
-        raise CalculationLimit(stage) from error
+        expired = CalculationLimit(stage)
+        expired.diagnostic = failure_details(error).diagnostic or ''
+        raise expired from error
     except ValueError as error:
         if handle is not None:
             handle(error)
+        engine = current_engine()
+        if engine is not None and isinstance(error, engine.ReflectionError):
+            raise (reflection or native_reflection_failure)(error) from error
         if failure is not False:
             raise native_solve_failure(error, stage if failure is True else failure) from error
-        engine = current_engine()
-        if (engine is not None and reflection is not None
-                and isinstance(error, engine.ReflectionError)):
-            raise reflection(error) from error
         if engine is not None and isinstance(error, engine.SolveError):
             if refusal is not None:
                 raise refusal(error) from error
             if retry:
-                raise CircleRetry(str(error),reasons=Reason(failure_details(error).reasons)) from error
+                raise native_solve_evidence(CircleRetry(str(error)), failure_details(error)) from error
         raise
 
 
@@ -157,29 +193,17 @@ def remaining_seconds(deadline: float | None) -> float | None:
 
 
 def solve_diffusion(adjacent: list[list[tuple[int, float]]], diagonal: list[float],
-                    rhs: list[Vector], tolerance: float, deadline: float | None,
+                    rhs: list[Vector] | list[tuple[float, float, float]], tolerance: float,
+                        deadline: float | None,
                     stage: str) -> list[list[float]]:
     """Solve an owned numerical system; neither implementation accesses mesh elements."""
-    engine = current_engine() if using_native() else None
-    if engine is None:
-        rows = diffusion_reference(adjacent, diagonal, rhs, tolerance, deadline, stage)
-    else:
-        check_deadline(deadline, stage)
-        try:
-            rows = engine.solve_diffusion(
-                diagonal, adjacent, [tuple(v) for v in rhs], tolerance,
-                remaining_seconds(deadline))
-        except TimeoutError as error:
-            raise CalculationLimit(stage) from error
-        except ValueError as error:
-            raise native_solve_failure(error, stage) from error
-        check_deadline(deadline, stage)
-    return rows
+    return diffusion_reference(adjacent, diagonal, rhs, tolerance, deadline, stage)
 
 
 
 def diffusion_reference(adjacent: list[list[tuple[int, float]]], diagonal: list[float],
-                        rhs: list[Vector], tolerance: float, deadline: float | None,
+                        rhs: list[Vector] | list[tuple[float, float, float]], tolerance: float,
+                        deadline: float | None,
                         stage: str) -> list[list[float]]:
     """NumPy conjugate-gradient fallback with fixed neighbor accumulation order."""
     count = len(diagonal)
@@ -292,7 +316,7 @@ def polygon_failure(points: list[Vector], normal: Vector, original_area: float,
             if max(c[1], d[1]) < min(a[1], b[1]) or max(a[1], b[1]) < min(c[1], d[1]):
                 continue
             if segments_cross(a, b, c, d):
-                return FaceFailure('The current layout would fold a face across itself.', '')
+                return FaceFailure('Two edges of the same face cross or touch when viewed head-on.', '')
         active.append(i)
     area = sum(normal.dot((a - origin).cross(b - origin)) for a,
                b in zip(points, points[1:] + points[:1])) / 2
@@ -300,8 +324,8 @@ def polygon_failure(points: list[Vector], normal: Vector, original_area: float,
         return FaceFailure('The current layout would collapse a face.' if area == 0
                                    else 'The current layout would turn a face inside out.', '')
     if area < original_area * 0.02:
-        return FaceFailure('The current layout would squeeze a face almost flat.',
-                                   f'; projected area {100 * area / original_area:.3g}% of input')
+        return FaceFailure(f'The proposed face would have {100 * area / original_area:.3g}% of its '
+                           + 'original area when viewed head-on. The minimum is 2%.', '')
     return None
 
 

@@ -1,7 +1,7 @@
 //! Concentric outer rings and complete inner-grid selection over one retained graph.
 use crate::{errors::Error, graph_context::GraphContext};
 use pyo3::prelude::*;
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 fn triangle_corner(
     points: &[[f64; 3]],
@@ -37,14 +37,11 @@ pub(crate) fn select(
     normal: crate::Point,
     masks: Vec<u8>,
     tolerance: f64,
-    working_keys: Option<HashSet<i64>>,
     hints: Vec<(usize, usize)>,
-    chart: Option<crate::surface_coordinates::Chart>,
-    strength: f32,
     seconds: Option<f64>,
     seam: crate::work_queue::Seam,
     loops: Option<usize>,
-) -> PyResult<(bool, Option<crate::work_queue::Expanded>)> {
+) -> PyResult<Option<crate::work_queue::Expanded>> {
     if !crate::budget::valid_seconds(seconds)
         || ring.len() < 3
         || ring.iter().any(|&v| v >= source.graph.points.len())
@@ -99,12 +96,6 @@ pub(crate) fn select(
                 None,
             )?
         };
-        if let Some(chart) = &chart {
-            let packed: Vec<_> = points.iter().map(|p| p.map(|v| v as f32)).collect();
-            if !chart.fixed_faces_fit(&packed, &faces, strength, &budget)? {
-                return Ok(None);
-            }
-        }
         let tuples: Vec<_> = points.iter().map(|p| (p[0], p[1], p[2])).collect();
         let (graph, rows) = crate::virtual_graph::appended(
             source.graph.as_ref().clone(),
@@ -113,11 +104,9 @@ pub(crate) fn select(
             &faces,
             &budget,
         )?;
-        Ok::<_, Error>(Some((points, faces, core, circular, graph, rows)))
+        Ok::<_, Error>((points, faces, core, circular, graph, rows))
     })?;
-    let Some((points, faces, core, circular, graph, rows)) = built else {
-        return Ok((true, None));
-    };
+    let (points, faces, core, circular, graph, rows) = built;
     let core_ring: Vec<_> = core.iter().map(|&v| rows[v]).collect();
     if core.len() == 3 {
         return py
@@ -138,7 +127,7 @@ pub(crate) fn select(
                 let (_, checked) =
                     crate::validation::checked_faces_owned(&points, faces, Some(normal), &budget)?;
                 let Some(faces) = checked else {
-                    return Ok((true, None));
+                    return Ok(None);
                 };
                 if !masks.is_empty()
                     && crate::reflection::maps(
@@ -150,26 +139,16 @@ pub(crate) fn select(
                     )?
                     .is_none()
                 {
-                    return Ok((true, None));
+                    return Ok(None);
                 }
-                if let Some(chart) = chart.as_ref() {
-                    if chart
-                        .project_checked(&points, &faces, strength, &budget)?
-                        .is_none()
-                    {
-                        return Ok((true, None));
-                    }
-                } else if !seam.admits(&points, &faces) {
-                    return Ok((true, None));
+                if !seam.admits(&points, &faces) {
+                    return Ok(None);
                 }
-                Ok::<_, Error>((
-                    true,
-                    Some(crate::work_queue::Expanded::mapped(
-                        ring.len(),
-                        points,
-                        faces,
-                    )),
-                ))
+                Ok::<_, Error>(Some(crate::work_queue::Expanded::mapped(
+                    ring.len(),
+                    points,
+                    faces,
+                )))
             })
             .map_err(Into::into);
     }
@@ -220,10 +199,7 @@ pub(crate) fn select(
     let mut queue = ranking.as_ref().unwrap_or(&graph).rim_queue(
         py,
         rank_ring.clone(),
-        working_keys,
         hints,
-        chart,
-        strength,
         budget.remaining(),
         false,
     )?;
@@ -236,7 +212,7 @@ pub(crate) fn select(
         order,
         prefix,
     }));
-    let (supported, candidate) = if circular {
+    let candidate = if circular {
         queue.select_circle(
             py,
             &graph.graph,
@@ -254,7 +230,7 @@ pub(crate) fn select(
                 budget.remaining(),
             )
         })?;
-        let (supported, chosen) = queue.best_grid(
+        let chosen = queue.best_grid(
             py,
             normal,
             masks.clone(),
@@ -266,37 +242,32 @@ pub(crate) fn select(
                 chords,
             )),
         )?;
-        (supported, chosen.map(|(candidate, _, _, _)| candidate))
+        chosen.map(|(candidate, _, _, _)| candidate)
     };
-    let candidate = py.detach(|| -> Result<_, Error> {
+    py.detach(|| -> Result<_, Error> {
         let Some(candidate) = candidate else {
             return Ok(None);
         };
-        if !masks.is_empty() {
-            let points: Vec<_> = candidate.input.1.iter().map(|p| p.map(f64::from)).collect();
-            if crate::reflection::maps(
-                &points,
-                &candidate.input.2,
-                &masks,
-                tolerance,
-                budget.remaining(),
-            )?
-            .is_none()
-            {
-                return Ok(None);
-            }
+        let mut points = candidate.input.1.clone();
+        if !crate::reflection::fit_disk(
+            candidate.input.0,
+            &mut points,
+            &candidate.input.2,
+            &masks,
+            tolerance,
+            &budget,
+        )? {
+            return Ok(None);
         }
         let (_, faces) = crate::validation::checked_faces_owned(
-            &candidate.input.1,
+            &points,
             candidate.input.2.clone(),
             Some(normal),
             &budget,
         )?;
-        Ok(faces.map(|faces| {
-            crate::work_queue::Expanded::mapped(ring.len(), candidate.input.1.clone(), faces)
-        }))
-    })?;
-    Ok((supported, candidate))
+        Ok(faces.map(|faces| crate::work_queue::Expanded::mapped(ring.len(), points, faces)))
+    })
+    .map_err(Into::into)
 }
 
 /// `loops` rings of quads stepping from the rim toward `center`, as float32 vector
@@ -335,75 +306,6 @@ fn rings(
     (points, faces, Vec::new())
 }
 
-/// Build only the fixed rings for a grid core that needs its own ranked search.
-#[pyfunction]
-pub(crate) fn fixed_rings(
-    ring: Vec<crate::Point>,
-    normal: crate::Point,
-    loops: usize,
-    mixed: bool,
-    depth: f64,
-    seconds: Option<f64>,
-) -> PyResult<(crate::work_queue::Expanded, Vec<usize>)> {
-    let n = ring.len();
-    if n < 3
-        || loops.saturating_add(1).saturating_mul(n) > 65536
-        || !depth.is_finite()
-        || !crate::budget::valid_seconds(seconds)
-    {
-        return Err(Error::Invalid("Invalid fixed rings").into());
-    }
-    let budget = crate::budget::Budget::start(seconds);
-    budget.check()?;
-    let center = crate::concentric::visible_center(&ring, normal)?;
-    let (points, faces, core) = rings(&ring, center, loops, mixed, depth);
-    budget.check()?;
-    Ok((crate::work_queue::Expanded::mapped(n, points, faces), core))
-}
-
-/// The first admitted fill with exactly `loops` quad rings, trying shallower rings in turn.
-///
-/// With `mixed`, each ring depth is tried with the rectangular grids in `pairs` (rim
-/// start and width, best first) on its innermost ring; otherwise the rings close on a
-/// fan. A fill is admitted when it keeps the mirror symmetry, passes the finished-patch
-/// checks and maps onto the chart, or without a chart keeps its faces off the seam planes.
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature=(ring,normal,loops,mixed,queue,reference,masks,tolerance,chart,strength,seam_axes,seconds,goal=None))]
-pub(crate) fn loops_layout(
-    py: Python<'_>,
-    ring: Vec<crate::Point>,
-    normal: crate::Point,
-    loops: usize,
-    mixed: bool,
-    mut queue: Option<PyRefMut<'_, crate::rim_quality::RimQueue>>,
-    reference: Option<usize>,
-    masks: Vec<u8>,
-    tolerance: f64,
-    chart: Option<&crate::surface_coordinates::Chart>,
-    strength: f32,
-    seam_axes: Vec<usize>,
-    seconds: Option<f64>,
-    goal: Option<&crate::goal_projection::GoalProjection>,
-) -> PyResult<Option<crate::work_queue::Expanded>> {
-    loops_owned(
-        py,
-        ring,
-        normal,
-        loops,
-        mixed,
-        queue.as_deref_mut(),
-        reference,
-        masks,
-        tolerance,
-        chart,
-        strength,
-        seam_axes,
-        seconds,
-        goal,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn loops_owned(
     py: Python<'_>,
@@ -415,8 +317,6 @@ pub(crate) fn loops_owned(
     reference: Option<usize>,
     masks: Vec<u8>,
     tolerance: f64,
-    chart: Option<&crate::surface_coordinates::Chart>,
-    strength: f32,
     seam_axes: Vec<usize>,
     seconds: Option<f64>,
     goal: Option<&crate::goal_projection::GoalProjection>,
@@ -428,7 +328,6 @@ pub(crate) fn loops_owned(
         || mixed && !n.is_multiple_of(2)
         || loops.saturating_add(1).saturating_mul(n) > 65536
         || ring.iter().flatten().chain(&normal).any(|v| !v.is_finite())
-        || !strength.is_finite()
         || !tolerance.is_finite()
         || tolerance < 0.
         || masks.iter().any(|&m| !(1..=7).contains(&m))
@@ -467,13 +366,7 @@ pub(crate) fn loops_owned(
         if !symmetric(&points, &faces)? {
             return Ok(None);
         }
-        let fits = match chart {
-            Some(chart) => chart
-                .project_checked(&points, &faces, strength, &budget)?
-                .is_some(),
-            None => seam.admits(&points, &faces),
-        };
-        if !fits {
+        if !seam.admits(&points, &faces) {
             return Ok(None);
         }
         let candidate = crate::work_queue::Expanded::mapped(n, points, faces);
@@ -533,4 +426,29 @@ pub(crate) fn loops_owned(
         Ok(None)
     })
     .map_err(|error: Error| error.into())
+}
+
+/// Build only the fixed rings for a grid core that needs its own ranked search.
+pub(crate) fn fixed_rings(
+    ring: Vec<crate::Point>,
+    normal: crate::Point,
+    loops: usize,
+    mixed: bool,
+    depth: f64,
+    seconds: Option<f64>,
+) -> PyResult<(crate::work_queue::Expanded, Vec<usize>)> {
+    let n = ring.len();
+    if n < 3
+        || loops.saturating_add(1).saturating_mul(n) > 65536
+        || !depth.is_finite()
+        || !crate::budget::valid_seconds(seconds)
+    {
+        return Err(Error::Invalid("Invalid fixed rings").into());
+    }
+    let budget = crate::budget::Budget::start(seconds);
+    budget.check()?;
+    let center = crate::concentric::visible_center(&ring, normal)?;
+    let (points, faces, core) = rings(&ring, center, loops, mixed, depth);
+    budget.check()?;
+    Ok((crate::work_queue::Expanded::mapped(n, points, faces), core))
 }

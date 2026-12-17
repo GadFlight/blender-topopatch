@@ -10,38 +10,102 @@ use crate::{
     work_queue::Expanded,
 };
 use pyo3::prelude::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+#[path = "band_pave.rs"]
+mod band_pave;
+
+#[path = "band_sectors.rs"]
+mod band_sectors;
 
 #[cfg(test)]
 #[path = "band_rows.rs"]
 mod band_rows;
 
-#[pyclass(frozen)]
+#[derive(Default)]
+struct Rejections {
+    counts: BTreeMap<String, usize>,
+    reasons: u8,
+}
+
+impl Rejections {
+    fn record(&mut self, message: &str, reasons: u8) {
+        *self.counts.entry(message.to_owned()).or_default() += 1;
+        self.reasons |= reasons;
+    }
+
+    fn python(&mut self, py: Python<'_>, error: &PyErr) -> PyResult<()> {
+        self.record(
+            error.value(py).str()?.to_str()?,
+            crate::errors::reasons(py, error),
+        );
+        Ok(())
+    }
+
+    fn details(&self) -> Option<String> {
+        if self.counts.is_empty() {
+            return None;
+        }
+        let mut lines = vec!["Rejected band layouts".to_owned()];
+        lines.extend(self.counts.iter().map(|(reason, count)| {
+            format!(
+                "{} ({count} {}).",
+                reason.trim_end_matches('.'),
+                if *count == 1 { "trial" } else { "trials" }
+            )
+        }));
+        Some(lines.join("\n"))
+    }
+}
+
+fn band_attempts(rings: &[Vec<usize>], tried_rows: &BTreeSet<usize>) -> String {
+    let sizes = rings
+        .iter()
+        .map(|r| r.len().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut text = format!("{} fixed borders ({sizes} edges).", rings.len());
+    if let Some((low, high)) = tried_rows.first().zip(tried_rows.last()) {
+        if low == high {
+            text.push_str(&format!(" Tried {low} rows."));
+        } else {
+            text.push_str(&format!(
+                " Tried {} row counts from {low} to {high}.",
+                tried_rows.len()
+            ));
+        }
+    }
+    text
+}
+
+pub(crate) fn sector_rims(rings: &[Vec<usize>]) -> bool {
+    matches!(rings,[a,b] if a.len().max(b.len()) > 3*a.len().min(b.len()))
+}
+
+/// A planned band layout, the source footprint it replaces, whether its search was cut
+/// short, and the row count it fitted when rows were requested.
 pub(crate) struct BandPlan {
     pub(crate) layout: Expanded,
     pub(crate) record: crate::circle_finish::SourceRecord,
-    #[pyo3(get)]
     pub(crate) limited: bool,
-}
-#[pymethods]
-impl BandPlan {
-    fn layout(&self) -> Expanded {
-        self.layout.clone()
-    }
-    fn source_record(&self) -> crate::circle_finish::SourceRecord {
-        self.record.clone()
-    }
+    pub(crate) fitted_rows: Option<usize>,
 }
 struct Band<'a> {
     source: &'a MeshInput,
     rim: &'a [usize],
     faces: Vec<usize>,
     rows: usize,
+    sizes: Vec<usize>,
     forward: bool,
     winding: Vec<(usize, usize)>,
     masks: Vec<u8>,
+    seam: crate::work_queue::Seam,
+    exact_rows: bool,
+    collars: usize,
+    pave_target: Option<f64>,
     tangents: Vec<Point>,
-    charts: HashMap<(Vec<usize>, Vec<usize>), crate::band_chart::Chart>,
+    fields: HashMap<(Vec<usize>, Vec<usize>, bool), crate::surface_field::SurfaceField>,
+    paving: Option<band_pave::Surface>,
 }
 /// The two other ways to divide a six-edge boundary into two quads.
 pub(crate) fn quad_edge_rotations(
@@ -49,6 +113,14 @@ pub(crate) fn quad_edge_rotations(
     other: &[usize],
     j: usize,
 ) -> Option<[[Vec<usize>; 2]; 2]> {
+    let ring = quad_pair_rim(face, other, j)?;
+    Some([1, 2].map(|r| {
+        let v = |n: usize| ring[(r + n) % 6];
+        [vec![v(0), v(1), v(2), v(3)], vec![v(3), v(4), v(5), v(0)]]
+    }))
+}
+
+pub(crate) fn quad_pair_rim(face: &[usize], other: &[usize], j: usize) -> Option<[usize; 6]> {
     if face.len() != 4 || other.len() != 4 {
         return None;
     }
@@ -65,10 +137,7 @@ pub(crate) fn quad_edge_rotations(
     if ring.iter().collect::<BTreeSet<_>>().len() != 6 {
         return None;
     }
-    Some([1, 2].map(|r| {
-        let v = |n: usize| ring[(r + n) % 6];
-        [vec![v(0), v(1), v(2), v(3)], vec![v(3), v(4), v(5), v(0)]]
-    }))
+    Some(ring)
 }
 
 /// Replace the shared edge of two quads while preserving their six outer edges.
@@ -352,21 +421,14 @@ pub(crate) fn sector_layout(
                 ));
             }
             let span = (3 + span_extra.unwrap_or(0)).min(wide);
-            edits.push((
-                (step + phase + sector) % height,
-                sign,
-                (phase + sector) % (wide - span + 1),
-                span,
-            ));
-        }
-        // The phase can wrap a later step onto an earlier row, where the wide side is
-        // narrower than that step assumed. Keep each run inside the row it lands on.
-        let mut order: Vec<_> = (0..edits.len()).collect();
-        order.sort_by_key(|&e| edits[e].0);
-        for (position, e) in order.into_iter().enumerate() {
-            let wide = wider(position);
-            edits[e].3 = edits[e].3.min(wide);
-            edits[e].2 = edits[e].2.min(wide - edits[e].3);
+            // Space count changes across the band and center each transition in its sector.
+            let row = (2 * step + 1) * height / (2 * delta);
+            let start = if phase == 0 {
+                (wide - span) / 2
+            } else {
+                (phase + sector) % (wide - span + 1)
+            };
+            edits.push((row, sign, start, span));
         }
         let layout = template(width, height, edits, budget)?;
         let mut ids = Vec::with_capacity(layout.3.len());
@@ -438,7 +500,7 @@ impl Band<'_> {
         first: &[usize],
         second: &[usize],
         phase: usize,
-        chart: Option<&crate::band_chart::Chart>,
+        field: Option<&crate::surface_field::SurfaceField>,
         budget: &Budget,
     ) -> Result<Expanded, Error> {
         let a = first.len();
@@ -455,8 +517,8 @@ impl Band<'_> {
                 second[((hi * b as f64).round() as usize) % b]
             } else {
                 let id = points.len();
-                points.push(if let Some(c) = chart {
-                    c.sample((1. - v) * lo + v * hi, v, budget)?
+                points.push(if let Some(field) = field {
+                    field.place((1. - v) * lo + v * hi, v, budget)?
                 } else {
                     self.bridge(boundary, first, second, lo, hi, v)
                 });
@@ -479,15 +541,16 @@ impl Band<'_> {
             .collect();
         Ok(Expanded::mapped(boundary.len(), points, faces))
     }
+    #[allow(clippy::too_many_arguments)]
     fn construct_reflected(
         &mut self,
-        py: Python<'_>,
         boundary: &[Point],
         sides: &ReflectedSides,
         phase: usize,
+        smooth: bool,
         tree: Option<&TriangleDistance>,
         budget: &Budget,
-    ) -> PyResult<(Expanded, Vec<usize>)> {
+    ) -> Result<(Expanded, Vec<usize>), Error> {
         let axis = sides.axis;
         let lower = &sides.lower;
         let upper = &sides.upper;
@@ -497,21 +560,21 @@ impl Band<'_> {
         // have opposite parity. This adds a seam segment without splitting a rim.
         let end = rim_end + width.abs_diff(rim_end) % 2;
         let (uv, faces, height) = sectors(width, end, self.rows, phase, false, budget)?;
-        let key = (lower.clone(), upper.clone());
-        if !self.faces.is_empty() && !self.charts.contains_key(&key) {
-            let chart = crate::band_chart::prepare(
+        let key = (lower.clone(), upper.clone(), false);
+        if !self.faces.is_empty() && !self.fields.contains_key(&key) {
+            let field = crate::band_field::prepare(
                 self.source,
-                py,
                 &self.faces,
                 lower,
                 upper,
                 self.rim,
                 Some(axis),
+                false,
                 budget,
             )?;
-            self.charts.insert(key.clone(), chart);
+            self.fields.insert(key.clone(), field);
         }
-        let chart = self.charts.get(&key);
+        let field = self.fields.get(&key);
         let mut points = boundary.to_vec();
         let mut indices = Vec::new();
         let mut folded_corner = None;
@@ -534,8 +597,8 @@ impl Band<'_> {
             } else if v == 1. {
                 upper[(u * rim_end as f64).round_ties_even() as usize]
             } else {
-                let mut p = if let Some(chart) = chart {
-                    chart.sample(u, v, budget)?
+                let mut p = if let Some(field) = field {
+                    field.place(u, v, budget)?
                 } else {
                     let arc_point = |rows: &[usize]| {
                         let t = u * (rows.len() - 1) as f64;
@@ -595,7 +658,10 @@ impl Band<'_> {
                 if distance(expected, boundary[partner])
                     > crate::reflection::MIRROR_DISTANCE.powi(2)
                 {
-                    return Err(Error::Solve("The two sides of a fixed border have different vertex spacing across the mirror plane.", 0).into());
+                    return Err(Error::Solve(
+                        "The two sides of a fixed border have different vertex spacing across the mirror plane.",
+                        0,
+                    ));
                 }
                 mirrored.insert(v, partner);
             }
@@ -628,8 +694,7 @@ impl Band<'_> {
                 return Err(Error::Solve(
                     "The parity transition does not reach the rim endpoint.",
                     0,
-                )
-                .into());
+                ));
             };
             let (a, b) = (q[k], q[k + 1]);
             let (j, t) = half
@@ -651,7 +716,7 @@ impl Band<'_> {
             half[i] = hex[..4].to_vec();
             half[j] = vec![hex[0], hex[3], hex[4], hex[5]];
         }
-        if folded_corner.is_some() {
+        if folded_corner.is_some() && smooth {
             let mut neighbors = vec![BTreeSet::new(); points.len()];
             for f in &half {
                 for (&a, &b) in f.iter().zip(f.iter().cycle().skip(1)) {
@@ -684,10 +749,11 @@ impl Band<'_> {
             }
         }
         let mut faces = half.clone();
-        faces.extend(
-            half.iter()
-                .map(|f| f.iter().rev().map(|v| mirrored[v]).collect()),
-        );
+        faces.extend(half.iter().map(|f| {
+            crate::reflection::reversed_winding(f)
+                .map(|v| mirrored[v])
+                .collect()
+        }));
         let mapping = (0..points.len()).map(|v| mirrored[&v]).collect();
         Ok((Expanded::mapped(boundary.len(), points, faces), mapping))
     }
@@ -775,7 +841,16 @@ impl Band<'_> {
                 .any(|starts| starts.len() == 2 && starts[0] == starts[1])
         {
             return Err(Error::Solve(
-                "The band bridge could not preserve consistent face winding at both fixed borders.",
+                "The proposed band could not join every edge with a consistent face orientation.",
+                0,
+            ));
+        }
+        if self.sizes.len() > 2
+            && (edges.values().filter(|v| v.len() == 1).count() != *count
+                || edges.values().any(|v| v.len() > 2))
+        {
+            return Err(Error::Solve(
+                "The proposed band leaves an unintended opening or puts more than two faces on a join edge.",
                 0,
             ));
         }
@@ -786,7 +861,7 @@ impl Band<'_> {
         }
         let Some(cycles) = cycles else {
             return Err(Error::Solve(
-                "The replacement still contains a folded face between the two borders.",
+                "A face in the proposed band failed the shape checks after fitting to the surface.",
                 0,
             ));
         };
@@ -796,19 +871,26 @@ impl Band<'_> {
                 0,
             ));
         }
+        if !self.seam.admits(&points, &cycles) {
+            return Err(Error::Solve(
+                "A generated band face crosses a protected mirror plane.",
+                crate::errors::reason::SEAM_CROSSING,
+            ));
+        }
         Ok(Expanded::mapped(*count, points, cycles))
     }
+    /// Plan the strip between two rims. Pure geometry: callers run it without Python.
     #[allow(clippy::too_many_arguments)]
     fn plan(
         &mut self,
-        py: Python<'_>,
         first: Vec<Point>,
         second: Vec<Point>,
         tree: Option<&TriangleDistance>,
         exterior: crate::region_context::untangle::LayoutBoundary<'_>,
         budget: &Budget,
-        failures: &mut BTreeSet<String>,
-    ) -> PyResult<Option<Expanded>> {
+        failures: &mut Rejections,
+        allow_paving: bool,
+    ) -> Result<Option<Expanded>, Error> {
         let first_count = first.len();
         let second_count = second.len();
         let points: Vec<_> = first.into_iter().chain(second).collect();
@@ -822,6 +904,9 @@ impl Band<'_> {
             .map(|&(a, b)| b == first_count + (a - first_count + 1) % second_count);
         // Faces traverse the two borders in opposite directions.
         for reverse in [false, true] {
+            if self.sizes.len() > 2 {
+                break;
+            }
             if upper_forward.is_some_and(|forward| reverse != (forward == self.forward)) {
                 continue;
             }
@@ -854,7 +939,24 @@ impl Band<'_> {
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
         let different = first_count != second_count;
         let mut seen = HashSet::new();
-        for (_, reverse, offset) in candidates.into_iter().take(if different { 8 } else { 1 }) {
+        candidates.truncate(if different { 8 } else { 1 });
+        let phases = 0..if different {
+            4
+        } else if tree.is_some() {
+            2
+        } else {
+            1
+        };
+        let mut attempts = Vec::new();
+        for phase in phases {
+            for &(_, reverse, offset) in &candidates {
+                attempts.push((phase, reverse, offset, false));
+                if phase > 0 && tree.is_some() && self.masks.is_empty() {
+                    attempts.push((phase, reverse, offset, true));
+                }
+            }
+        }
+        for (phase, reverse, offset, opened) in attempts {
             let second: Vec<_> = (0..second_count)
                 .map(|i| {
                     let row = (offset + i) % second_count;
@@ -867,46 +969,48 @@ impl Band<'_> {
             } else {
                 match reflected_sides(&points, &first, &second, self.masks[0]) {
                     Ok(sides) => {
-                        if !seen.insert((sides.lower.clone(), sides.upper.clone())) {
+                        if !seen.insert((phase, sides.lower.clone(), sides.upper.clone())) {
                             continue;
                         }
                         Some(sides)
                     }
-                    Err(error @ Error::Solve(..)) => {
-                        failures.insert(error.to_string());
+                    Err(Error::Solve(message, reasons)) => {
+                        failures.record(message, reasons);
                         continue;
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => return Err(error),
                 }
             };
-            for phase in 0..if different {
-                4
-            } else if tree.is_some() {
-                2
+            let blends = if sides
+                .as_ref()
+                .is_some_and(|s| s.lower.len().abs_diff(s.upper.len()) % 2 == 1)
+            {
+                &[false, true][..]
             } else {
-                1
-            } {
+                &[false][..]
+            };
+            for &smooth in blends {
                 let candidate = if let Some(sides) = &sides {
-                    self.construct_reflected(py, &points, sides, phase, tree, budget)
+                    self.construct_reflected(&points, sides, phase, smooth, tree, budget)
                         .map(|(layout, map)| (layout, Some(map)))
                 } else {
-                    let key = (first.clone(), second.clone());
-                    if phase > 0 && tree.is_some() && !self.charts.contains_key(&key) {
-                        match crate::band_chart::prepare(
+                    let key = (first.clone(), second.clone(), opened);
+                    if phase > 0 && tree.is_some() && !self.fields.contains_key(&key) {
+                        match crate::band_field::prepare(
                             self.source,
-                            py,
                             &self.faces,
                             &first,
                             &second,
                             self.rim,
                             None,
+                            opened,
                             budget,
                         ) {
-                            Ok(chart) => {
-                                self.charts.insert(key.clone(), chart);
+                            Ok(field) => {
+                                self.fields.insert(key.clone(), field);
                             }
-                            Err(e) if e.is_instance_of::<SolveError>(py) => {
-                                failures.insert(e.value(py).to_string());
+                            Err(Error::Solve(message, reasons)) => {
+                                failures.record(message, reasons);
                                 continue;
                             }
                             Err(e) => return Err(e),
@@ -917,31 +1021,128 @@ impl Band<'_> {
                         &first,
                         &second,
                         phase,
-                        self.charts.get(&key),
+                        self.fields.get(&key),
                         budget,
                     )
                     .map(|layout| (layout, None))
-                    .map_err(PyErr::from)
                 };
                 let result = candidate.and_then(|(layout, map)| {
-                    py.detach(|| {
-                        let layout = self.project(layout, map, tree, budget)?;
-                        if !exterior.clear(&layout.input.1, &layout.input.2, budget)? {
-                            return Err(Error::Solve(
-                                "The band would worsen a crossing with an unselected face.",
-                                0,
-                            ));
-                        }
-                        Ok(layout)
-                    })
-                    .map_err(PyErr::from)
+                    let layout = self.project(layout, map, tree, budget)?;
+                    if !exterior.clear(&layout.input.1, &layout.input.2, budget)? {
+                        return Err(Error::Solve(
+                            "The band would worsen a crossing with an unselected face.",
+                            0,
+                        ));
+                    }
+                    Ok(layout)
                 });
                 match result {
                     Ok(result) => return Ok(Some(result)),
-                    Err(error) if error.is_instance_of::<SolveError>(py) => {
-                        failures.insert(error.value(py).to_string());
-                    }
+                    Err(Error::Solve(message, reasons)) => failures.record(message, reasons),
                     Err(error) => return Err(error),
+                }
+            }
+        }
+        if let Some(tree) = tree
+            && allow_paving
+            && (!self.exact_rows || self.sizes.len() > 2)
+        {
+            for &fraction in if self.collars > 0 {
+                &[0.25, 0.125, 0.0625][..]
+            } else {
+                &[1.][..]
+            } {
+                let (expanded, rows) = band_pave::inset_rows(
+                    &points,
+                    &self.winding,
+                    self.collars,
+                    fraction,
+                    self.source,
+                    tree,
+                    budget,
+                )?;
+                let start = expanded.len() - points.len();
+                for phase in 0..if self.collars > 0 {
+                    96
+                } else if self.sizes.len() > 2 {
+                    32
+                } else {
+                    8
+                } {
+                    let wanted = self
+                        .pave_target
+                        .unwrap_or(self.rows as f64 * points.len() as f64 / 2.);
+                    if self.paving.as_ref().is_none_or(|s| !s.serves(wanted)) {
+                        self.paving = Some(band_pave::Surface::new(
+                            self.source,
+                            &self.faces,
+                            wanted,
+                            budget,
+                        )?);
+                    }
+                    if let Some(core) = band_pave::pave(
+                        &expanded[start..],
+                        &self.sizes,
+                        wanted * [1., 0.5, 2.][phase / 32],
+                        phase % 32,
+                        self.paving.as_ref().unwrap(),
+                        if start == 0 { &[] } else { &points },
+                        tree,
+                        &self.winding,
+                        budget,
+                        |reason| failures.record(reason, 0),
+                    )? {
+                        let layout = if start == 0 {
+                            core
+                        } else {
+                            let mut coords = expanded[..start].to_vec();
+                            coords.extend_from_slice(&core.input.1);
+                            let mut cycles = rows.clone();
+                            cycles.extend(
+                                core.input
+                                    .2
+                                    .iter()
+                                    .map(|f| f.iter().map(|i| i + start).collect()),
+                            );
+                            Expanded::mapped(points.len(), coords, cycles)
+                        };
+                        for &side in if self.masks.is_empty() {
+                            &[1.][..]
+                        } else {
+                            &[1., -1.][..]
+                        } {
+                            let Some((fitted, known)) =
+                                band_pave::symmetrize(layout.clone(), &self.masks, side, budget)?
+                            else {
+                                failures.record(
+                                    "This layout could not match the enabled mirror symmetry.",
+                                    0,
+                                );
+                                continue;
+                            };
+                            match self.project(fitted, known, None, budget) {
+                                Ok(layout)
+                                    if exterior.clear(
+                                        &layout.input.1,
+                                        &layout.input.2,
+                                        budget,
+                                    )? =>
+                                {
+                                    return Ok(Some(layout));
+                                }
+                                Err(Error::Solve(message, reasons)) => {
+                                    failures.record(message, reasons);
+                                }
+                                Err(error) => return Err(error),
+                                _ => {
+                                    failures.record(
+                                        "The band would worsen a crossing with an unselected face.",
+                                        0,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -962,10 +1163,15 @@ pub(crate) fn prepare(
     count_target: bool,
     scan: i32,
     copy: Option<(u8, crate::adaptive::Input)>,
+    axes: Vec<usize>,
+    requested_rows: Option<usize>,
+    alternate_rows: bool,
+    widen: bool,
+    allow_sectors: bool,
     seconds: Option<f64>,
 ) -> PyResult<BandPlan> {
     if !crate::budget::valid_seconds(seconds)
-        || rings.len() != 2
+        || rings.len() < 2
         || rings
             .iter()
             .any(|r| r.len() < 3 || r.iter().any(|&v| v >= ctx.flags.hidden_vertices.len()))
@@ -975,19 +1181,50 @@ pub(crate) fn prepare(
     {
         return Err(Error::Invalid("Invalid protected band input").into());
     }
-    if !(rings[0].len() + rings[1].len()).is_multiple_of(2) && !allow_tris {
-        return Err(Error::Solve("The protected band has one odd-count border and one even-count border. An all-quad fill cannot keep both borders unchanged. Enable Tris to bridge these rims with one triangle.", 0).into());
+    let edges = rings.iter().map(Vec::len).sum::<usize>();
+    if !edges.is_multiple_of(2) && !allow_tris {
+        let counts = rings
+            .iter()
+            .map(|ring| ring.len().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let error = SolveError::new_err(format!(
+            "The fixed borders have {counts} edges ({edges} total). An all-quad fill requires an even total. Enable Allow Tris to permit a triangle. Show Problem Vertices selects the fixed borders."
+        ));
+        let vertices = rings.iter().flatten().copied().collect::<BTreeSet<_>>();
+        crate::errors::failure(py, &error)?.vertices(py, vertices.into_iter().collect())?;
+        return Err(error);
     }
     let budget = Budget::start(seconds);
-    ctx.prepare(&budget)?;
     faces.sort_unstable();
     faces.dedup();
-    let current = ctx.with_mesh(&ctx.mesh.updated(&initial)?)?;
+    // Concurrent searches may be waiting for Python: hold it only to build errors.
+    let current = py.detach(|| -> Result<_, Error> {
+        ctx.prepare(&budget)?;
+        ctx.with_mesh(&ctx.mesh.updated(&initial)?)
+    })?;
     let rim: Vec<_> = rings.iter().flatten().copied().collect();
+    let row_limit = 131072 / rim.len();
+    if let Some(count) = requested_rows
+        && !(1..=row_limit).contains(&count)
+    {
+        let message = if row_limit == 0 {
+            format!(
+                "The band has {} border edges. This fill supports at most 131,072 border edges.",
+                rim.len()
+            )
+        } else {
+            format!(
+                "This band has {} border edges and was asked to use {count} rows. It supports 1 to {row_limit} rows.",
+                rim.len()
+            )
+        };
+        return Err(SolveError::new_err(message));
+    }
     let rows: HashMap<_, _> = rim.iter().enumerate().map(|(i, &v)| (v, i)).collect();
     let chosen: BTreeSet<_> = faces.iter().copied().collect();
     let empty = faces.is_empty();
-    let facts = report(py, current.facts(&chosen, &budget))?;
+    let facts = report(py, py.detach(|| current.facts(&chosen, &budget)))?;
     let mut barriers = BTreeSet::new();
     let mut winding = Vec::new();
     let mut tangents = if empty {
@@ -1047,7 +1284,11 @@ pub(crate) fn prepare(
         .find(|&&(a, b)| a < rings[0].len() && b < rings[0].len())
         .is_none_or(|&(a, b)| b == (a + 1) % rings[0].len());
     let first: Vec<Point> = rings[0].iter().map(|&v| current.point(v)).collect();
-    let second: Vec<Point> = rings[1].iter().map(|&v| current.point(v)).collect();
+    let second: Vec<Point> = rings[1..]
+        .iter()
+        .flatten()
+        .map(|&v| current.point(v))
+        .collect();
     let mut band = Band {
         source: &current.mesh,
         rim: &rim,
@@ -1077,13 +1318,26 @@ pub(crate) fn prepare(
                 .round_ties_even()
                 .clamp(1., (65536 / rim.len()).max(1) as f64) as usize
         },
+        sizes: rings.iter().map(Vec::len).collect(),
         forward,
         winding,
         masks,
-        charts: HashMap::new(),
+        seam: crate::work_queue::Seam::new(axes, crate::reflection::MIRROR_DISTANCE)?,
+        exact_rows: requested_rows.is_some(),
+        collars: if rings.len() > 2 {
+            requested_rows.unwrap_or(1) - 1
+        } else {
+            0
+        },
+        pave_target: requested_rows
+            .filter(|_| rings.len() > 2)
+            .map(|_| faces.len() as f64 * density),
+        fields: HashMap::new(),
+        paving: None,
         tangents,
     };
     let mut limited = false;
+    let mut fitted_rows = requested_rows;
     let layout = if let Some((mask, (boundary, mut points, mut faces))) = copy {
         if boundary != rim.len()
             || points.len() < boundary
@@ -1106,15 +1360,19 @@ pub(crate) fn prepare(
         }
         if mask.count_ones() % 2 == 1 {
             for f in &mut faces {
-                f.reverse();
+                // Reversing around the same first corner reflects the validated diagonal.
+                f[1..].reverse();
             }
         }
-        band.project(
-            Expanded::mapped(boundary, points, faces),
-            None,
-            None,
-            &budget,
-        )?
+        let band = &band;
+        py.detach(|| {
+            band.project(
+                Expanded::mapped(boundary, points, faces),
+                None,
+                None,
+                &budget,
+            )
+        })?
     } else {
         let reference = if empty {
             band.rows as f64 * rim.len() as f64 / 2. / density
@@ -1122,7 +1380,7 @@ pub(crate) fn prepare(
             faces.len() as f64
         };
         let target = reference * density;
-        let rows = band.rows;
+        let rows = requested_rows.unwrap_or(band.rows);
         let tree = if empty {
             None
         } else {
@@ -1136,8 +1394,23 @@ pub(crate) fn prepare(
             replaced: &chosen,
             baseline: &baseline,
         };
-        let mut cost = f64::INFINITY;
-        let mut failures = BTreeSet::new();
+        let flow = if !empty {
+            Some(py.detach(|| {
+                crate::result_quality::replacement_exterior(
+                    &current.mesh,
+                    &rings,
+                    &faces,
+                    &current.flags.hidden_faces,
+                    true,
+                    &budget,
+                )
+            })?)
+        } else {
+            None
+        };
+        let mut cost = (f64::INFINITY, f64::INFINITY);
+        let mut failures = Rejections::default();
+        let mut tried_rows = BTreeSet::new();
         let extra = if scan < 0 {
             rows.saturating_sub(2)
         } else if scan > 0 {
@@ -1146,12 +1419,111 @@ pub(crate) fn prepare(
             0
         };
         let mut longest = 0.0_f64;
-        for (trial, h) in [rows, rows.saturating_sub(1), rows + 1]
+        let mut levels = vec![rows, rows.saturating_sub(1), rows + 1];
+        let mut target_area = 0.;
+        if rings.len() > 2 || (count_target && scan == 0) {
+            levels = vec![
+                rows,
+                (3 * rows).div_ceil(2),
+                (rows / 2).max(1),
+                2 * rows,
+                rows + 1,
+                rows.saturating_sub(1),
+                1,
+            ];
+            let mut seen = BTreeSet::new();
+            levels.retain(|r| seen.insert(*r));
+            target_area = py.detach(|| {
+                faces
+                    .iter()
+                    .map(|&f| {
+                        crate::density_inset::newell_area(
+                            current
+                                .corners(f)
+                                .iter()
+                                .map(|&v| current.point(v as usize)),
+                        )
+                    })
+                    .map(f64::from)
+                    .sum::<f64>()
+            }) / target;
+        }
+        // For two fixed rims, a failed strip at the nominal count is evidence
+        // to check nearby strip counts, independent of whether paving could fit.
+        let mut strips = count_target && rings.len() == 2 && requested_rows.is_none() && !empty;
+        if strips {
+            // A source that crosses its retained exterior can require a non-strip layout.
+            let contacts = py.detach(|| {
+                crate::region_context::untangle::exterior_contacts(&current, &chosen, &[], &budget)
+            })?;
+            strips = contacts.is_empty();
+            let _ = baseline.set(contacts);
+        }
+        let mut nominal_trials = 0;
+        let mut wider_trials = usize::MAX;
+        if strips {
+            let maximum = 131072 / rim.len();
+            let mut seen = BTreeSet::new();
+            if scan == 0 {
+                levels.retain(|&row| (1..=maximum).contains(&row) && seen.insert(row));
+                nominal_trials = levels.len();
+            } else {
+                levels.clear();
+            }
+            if scan <= 0 {
+                levels.extend((1..=rows).rev().filter(|&row| seen.insert(row)));
+            }
+            if scan > 0 || scan == 0 && widen {
+                if scan == 0 {
+                    wider_trials = levels.len();
+                }
+                levels.extend((rows..=maximum).filter(|&row| seen.insert(row)));
+            }
+        }
+        let alternate = alternate_rows && rings.len() == 2 && requested_rows.is_some();
+        if alternate {
+            let maximum = 131072 / rim.len();
+            levels = std::iter::once(rows)
+                .chain((1..=maximum).flat_map(|distance| {
+                    [rows.checked_sub(distance), rows.checked_add(distance)]
+                        .into_iter()
+                        .flatten()
+                        .filter(move |&row| (1..=maximum).contains(&row))
+                }))
+                .collect();
+        }
+        let planned = levels.len();
+        let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
+        if trace {
+            eprintln!(
+                "band plan rims={:?} nominal_rows={rows} levels={levels:?} strips={strips} target={target:.1}",
+                rings.iter().map(Vec::len).collect::<Vec<_>>()
+            );
+        }
+        let mut neighbor_fitted = false;
+        let sector_search = allow_sectors && strips && band.masks.is_empty() && sector_rims(&rings);
+        'trials: for (trial, h) in levels
             .into_iter()
-            .chain((0..extra).map(|i| if scan < 0 { rows - 2 - i } else { rows + 2 + i }))
+            .chain(
+                (0..if strips { 0 } else { extra })
+                    .map(|i| if scan < 0 { rows - 2 - i } else { rows + 2 + i }),
+            )
+            .take(if requested_rows.is_some() && !alternate {
+                1
+            } else {
+                usize::MAX
+            })
             .enumerate()
         {
-            if trial >= 3 && best.is_some() {
+            if trial >= planned.min(wider_trials) && best.is_some() {
+                break;
+            }
+            if strips
+                && best.is_some()
+                && (crate::budget::current_refinement().1
+                    || neighbor_fitted && crate::budget::refinement_finished(1.))
+            {
+                limited |= !crate::budget::current_refinement().1;
                 break;
             }
             if best.is_some() && budget.remaining().is_some_and(|left| left < 2. * longest) {
@@ -1162,72 +1534,254 @@ pub(crate) fn prepare(
                 continue;
             }
             band.rows = h;
+            tried_rows.insert(h);
             let started = std::time::Instant::now();
             let attempt = if best.is_some() {
                 Budget::start(budget.remaining().map(|left| (left - longest / 2.).max(0.)))
             } else {
                 budget.clone()
             };
-            match band.plan(
-                py,
-                first.clone(),
-                second.clone(),
-                tree.as_ref(),
-                exterior,
-                &attempt,
-                &mut failures,
-            ) {
-                Ok(Some(layout)) => {
-                    let count = layout.input.2.len() as f64;
-                    if crate::density_inset::density_distance(count / reference, density, scan)
-                        .is_none()
-                    {
-                        continue;
+            let outcomes = if sector_search && trial == 0 {
+                let seam = band.seam.clone();
+                let band = &mut band;
+                let (first, second, tree, failures) =
+                    (&first, &second, tree.as_ref(), &mut failures);
+                let (current, rings, faces) = (&current, &rings, &faces);
+                // Strips require a count target on a non-empty source, which builds both.
+                let (source, outside) = (
+                    tree.expect("sector search has a source index"),
+                    flow.as_ref().expect("sector search has exterior flow"),
+                );
+                let strip: crate::budget::Job<'_, (_, bool)> = Box::new(move |stop| {
+                    let fit = band
+                        .plan(
+                            first.clone(),
+                            second.clone(),
+                            tree,
+                            exterior,
+                            stop,
+                            failures,
+                            false,
+                        )
+                        .map_err(PyErr::from);
+                    (fit, false)
+                });
+                let sectors: crate::budget::Job<'_, (_, bool)> = Box::new(move |stop| {
+                    match Python::attach(|py| {
+                        band_sectors::contender(
+                            py, current, rings, faces, density, scan, &seam, source, exterior,
+                            outside, stop,
+                        )
+                    }) {
+                        Ok((layout, stopped)) => (Ok(layout), stopped),
+                        Err(error) => (Err(error), false),
                     }
-                    let mut score = (count / target).ln().abs();
-                    if !count_target && scan == 0 {
-                        let mut penalty = 0.;
-                        for f in &layout.input.2 {
-                            let (mut lo, mut hi) = (f64::INFINITY, 0f64);
-                            for (&a, &b) in f.iter().zip(f.iter().cycle().skip(1)) {
-                                let len = distance(layout.input.1[a], layout.input.1[b]);
-                                lo = lo.min(len);
-                                hi = hi.max(len);
-                            }
-                            penalty += (hi / lo.max(1e-30)).ln();
-                            if let Some(tree) = &tree {
-                                let center =
-                                    crate::vector::mean(f.iter().map(|&v| layout.input.1[v]));
-                                let (near, _, _) = tree.nearest(center, &budget)?;
-                                penalty += 4. * (distance(center, near) / lo.max(1e-30)).sqrt();
-                            }
+                });
+                // Either fit gives the other the refinement window; both completed fits
+                // are scored below and the lower cost wins, the strip on a tie.
+                let mut results =
+                    crate::budget::together(py, &attempt, vec![strip, sectors], |(fit, _)| {
+                        fit.as_ref().is_ok_and(Option::is_some)
+                    })
+                    .into_iter();
+                let (strip, _) = results.next().unwrap();
+                let (sectors, stopped) = results.next().unwrap();
+                limited |= stopped && !crate::budget::current_refinement().1;
+                if trace {
+                    let count = |fit: &PyResult<Option<Expanded>>| match fit {
+                        Ok(Some(layout)) => layout.input.2.len().to_string(),
+                        Ok(None) => "none".into(),
+                        Err(error) => format!("refused({error})"),
+                    };
+                    eprintln!(
+                        "band race rows={h} strip={} sectors={}",
+                        count(&strip),
+                        count(&sectors)
+                    );
+                }
+                // Only an ordinary refusal or a timeout can leave the other fit in play.
+                for result in [&strip, &sectors] {
+                    if let Err(error) = result {
+                        if error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) {
+                            limited |= !crate::budget::current_refinement().1;
+                        } else if !error.is_instance_of::<SolveError>(py)
+                            && !error.is_instance_of::<crate::errors::ReflectionError>(py)
+                        {
+                            return Err(error.clone_ref(py));
                         }
-                        score += 0.08 * penalty / count;
-                    }
-                    if score < cost {
-                        cost = score;
-                        best = Some(layout);
                     }
                 }
-                Ok(None) => (),
-                Err(e)
-                    if best.is_some()
-                        && e.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) =>
-                {
-                    limited = true;
-                    break;
+                match (strip, sectors) {
+                    (Ok(Some(strip)), Ok(Some(sectors))) => {
+                        vec![(Ok(Some(strip)), false), (Ok(Some(sectors)), true)]
+                    }
+                    // A sector failure beside a fitted strip only removes a contender.
+                    (Ok(Some(strip)), _) => vec![(Ok(Some(strip)), false)],
+                    (_, Ok(Some(sectors))) => vec![(Ok(Some(sectors)), true)],
+                    (strip, Err(error))
+                        if !error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) =>
+                    {
+                        vec![(strip.and(Err(error)), false)]
+                    }
+                    (strip, _) => vec![(strip, false)],
                 }
-                Err(e) => return Err(e),
+            } else {
+                let (band, failures, tree) = (&mut band, &mut failures, tree.as_ref());
+                let plan = py.detach(|| {
+                    band.plan(
+                        first.clone(),
+                        second.clone(),
+                        tree,
+                        exterior,
+                        &attempt,
+                        failures,
+                        !strips,
+                    )
+                });
+                vec![(plan.map_err(PyErr::from), false)]
+            };
+            for (result, from_sectors) in outcomes {
+                match result {
+                    Ok(Some(layout)) => {
+                        let count = layout.input.2.len() as f64;
+                        if crate::density_inset::density_distance(count / reference, density, scan)
+                            .is_none()
+                        {
+                            failures.record(
+                                "The fitted density was outside the requested direction.",
+                                0,
+                            );
+                            continue;
+                        }
+                        let origin = if from_sectors {
+                            "band sectors"
+                        } else {
+                            "band strip"
+                        };
+                        let layout = layout.with_origin(origin);
+                        neighbor_fitted |= from_sectors || trial >= nominal_trials;
+                        if alternate {
+                            fitted_rows = Some(h);
+                            best = Some(layout);
+                            break 'trials;
+                        }
+                        let scored = py.detach(|| -> Result<_, Error> {
+                            let geometry = (
+                                layout.input.1.iter().map(|p| p.map(f64::from)).collect(),
+                                layout.input.2.clone(),
+                            );
+                            let empty_exterior = Default::default();
+                            let (outside, exterior_faces, ports) =
+                                flow.as_ref().unwrap_or(&empty_exterior);
+                            let quality = crate::flow::evaluate(
+                                &geometry,
+                                outside,
+                                exterior_faces,
+                                ports,
+                                &|| budget.check(),
+                            )?;
+                            let mut miss = if count_target {
+                                crate::fill_score::density_miss(count, target)
+                            } else {
+                                0.
+                            };
+                            let mut variation = 0.;
+                            if target_area > 0. && scan == 0 && count_target {
+                                let (mut total, mut signed, mut spread) = (0., 0., 0.);
+                                for f in &layout.input.2 {
+                                    let a = f64::from(crate::density_inset::newell_area(
+                                        f.iter().map(|&v| layout.input.1[v]),
+                                    ));
+                                    if a > 0. {
+                                        let delta = (target_area / a).ln();
+                                        total += a;
+                                        signed += a * delta;
+                                        spread += a * delta.abs();
+                                    }
+                                }
+                                if total > 0. {
+                                    miss =
+                                        crate::fill_score::density_miss((signed / total).exp(), 1.);
+                                    variation = spread / total;
+                                }
+                            }
+                            let source = (!empty && budget.surface_cost(1.) > 0.)
+                                .then(|| {
+                                    crate::disk_input::RowSource::for_faces(
+                                        &current, &chosen, &budget,
+                                    )
+                                })
+                                .transpose()?;
+                            let rated = crate::disk_input::RowSource::weighted(
+                                source.as_deref(),
+                                &layout,
+                                faces.len(),
+                                &quality,
+                                &budget,
+                                origin,
+                                target,
+                                miss,
+                                0.25 * variation,
+                            )?;
+                            Ok(((miss, rated.key()[1]), rated))
+                        });
+                        let summary = scored.as_ref().map(|v| v.0);
+                        if trace {
+                            eprintln!(
+                                "band trial rows={h} sectors={from_sectors} count={count} target={target:.1} score={summary:?} best={cost:?}"
+                            );
+                        }
+                        match scored {
+                            Ok((score, rated)) if score < cost => {
+                                cost = score;
+                                best = Some(rated);
+                            }
+                            Ok(_) => (),
+                            // A layout cut short by the deadline still stands in for none.
+                            Err(Error::Timeout) => {
+                                limited = true;
+                                if best.is_none() {
+                                    best = Some(layout);
+                                }
+                                break 'trials;
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(error) if alternate && error.is_instance_of::<SolveError>(py) => {
+                        failures.python(py, &error)?;
+                    }
+                    Err(e) if e.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) => {
+                        if best.is_some() {
+                            limited = true;
+                            break 'trials;
+                        }
+                        let mut details = band_attempts(&rings, &tried_rows);
+                        if let Some(rejected) = failures.details() {
+                            details.push('\n');
+                            details.push_str(&rejected);
+                        }
+                        crate::errors::failure(py, &e)?.diagnostic = Some(details);
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             longest = longest.max(started.elapsed().as_secs_f64());
         }
         best.ok_or_else(|| {
-            let detail = failures.into_iter().collect::<Vec<_>>().join(" ");
-            SolveError::new_err(
-                format!("No tested strip between the fixed borders passed its checks. {detail}")
-                    .trim_end()
-                    .to_owned(),
-            )
+            let message = format!(
+                "Topopatch found no fill that joins all {}",
+                band_attempts(&rings, &tried_rows)
+            );
+            let error = crate::errors::tagged(py, SolveError::new_err(message), failures.reasons);
+            if let Some(details) = failures.details() {
+                crate::errors::failure(py, &error)
+                    .expect("exception attributes")
+                    .diagnostic = Some(details);
+            }
+            error
         })?
     };
     let boundary: BTreeSet<_> = rim.iter().copied().collect();
@@ -1241,7 +1795,39 @@ pub(crate) fn prepare(
         layout,
         record: (rim, faces, edges, vertices, counts),
         limited,
+        fitted_rows,
     })
+}
+
+/// The source footprint a fill of the band between `rings` replaces: its rim, sorted
+/// faces, interior edges and vertices, and each rim edge with its face count.
+pub(crate) fn source_record(
+    ctx: &RegionContext,
+    rings: &[Vec<usize>],
+    faces: &[usize],
+    budget: &Budget,
+) -> Result<crate::circle_finish::SourceRecord, crate::region_context::Problem> {
+    let chosen: BTreeSet<_> = faces.iter().copied().collect();
+    let facts = ctx.facts(&chosen, budget)?;
+    let mut barriers = BTreeSet::new();
+    for ring in rings {
+        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            barriers.insert(
+                ctx.mesh
+                    .vertex_edge_rows(a)
+                    .iter()
+                    .map(|&e| e as usize)
+                    .find(|&e| ctx.ends(e).contains(&b))
+                    .ok_or(Error::Invalid("Missing band rim edge"))?,
+            );
+        }
+    }
+    let rim: Vec<_> = rings.iter().flatten().copied().collect();
+    let boundary: BTreeSet<_> = rim.iter().copied().collect();
+    let vertices = facts.vertices.difference(&boundary).copied().collect();
+    let edges = facts.edges.difference(&barriers).copied().collect();
+    let counts = barriers.iter().map(|&e| (e, ctx.linked(e).len())).collect();
+    Ok((rim, chosen.into_iter().collect(), edges, vertices, counts))
 }
 
 #[cfg(test)]

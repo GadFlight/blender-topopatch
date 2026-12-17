@@ -4,7 +4,6 @@ from dataclasses import dataclass, replace
 from math import fsum
 from mathutils import Vector
 from mathutils.kdtree import KDTree
-from .analysis_engine import NativeOrbits
 from .symmetry import reflected
 
 
@@ -18,13 +17,11 @@ class Projector:
     failure: Callable[[int, set[int], float], Exception]
     check: Callable[[], None]
     tolerance: float
-    native: NativeOrbits | None = None
-    native_rows: dict[int, int] | None = None
     active: set[int] | None = None
     boundary: set[int] | None = None
 
     def remap(self, indices: dict[int, int]) -> 'Projector':
-        """Change the proposal's row domain while preserving source IDs and native registrations."""
+        """Change the proposal's row domain while preserving source IDs."""
         return replace(self,
             orbits={indices[v]: tuple((indices[other], mask) for other, mask in orbit)
                     for v, orbit in self.orbits.items()},
@@ -32,8 +29,6 @@ class Projector:
             hidden={indices[v] for v in self.hidden},
             open_rim={indices[v] for v in self.open_rim},
             source_ids={indices[v]: key for v, key in self.source_ids.items()},
-            native_rows=None if self.native_rows is None else
-                        {indices[v]: row for v, row in self.native_rows.items()},
             active=None if self.active is None else {indices[v] for v in self.active},
             boundary=None if self.boundary is None else
                      {indices[v] for v in self.boundary if v in indices})
@@ -53,23 +48,6 @@ class Projector:
 
     def _project(self, positions: dict[int, Vector], only: list[int],
                  strict: bool) -> set[int]:
-        if self.native is not None:
-            assert self.native_rows is not None
-            rows = self.native_rows
-            # An orbit is listed under every member; upload each proposal only once.
-            proposed = dict.fromkeys(other for v in only
-                                     for other, _ in self.orbits[v] if other in positions)
-            moved = [(rows[other], (positions[other].x, positions[other].y, positions[other].z))
-                     for other in proposed]
-            assignments, changed_rows, failure = self.native.project(
-                moved, [rows[v] for v in only], strict, self.tolerance)
-            inverse = {row: v for v, row in rows.items()}
-            if failure is not None:
-                code, failed, distance = failure
-                raise self.failure(code, {self.source_ids[inverse[row]] for row in failed},
-                                   distance)
-            positions.update((inverse[row], Vector(co)) for row, co in assignments)
-            return {inverse[row] for row in changed_rows}
         visited: set[int] = set()
         changed: set[int] = set()
         for vertex in only:
@@ -100,6 +78,57 @@ class Projector:
                 positions[other] = target
                 visited.add(other)
         return changed
+
+
+def disk_mapping(points: list[Vector], faces: tuple[tuple[int,...],...], boundary: int,
+                 mask: int, tolerance: float, check: Callable[[],None],
+                 failure: Callable[[str],Exception]) -> dict[int,int]:
+    """Match the fixed rim, then propagate each directed edge to its paired face."""
+    rim = mapping(points[:boundary], (), mask, tolerance, check, failure)
+    step = (rim[1]-rim[0]) % boundary
+    if step in (1,boundary-1) and all(rim[i]==(rim[0]+step*i)%boundary for i in range(boundary)):
+        sides: dict[tuple[int,int],tuple[int,int]] = {}
+        for row,face in enumerate(faces):
+            check()
+            for k,v in enumerate(face):
+                sides[v,face[(k+1)%len(face)]] = row,k
+        images = dict(rim)
+        inverse = {v:k for k,v in images.items()}
+        pending = [(i,(i+1)%boundary) if (i,(i+1)%boundary) in sides else ((i+1)%boundary,i)
+                   for i in range(boundary)]
+        seen: set[int] = set()
+        while pending:
+            check()
+            a,b = pending.pop()
+            if (a,b) not in sides:
+                break
+            row,k = sides[a,b]
+            if row in seen:
+                continue
+            reverse = step!=1
+            twin = (images[b],images[a]) if reverse else (images[a],images[b])
+            if twin not in sides:
+                break
+            other,j = sides[twin]
+            face,paired = faces[row],faces[other]
+            n = len(face)
+            if n!=len(paired):
+                break
+            for offset in range(n):
+                v = face[(k+offset)%n]
+                w = paired[(j+(1-offset if reverse else offset))%n]
+                if images.get(v,w)!=w or inverse.get(w,v)!=v:
+                    break
+                images[v],inverse[w] = w,v
+            else:
+                seen.add(row)
+                pending.extend((face[(i+1)%n],v) for i,v in enumerate(face)
+                               if (face[(i+1)%n],v) in sides)
+                continue
+            break
+        if len(seen)==len(faces) and len(images)==len(points):
+            return images
+    return mapping(points,faces,mask,tolerance,check,failure)
 
 
 def mapping(points: list[Vector], faces: tuple[tuple[int, ...], ...], mask: int,

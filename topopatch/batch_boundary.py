@@ -3,11 +3,11 @@ from dataclasses import dataclass
 from collections.abc import Iterable
 import numpy as np
 from mathutils import Vector
-from .geometry_core import Reason, remaining_seconds, native_call
+from .geometry_core import native_solve_evidence
 from .batch_data import Flags, MeshData, integer_list
 from .batch_regions import face_components
-from .geometry import CircleRetry, PatchProblem, check_deadline
-from .analysis_engine import NativeFailure, failure_details, current_engine, using_native
+from .geometry import CircleRetry, PatchProblem, Reason, SeparatePatches, check_deadline
+from .analysis_engine import NativeFailure, failure_details
 from . import symmetry
 
 
@@ -18,13 +18,15 @@ def native_refusal(error: ValueError, details: NativeFailure | None = None) -> C
     """Translate a Rust region diagnostic while retaining source problem-vertex IDs."""
     if details is None:
         details = failure_details(error)
-    if details.symmetry:
-        return symmetry.SymmetryError(str(error))
     vertices = details.vertices
-    refused = (PatchProblem.from_indices(str(error),set(vertices)) if vertices is not None else
-               CircleRetry(str(error)))
-    refused.reasons = Reason(details.reasons)
-    return refused
+    if details.symmetry:
+        refused = symmetry.SymmetryError(str(error))
+    elif Reason.SEPARATE_PATCHES in Reason(details.reasons):
+        refused = SeparatePatches(str(error))
+    else:
+        refused = (PatchProblem.from_indices(str(error),set(vertices)) if vertices is not None else
+                   CircleRetry(str(error)))
+    return native_solve_evidence(refused, details)
 
 
 def ends(data: MeshData, edge: int) -> tuple[int, int]:
@@ -51,6 +53,8 @@ class Facts:
 
     @classmethod
     def capture(cls, data: MeshData, faces: set[int]) -> 'Facts':
+        if not faces:
+            return cls(set(), set(), set())
         data.index_edges()
         corners = np.concatenate([data.face_edges(f) for f in sorted(faces)])
         edges, counts = np.unique(corners, return_counts=True)
@@ -78,7 +82,8 @@ def trace_rings(data: MeshData, boundary: set[int]) -> tuple[list[list[int]], se
         a, b = ends(data, edge)
         neighbors.setdefault(a, []).append(b)
         neighbors.setdefault(b, []).append(a)
-    branches = {v for v, adjacent in neighbors.items() if len(adjacent) != 2}
+    branches = {v for v, adjacent in neighbors.items()
+                if len(adjacent) != 2 or adjacent[0] == adjacent[1]}
     if len(branches) > 0:
         return [], branches
     pending_vertices = set(neighbors)
@@ -105,16 +110,6 @@ def region_boundary(data: MeshData, faces: set[int], *, allow_holes: bool = Fals
     ring is a true hole border, that ring is the outer rim if geometric containment
     agrees or cannot decide.
     """
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        with native_call('finding the source patch border', refusal=native_refusal):
-            context = data.native_regions(deadline)
-            assert context is not None
-            ring,expanded = context.boundary(faces,allow_holes,expand,allow_hidden_border,
-                outer_edges,remaining_seconds(deadline))
-        faces.clear()
-        faces.update(expanded)
-        return ring
     if len(faces) == 0:
         raise CircleRetry('There are no source faces from which to derive a patch border.')
     info = Facts.capture(data, faces)
@@ -126,12 +121,12 @@ def region_boundary(data: MeshData, faces: set[int], *, allow_holes: bool = Fals
         raise CircleRetry('Hidden geometry touches this repair area. Topopatch will not change '
                           + 'faces you cannot see. Reveal them with Alt+H if they should be '
                           + 'repaired too.')
-    junctions = {v for e in edges if len(data.edge_faces.at(e)) > 2
+    junction_edges = {e for e in edges if len(data.edge_faces.at(e)) > 2
                  and (not allow_holes or any(f not in faces
-                      for f in integer_list(data.edge_faces.at(e))))
-                 for v in ends(data, e)}
-    if len(junctions) > 0:
-        repaired = expanded_boundary(data, faces, deadline) if allow_holes and expand else None
+                      for f in integer_list(data.edge_faces.at(e))))}
+    if junction_edges:
+        touching = {f for e in junction_edges for f in integer_list(data.edge_faces.at(e))}
+        repaired = expanded_boundary(data, faces, deadline, touching=touching) if allow_holes and expand else None
         if repaired is not None:
             return repaired
         raise PatchProblem.from_indices(
@@ -141,27 +136,30 @@ def region_boundary(data: MeshData, faces: set[int], *, allow_holes: bool = Fals
             + ('Topopatch tried including their neighboring faces but could not find a safe '
                + 'outer border. ' if allow_holes and expand else '')
             + 'Inspect the selected junctions for stray attached faces, overlapping sheets or '
-              + 'duplicate faces.', junctions)
+              + 'duplicate faces.', {v for e in junction_edges for v in ends(data,e)})
     if next(face_components(data, faces, deadline, stage='checking patch connectivity')) != faces:
-        raise CircleRetry('The selected faces form separate patches. This command needs one '
+        raise SeparatePatches('The selected faces form separate patches. This command needs one '
                           + 'connected area or matching copies under the enabled mesh symmetry '
                           + 'axes.')
     if len(boundary) == 0:
         raise CircleRetry('The selection covers a whole closed surface, so there is no outside '
                           + 'border for a local patch to attach to. Topopatch does not rebuild '
                           + 'whole objects.')
-    if not allow_hidden_border and any(source.flags['.hide_poly'].item(f) for e in boundary
-                                       for f in integer_list(data.edge_faces.at(e))):
-        raise CircleRetry('The patch border touches hidden faces. Repairing that join could alter '
-                          + 'faces you cannot see. Reveal them with Alt+H to include them in the '
-                          + 'repair.')
     if not allow_hidden_border:
+        hidden_join = {v for e in boundary if any(source.flags['.hide_poly'].item(f)
+                       for f in integer_list(data.edge_faces.at(e))) for v in ends(data,e)}
+        if hidden_join:
+            raise PatchProblem.from_indices('The patch border touches hidden faces. Show Problem '
+                + 'Vertices highlights the join. Reveal the neighboring faces with Alt+H to inspect it.',hidden_join)
         require_visible(data, vertices)
     rings, branches = trace_rings(data, boundary)
     if len(branches) > 0:
-        repaired = expanded_boundary(data, faces, deadline) if allow_holes and expand else None
-        if repaired is not None:
-            return repaired
+        if allow_holes and expand:
+            data.index()
+            touching = {f for v in branches for f in integer_list(data.vertex_faces.at(v))}
+            repaired = expanded_boundary(data,faces,deadline,touching=touching)
+            if repaired is not None:
+                return repaired
         raise PatchProblem.from_indices(
             'The selection meets itself at single vertices (Show Problem '
             + 'Vertices selects them), so there is no single outside border to attach a new '
@@ -170,16 +168,15 @@ def region_boundary(data: MeshData, faces: set[int], *, allow_holes: bool = Fals
                if allow_holes and expand else '')
             + 'Inspect those vertices for separate surface sheets joined at one point.', branches)
     if len(rings) > 1 and not allow_holes:
-        raise CircleRetry('The selection has holes or more than one border. This circle command '
-                          + 'cannot preserve its boundary and area while filling them. Topopatch '
-                          + 'can rebuild the area and fill missing faces.')
+        raise CircleRetry(f'This operation needs one closed border. The selected patch has {len(rings)}. '
+                          + 'Select a filled patch with one border.')
     # The one ring that borders other faces, when every other ring is a true hole border
     # (one-face edges), is the candidate outer ring; the largest-area ring misjudges
     # strongly bent holes. A selected rim must also lie on the selected edges.
     hinted: list[int] | None = None
     candidate = rings[0]
     inner_vertices: set[int] = set()
-    constrained_inner_edges = False
+    constrained_inner: set[int] = set()
     if len(rings) > 1:
         bordered = [r for r in rings if any(len(data.edge_faces.at(edge)) != 1
                     for edge in ring_edges(data, r, boundary))]
@@ -189,19 +186,21 @@ def region_boundary(data: MeshData, faces: set[int], *, allow_holes: bool = Fals
         candidate = (hinted if hinted is not None else
                      max(rings, key=lambda r: area(data, r).length_squared))
         inner_vertices = {v for r in rings if r is not candidate for v in r}
-        constrained_inner_edges = any(
-            len(data.edge_faces.at(e)) == 2 and all(v in inner_vertices for v in ends(data, e))
-            for e in boundary)
+        for edge in boundary:
+            pair = ends(data,edge)
+            if len(data.edge_faces.at(edge))==2 and all(v in inner_vertices for v in pair):
+                constrained_inner.update(pair)
     if (len(vertices) - len(edges) + len(faces) != 2 - len(rings)
-            or (allow_holes and constrained_inner_edges)):
+            or (allow_holes and constrained_inner)):
         # Existing unselected faces are intentional constraints, not missing faces.
         # Replacement bands are handled before this disk-only resolver.
-        message = (f'Topopatch cannot yet rebuild this selection across its {len(rings)} borders '
-                   + 'while preserving the adjoining unselected faces. Show Problem Vertices '
-                   + 'selects the inner borders.' if allow_holes and constrained_inner_edges else
-                   'Topopatch cannot lay out this connected surface as a disk with holes. '
-                   + 'Show Problem Vertices selects the affected vertices.')
-        raise PatchProblem.from_indices(message, inner_vertices or vertices)
+        if allow_holes and constrained_inner:
+            raise PatchProblem.from_indices(f'The selected patch has {len(rings)} borders. Some inner '
+                + 'borders meet adjoining unselected faces that a fill would need to keep. Show Problem '
+                + 'Vertices highlights those joins.',constrained_inner)
+        raise PatchProblem.from_indices('The connections inside the selected patch prevent rebuilding it '
+            + 'as one patch with open holes. Show Problem Vertices highlights its borders.',
+            {v for ring in rings for v in ring})
     if len(rings) == 1:
         ring = rings[0]
     elif hinted is None:
@@ -224,26 +223,23 @@ def region_boundary(data: MeshData, faces: set[int], *, allow_holes: bool = Fals
     return ring
 
 
-def expanded_boundary(data: MeshData, faces: set[int], deadline: float | None) -> list[int] | None:
-    """Try up to two adjacent face bands, capped at 250 added faces, on a private selection."""
-    candidate = set(faces)
-    for _ in range(2):
-        check_deadline(deadline, 'including neighboring faces in the repair')
-        face_mask = np.zeros(len(data.source.face_offsets) - 1, dtype=np.bool_)
-        face_mask[list(candidate)] = True
-        vertices = np.unique(data.source.corner_vertices[face_mask[data.face_rows()]])
-        touching = np.isin(data.source.corner_vertices, vertices)
-        candidate.update(integer_list(np.unique(data.corner_faces[touching])))
-        if len(candidate - faces) > 250:
-            return None
-        try:
-            ring = region_boundary(data, candidate, allow_holes=True, deadline=deadline,
-                                   expand=False)
-        except CircleRetry:
-            continue
-        faces.update(candidate)
-        return ring
-    return None
+def expanded_boundary(data: MeshData, faces: set[int], deadline: float | None, *,
+                      touching: set[int]) -> list[int] | None:
+    """Include only faces touching a blocking junction and require a single rim."""
+    check_deadline(deadline, 'checking faces attached to the border junction')
+    added = touching-faces
+    if not added or len(added)>8:
+        return None
+    candidate = faces | added
+    try:
+        ring = region_boundary(data,candidate,allow_holes=True,deadline=deadline,expand=False)
+    except CircleRetry:
+        return None
+    rings,_ = trace_rings(data,Facts.capture(data,candidate).boundary)
+    if len(rings)!=1:
+        return None
+    faces.update(candidate)
+    return ring
 
 
 def outer_boundary(data: MeshData, rings: list[list[int]], boundary: set[int],
@@ -258,9 +254,8 @@ def outer_boundary(data: MeshData, rings: list[list[int]], boundary: set[int],
     axes = projection_axes(data, outer)
     if axes is None:
         raise PatchProblem.from_indices(
-            'The outer border does not define a stable facing direction for a '
-                           + 'replacement surface. This does not prove self-intersection.',
-                           set(outer))
+            'Topopatch could not find a stable viewing direction to check which openings lie '
+            + 'inside the outer border. Show Problem Vertices highlights that border.',set(outer))
     outer_vertices = set(outer)
     for ring in rings:
         check_deadline(deadline, 'checking patch holes')
@@ -269,17 +264,15 @@ def outer_boundary(data: MeshData, rings: list[list[int]], boundary: set[int],
         hole_vertices = set(ring)
         if any(len(data.edge_faces.at(edge)) != 1 for edge in boundary
                if any(vertex in hole_vertices for vertex in ends(data, edge))):
-            raise CircleRetry('There are unselected existing faces inside the selected area. '
-                              + 'Filling over them would create overlapping surfaces. Select the '
-                              + 'complete area to replace, including those faces.')
+            raise PatchProblem.from_indices('This opening borders existing unselected faces. Show Problem '
+                + 'Vertices highlights its border. To replace those faces too, include them in the selection.',hole_vertices)
         if any(vertex in outer_vertices for vertex in ring):
             raise CircleRetry('A missing-face opening meets the outer border at the same vertex. '
                               + 'There is no unambiguous way to join a replacement at that point.')
         if not np.all(inside_many(data, ring, outer, axes, deadline)):
-            raise CircleRetry('One opening lies outside the apparent outer border when viewed '
-                              + 'toward the patch. Filling both would cross that border; '
-                              + 'Topopatch cannot '
-                              + 'tell which surface you intended to replace.')
+            raise PatchProblem.from_indices('In the projected view used to check the patch, an opening '
+                + 'falls outside the apparent outer border. This can happen on curved surfaces. '
+                + 'Show Problem Vertices highlights the opening.',hole_vertices)
     return outer
 
 

@@ -47,3 +47,28 @@ fn collapsed_polygon_keeps_complete_distinct_index_triangles() {
         && tri[0] != tri[2]
         && tri.iter().all(|&i| i < points.len())));
 }
+
+#[test]
+fn concave_cap_has_three_positive_triangles_and_an_odd_rim() {
+    let cap = [
+        [0., 0., 0.],
+        [2., 0., 0.],
+        [2., 2., 0.],
+        [1., 0.75, 0.],
+        [0., 2., 0.],
+    ];
+    let triangles = polygon(&cap);
+    assert_eq!(triangles.len(), 3);
+    let mut area = 0.;
+    for triangle in triangles {
+        let [a, b, c] = triangle.map(|i| cap[i]);
+        let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        assert!(cross > 0.);
+        area += cross / 2.;
+    }
+    assert_eq!(area, 2.75);
+    let normal = [0., 0., 1.];
+    assert!(topopatch_geometry::quadrangulate(&cap, normal).is_none());
+    let square = [cap[0], cap[1], cap[2], cap[4]];
+    assert!(topopatch_geometry::quadrangulate(&square, normal).is_some());
+}

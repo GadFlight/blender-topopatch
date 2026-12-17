@@ -1,16 +1,10 @@
 """Owned ordered diffusion rows and vectorized assembly, independent of Blender mesh handles."""
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
 import numpy as np
 from mathutils import Vector
-from .geometry_core import remaining_seconds
 from .batch_data import Flags, Floats, Integers, MeshData, integer_list
 from .batch_repair import Context as RepairContext
 from . import geometry
-from .analysis_engine import current_engine,using_native
-
-if TYPE_CHECKING:
-    from .analysis_engine import Engine, NativeDiffusion, NativeMesh
 
 type Weights = np.ndarray[tuple[int], np.dtype[np.float64]]
 
@@ -48,23 +42,9 @@ class Context:
     source_edges: Integers | None = None
     repair: RepairContext | None = None
     edge_rows: dict[int, list[int]] = field(default_factory=dict)
-    native: 'NativeDiffusion | None' = None
-    native_engine: 'Engine | None' = None
-    native_tolerance: float | None = None
-    native_source: 'NativeMesh | None' = None
-
-    def native_for(self, mesh: 'NativeMesh', tolerance: float) -> 'NativeDiffusion':
-        engine = current_engine()
-        assert engine is not None
-        if (self.native_engine is not engine or self.native_tolerance != tolerance
-                or self.native_source is not mesh):
-            self.native = engine.Diffusion(mesh,tolerance)
-            self.native_engine,self.native_tolerance,self.native_source = engine,tolerance,mesh
-        assert self.native is not None
-        return self.native
 
     def owned_rows(self, data: MeshData, vertices: list[int], deadline: float | None) -> None:
-        """Acquire stable source-edge order from owned incidence, without native disk cycles."""
+        """Acquire stable source-edge order from owned incidence."""
         data.index()
         missing = [v for v in vertices if v not in self.edge_rows]
         for start in range(0, len(missing), 256):
@@ -82,15 +62,6 @@ class Context:
         movable = self.repair.movable_rows(vertices,targets,deadline)
         if not movable:
             return dict(targets)
-        mesh = data.native_input()
-        engine = current_engine() if using_native() else None
-        if engine is not None and mesh is not None:
-            native = self.native_for(mesh,tolerance)
-            with geometry.native_call(stage, failure=True):
-                solved = native.distribute(
-                    movable, [(v,(p.x,p.y,p.z)) for v,p in targets.items()],
-                    remaining_seconds(deadline))
-            return targets | {v:Vector(p) for v,p in zip(movable,solved,strict=True)}
         self.owned_rows(data, movable, deadline)
         return targets | self.solve_positions(movable, targets, tolerance, deadline)
 

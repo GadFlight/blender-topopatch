@@ -1,66 +1,18 @@
 """Rank rectangular fills by through-paths, joined valence, flow and sampled distortion."""
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cached_property
 from heapq import heapify, heappop
 from math import acos, log, pi
 from statistics import median
 from mathutils import Vector
-from .geometry_core import remaining_seconds, native_call
 from .geometry import check_deadline, segments_cross
 from .selection_goal import symmetry_points
 from .adaptive_input import Graph
 from .batch_layout import grid_position as grid_position
-from .analysis_engine import NativeSurfaceCoordinates, NativeRimQueue, current_engine, using_native
 from .adaptive_topology import Point
 
 type Pair = tuple[int, int]
-type Sample = tuple[Point, Point] | None
-
-
-@dataclass(frozen=True)
-class Metric:
-    """Source correspondence for scoring working layouts against physical exterior edges."""
-    sample: Callable[[tuple[Point, ...], float | None], list[Sample]]
-    chart: NativeSurfaceCoordinates | None
-    strength: float
-    working_keys: frozenset[int] | None
-
-    @property
-    def keys(self) -> frozenset[int]:
-        return (self.working_keys if self.working_keys is not None else
-                frozenset() if self.chart is None else frozenset(self.chart.keys()))
-
-
-@dataclass(frozen=True)
-class BoundaryFit:
-    """Affine lattice embedding fitted to a fixed mesh boundary before interior relaxation."""
-    center: tuple[float, float, float]
-    x: float
-    y: float
-    u: tuple[float, float, float]
-    v: tuple[float, float, float]
-
-    @classmethod
-    def fit_points(cls, points: Sequence[tuple[float, float]], ring: list[Vector]) -> 'BoundaryFit':
-        count = len(ring)
-        cx = sum(x for x, _ in points) / count
-        cy = sum(y for _, y in points) / count
-        center = sum(ring, Vector()) / count
-        xx = xy = yy = 0.0
-        bx, by = Vector(), Vector()
-        for (x, y), vertex in zip(points, ring, strict=True):
-            u, v = x - cx, y - cy
-            xx, xy, yy = xx + u*u, xy + u*v, yy + v*v
-            bx += (vertex - center) * u
-            by += (vertex - center) * v
-        determinant = xx*yy - xy*xy
-        assert determinant > 0, 'A lattice boundary must span both coordinate axes'
-        u, v = (bx*yy - by*xy)/determinant, (by*xx - bx*xy)/determinant
-        return cls((center.x, center.y, center.z), cx, cy, (u.x, u.y, u.z), (v.x, v.y, v.z))
-
-    def position(self, x: float, y: float) -> Vector:
-        return Vector(self.center) + Vector(self.u)*(x - self.x) + Vector(self.v)*(y - self.y)
 
 
 @dataclass(frozen=True)
@@ -84,10 +36,8 @@ def point_hints(ring: list[Vector]) -> GridHints:
     return GridHints(symmetric=tuple(pairs))
 
 
-def graph_hints(graph: Graph, ring: tuple[int,...], deadline: float | None) -> GridHints:
-    retained=graph.point_hints(ring,deadline)
-    return (GridHints(symmetric=retained) if retained is not None else
-            point_hints([Vector(p) for p in graph.rim_points(ring)]))
+def graph_hints(graph: Graph, ring: tuple[int,...]) -> GridHints:
+    return point_hints([Vector(p) for p in graph.rim_points(ring)])
 
 
 def grid_address(index: int, width: int, height: int) -> Pair:
@@ -115,7 +65,7 @@ def continuity_cost(hints: GridHints, start: int, width: int, count: int) -> flo
 
 
 type RimFacts = tuple[list[Vector],list[list[Vector]],list[int],list[bool],
-                     tuple[tuple[tuple[Point,bool],...],...]]
+                     tuple[tuple[Point,...],...]]
 
 
 class Rim:
@@ -123,17 +73,13 @@ class Rim:
     _captured: RimFacts | None
     _graph: Graph | None
     _ring: tuple[int, ...]
-    _outside: list[list[Vector]] | None
-    metric: Metric | None
 
     def __init__(self, points: list[Vector], outside: list[list[Vector]], degrees: list[int],
-                 open_edges: list[bool], neighbors: tuple[tuple[tuple[Point,bool],...],...] = (),
-                 metric: Metric | None = None) -> None:
+                 open_edges: list[bool], neighbors: tuple[tuple[Point,...],...] = ()
+                 ) -> None:
         self._captured = (points, outside, degrees, open_edges, neighbors)
         self._graph = None
         self._ring = ()
-        self._outside = None
-        self.metric = metric
 
     def __len__(self) -> int:
         return len(self._ring) if self._captured is None else len(self._captured[0])
@@ -147,11 +93,7 @@ class Rim:
 
     @property
     def outside(self) -> list[list[Vector]]:
-        return self.exported[1] if self._outside is None else self._outside
-
-    @outside.setter
-    def outside(self, value: list[list[Vector]]) -> None:
-        self._outside = value
+        return self.exported[1]
 
     @property
     def degrees(self) -> list[int]:
@@ -162,16 +104,16 @@ class Rim:
         return self.exported[3]
 
     @property
-    def neighbors(self) -> tuple[tuple[tuple[Point,bool],...],...]:
+    def neighbors(self) -> tuple[tuple[Point,...],...]:
         return self.exported[4]
 
     @classmethod
-    def from_graph(cls, graph: Graph, count: int, metric: Metric | None = None) -> 'Rim':
-        return cls.from_ring(graph, tuple(range(count)), metric)
+    def from_graph(cls, graph: Graph, count: int) -> 'Rim':
+        return cls.from_ring(graph, tuple(range(count)))
 
     @classmethod
-    def from_ring(cls, graph: Graph, ring: tuple[int, ...], metric: Metric | None = None) -> 'Rim':
-        result = cls([],[],[],[],metric=metric)
+    def from_ring(cls, graph: Graph, ring: tuple[int, ...]) -> 'Rim':
+        result = cls([],[],[],[])
         result._captured,result._graph,result._ring = None,graph,ring
         return result
 
@@ -179,21 +121,12 @@ class Rim:
     def exported(self) -> RimFacts:
         if self._captured is not None:
             return self._captured
-        graph,ring,metric = self._graph,self._ring,self.metric
+        graph,ring = self._graph,self._ring
         assert graph is not None
-        retained = graph.native_rim(ring,None if metric is None else metric.working_keys,
-                                    None if metric is None else metric.chart)
-        if retained is not None:
-            _coordinates,neighbors,degrees,open_edges = retained
-            points = self.points
-            return (points,[[Vector(p)-points[i] for p,_ in row]
-                            for i,row in enumerate(neighbors)],degrees,open_edges,
-                    tuple(tuple(row) for row in neighbors))
         points = [Vector(graph.points[v]) for v in ring]
         boundary = set(ring)
         used = {frozenset((a, b)) for face in graph.faces for a, b in zip(face, face[1:]+face[:1])}
-        neighbors = tuple(tuple((graph.points[other], metric is not None and (
-            graph.vertex_keys[other] < 0 or graph.vertex_keys[other] in metric.keys))
+        neighbors = tuple(tuple(graph.points[other]
             for other in graph.disk[v] if other not in boundary) for v in ring)
         return (points,
             [[Vector(graph.points[other])-points[i] for other in graph.disk[v]
@@ -203,20 +136,10 @@ class Rim:
                 frozenset((v, other)) not in used for other in (ring[i-1], ring[(i+1) % len(ring)]))
              for i, v in enumerate(ring)], neighbors)
 
-    def native_queue(self, hints: GridHints, seconds: float | None, relax: bool
-                     ) -> NativeRimQueue | None:
-        if self._graph is None:
-            return None
-        metric = self.metric
-        return self._graph.native_rim_queue(
-            self._ring,None if metric is None else metric.working_keys,hints.symmetric,
-            None if metric is None else metric.chart,1. if metric is None else metric.strength,
-            seconds,relax)
 
 
-
-def geometry_score(source: Rim, start: int, width: int, normal: Vector,
-                   deadline: float | None = None) -> tuple[float, float, float, float]:
+def geometry_score(source: Rim, start: int, width: int, normal: Vector
+                   ) -> tuple[float, float, float, float]:
     ring = source.points
     count, height = len(ring), len(ring) // 2 - width
     points = ring[start:] + ring[:start]
@@ -226,35 +149,16 @@ def geometry_score(source: Rim, start: int, width: int, normal: Vector,
     # corners: omitting terminated connections falsely rewards thin ribbon grids.
     samples = {(index-start) % count for index in range(0,count,max(1,count//32))}
     samples.update((0,width,width+height,2*width+height))
-    physical: dict[Pair, tuple[Vector, Vector]] = {}
-    if source.metric is not None:
-        addresses: set[Pair] = set()
-        for index in samples:
-            i, j = grid_address(index, width, height)
-            addresses.add((i,j))
-            addresses.add((i,1 if j == 0 else height-1) if j in (0,height) else (
-                1 if i == 0 else width-1, j))
-        for fu in (.1,.5,.9):
-            for fv in (.1,.5,.9):
-                i,j = min(width-1,int(fu*width)),min(height-1,int(fv*height))
-                addresses.update(((i,j),(i+1,j),(i,j+1)))
-        keys = sorted(addresses)
-        positions = [grid_position(points,width,i,j) for i,j in keys]
-        mapped = source.metric.sample(tuple((p.x,p.y,p.z) for p in positions),deadline)
-        if any(p is None for p in mapped):
-            return float('inf'),0.,0.,0.
-        physical = {key:(Vector(p[0]),Vector(p[1])) for key,
-                    p in zip(keys,mapped,strict=True) if p is not None}
     for index in sorted(samples):
         i, j = grid_address(index, width, height)
-        vertex, local_normal = physical.get((i,j),(points[index],normal))
+        vertex = points[index]
         corner = i in (0,width) and j in (0,height)
         ni, nj = (i, 1 if j == 0 else height-1) if j in (0,height) else (1 if i == 0 else width-1,
                                                                          j)
-        inside = (physical[ni,nj][0] if physical else grid_position(points,width,ni,nj)) - vertex
-        inside -= local_normal * inside.dot(local_normal)
+        inside = grid_position(points,width,ni,nj) - vertex
+        inside -= normal * inside.dot(normal)
         for direction in source.outside[(start+index) % count]:
-            outside = direction - local_normal * direction.dot(local_normal)
+            outside = direction - normal * direction.dot(normal)
             if corner:
                 # No edge enters the patch at a grid corner. It is a terminated
                 # through-connection even if the rim edges themselves look smooth.
@@ -266,13 +170,10 @@ def geometry_score(source: Rim, start: int, width: int, normal: Vector,
     for fu in (.1, .5, .9):
         for fv in (.1, .5, .9):
             i, j = min(width-1, int(fu*width)), min(height-1, int(fv*height))
-            if physical:
-                origin, local_normal = physical[i,j]
-            else:
-                origin, local_normal = grid_position(points,width,i,j),normal
-            u = (physical[i+1,j][0] if physical else grid_position(points,width,i+1,j)) - origin
-            v = (physical[i,j+1][0] if physical else grid_position(points,width,i,j+1)) - origin
-            if min(u.length, v.length) == 0 or u.cross(v).dot(local_normal) <= 0:
+            origin = grid_position(points,width,i,j)
+            u = grid_position(points,width,i+1,j) - origin
+            v = grid_position(points,width,i,j+1) - origin
+            if min(u.length, v.length) == 0 or u.cross(v).dot(normal) <= 0:
                 distortion.append(100.0)
             else:
                 distortion.append(
@@ -307,54 +208,11 @@ def preview_valid(points: list[Vector], width: int, normal: Vector) -> bool:
     return True
 
 
-def native_queue(source: Rim, deadline: float | None, hints: GridHints, *,
-                 relax: bool = False) -> NativeRimQueue | None:
-    engine = current_engine() if using_native() else None
-    metric = source.metric
-    if engine is not None and (metric is None or metric.chart is not None):
-        seconds = remaining_seconds(deadline)
-        retained = source.native_queue(hints,seconds,relax)
-        if retained is not None:
-            return retained
-        neighbors = source.neighbors or tuple(
-            tuple((((p+v).x,(p+v).y,(p+v).z),False) for v in row) for p,
-            row in zip(source.points,source.outside,strict=True))
-        return engine.RimQueue(
-            tuple((p.x,p.y,p.z) for p in source.points), neighbors, source.degrees,
-            source.open_edges, hints.symmetric, None if metric is None else metric.chart,
-            1. if metric is None else metric.strength,
-            remaining_seconds(deadline),
-            relax)
-    return None
-
-
 def ranked_points(source: Rim, deadline: float | None, hints: GridHints, *,
                   density_target: float | None = None,
                   relax: bool = False,
                   compatible: Callable[[int,int],bool] | None = None) -> Iterator[Pair]:
     """Shortlist by density and topology, then balance flow against sampled quad quality."""
-    metric = source.metric
-    with native_call('ranking grid connectivity'):
-        queue = native_queue(source,deadline,hints,relax=relax)
-        if queue is not None:
-            if density_target is not None:
-                yield from queue.density_partitions(density_target,12)
-                return
-            while not queue.done():
-                yield from (pair for pair in queue.next()
-                            if compatible is None or compatible(*pair))
-            return
-    if metric is not None:
-        queries = tuple((p.x,p.y,p.z) for p in source.points)+tuple(
-            p for row in source.neighbors for p, working in row if working)
-        mapped = metric.sample(queries,deadline)
-        if any(p is None for p in mapped):
-            raise ValueError('A grid rim or connected working vertex lies outside its source chart.')
-        physical_rows = [p for p in mapped if p is not None]
-        interior = iter(physical_rows[len(source.points):])
-        source.outside = [[
-            Vector(next(interior)[0] if working else p)-Vector(physical_rows[i][0]) for p,
-            working in row] for i,row in enumerate(source.neighbors)]
     ring = source.points
     count, half = len(ring), len(ring) // 2
     center = sum(ring, Vector()) / count
@@ -407,7 +265,7 @@ def ranked_points(source: Rim, deadline: float | None, hints: GridHints, *,
             if not relax and not preview_valid(ordered,width,normal):
                 continue
             worst_turn, mean_turn, worst_shape, mean_shape = geometry_score(source, start, width,
-                                                                            normal, deadline)
+                                                                            normal)
             score = (structural + .25*worst_turn/9 + mean_turn/9 + 2*worst_shape + mean_shape)
             ranked.append((score,start,width))
         for _, start, width in sorted(ranked):

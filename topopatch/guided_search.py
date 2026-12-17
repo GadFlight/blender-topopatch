@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from itertools import islice
 from math import isnan
 from time import monotonic
-from typing import Literal, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 from .adaptive_topology import Patch
 from .geometry import CalculationLimit, check_deadline
 from .quad_explore import RotationPlan, rotation_plan
@@ -148,7 +148,6 @@ class CompoundMoves:
     patch: Patch
     masks: tuple[int, ...] = ()
     steps: int = 3
-    backend: Literal['auto', 'python', 'rust'] = 'auto'
     check: Callable[[], None] = lambda: None
     deadline: float | None = None
     capacity: int = 64
@@ -158,8 +157,8 @@ class CompoundMoves:
 
     def __iter__(self) -> Generator[Patch]:
         start = monotonic()
-        plan = self.plan = rotation_plan(self.patch, self.masks, backend=self.backend,
-                                         check=self.check, deadline=self.deadline)
+        plan = self.plan = rotation_plan(self.patch, self.masks, check=self.check,
+                                         deadline=self.deadline)
         self.moves.clear()
         event('guided_compound_plan', candidates=len(plan), masks=list(self.masks),
               seconds_index=monotonic()-start)
@@ -187,7 +186,6 @@ class CompoundMoves:
 
 
 def compound_neighborhood(patch: Patch, *, masks: tuple[int, ...] = (), steps: int = 3,
-                          backend: Literal['auto', 'python', 'rust'] = 'auto',
                           check: Callable[[], None] = lambda: None,
                           deadline: float | None = None, capacity: int = 64) -> CompoundMoves:
-    return CompoundMoves(patch, masks, steps, backend, check, deadline, capacity)
+    return CompoundMoves(patch, masks, steps, check, deadline, capacity)

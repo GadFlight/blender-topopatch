@@ -8,43 +8,6 @@ use crate::{
 };
 use std::collections::{BTreeSet, HashMap};
 
-/// A source candidate keeps the existing winding, diagonals and coordinates.
-pub(super) fn eligible_quads(
-    ctx: &RegionContext,
-    faces: Vec<usize>,
-    selected: bool,
-    budget: &Budget,
-) -> Result<bool, Problem> {
-    let mut points = Vec::new();
-    let mut rows = HashMap::new();
-    let mut polygons = Vec::with_capacity(faces.len());
-    for f in faces {
-        budget.check()?;
-        if f >= ctx.flags.selected_faces.len() {
-            return Err(Error::Invalid("Invalid source candidate face").into());
-        }
-        let vs = ctx.corners(f);
-        if vs.len() != 4 || selected && ctx.flags.selected_faces[f] == 0 {
-            return Ok(false);
-        }
-        let face: Vec<_> = vs
-            .iter()
-            .map(|&id| {
-                *rows.entry(id).or_insert_with(|| {
-                    points.push(ctx.point(id as usize));
-                    points.len() - 1
-                })
-            })
-            .collect();
-        if !crate::face_checks::valid_indexed(&points, &face) {
-            return Ok(false);
-        }
-        polygons.push(face);
-    }
-    ctx.require_visible(rows.keys().map(|&v| v as usize), budget)?;
-    Ok(!polygons.is_empty() && crate::band_intersection::valid(&points, &polygons, budget)?)
-}
-
 fn crop(
     ctx: &RegionContext,
     chosen: &BTreeSet<usize>,
@@ -107,6 +70,10 @@ fn crop(
         corner_edges,
     )
     .map_err(|_| Error::Invalid("Invalid local completed-quality source"))?;
+    let patch_edges: BTreeSet<_> = chosen
+        .iter()
+        .flat_map(|&f| ctx.face_edges(f).iter().map(|&e| e as usize))
+        .collect();
     let flags = vec![
         vertices
             .iter()
@@ -118,13 +85,16 @@ fn crop(
             .iter()
             .map(|&v| ctx.flags.selected_vertices[v])
             .collect(),
-        edges.iter().map(|&e| ctx.flags.selected_edges[e]).collect(),
+        edges
+            .iter()
+            .map(|&e| u8::from(patch_edges.contains(&e)))
+            .collect(),
         faces.iter().map(|f| u8::from(chosen.contains(f))).collect(),
     ];
     Ok(RegionContext::new(&mesh, flags, budget)?)
 }
 
-pub(super) fn measure(
+pub(crate) fn measure(
     ctx: &RegionContext,
     chosen: Vec<usize>,
     seconds: Option<f64>,
@@ -139,12 +109,12 @@ pub(super) fn measure(
         return Ok(quality);
     }
     let local = crop(ctx, &chosen.into_iter().collect(), &budget)?;
-    let bands = bands::selected(&local, &budget)?;
+    let (bands, _) = bands::selected(&local, &budget, true)?;
     let is_band = bands.is_some();
     let regions = if let Some(bands) = bands {
         bands
     } else {
-        selection::selected(&local, true, false, &budget)?
+        selection::selected(&local, true, true, false, &budget)?
             .into_iter()
             .map(|(r, f)| (vec![r], f))
             .collect()

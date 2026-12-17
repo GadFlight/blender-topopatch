@@ -24,13 +24,6 @@ fn area_center(points: &[[f64; 2]]) -> Option<[f64; 2]> {
     (area > 0.).then(|| std::array::from_fn(|i| origin[i] + sum[i] / (3. * area)))
 }
 
-/// Center used by explicit rings and density fans. Match mathutils rounding for these
-/// callers, including the first-edge projection basis on a nonplanar rim.
-#[pyfunction]
-pub(crate) fn fan_center(ring: Vec<Point>, normal: Point) -> PyResult<Point> {
-    visible_center(&ring, normal)
-}
-
 pub(crate) fn visible_center(ring: &[Point], normal: Point) -> PyResult<Point> {
     use crate::vector::{add, mathutils_dot, mathutils_length, mathutils_normalized, scale};
     if ring.len() < 3 || ring.iter().flatten().chain(&normal).any(|v| !v.is_finite()) {
@@ -364,24 +357,6 @@ pub(crate) fn build(
     Ok((points, faces, outer))
 }
 
-#[pyfunction]
-#[pyo3(signature=(ring,normal,mixed,seconds,max_layers=None))]
-pub(crate) fn concentric_layout(
-    py: Python<'_>,
-    ring: Vec<Point64>,
-    normal: Point64,
-    mixed: bool,
-    seconds: Option<f64>,
-    max_layers: Option<usize>,
-) -> PyResult<Layout> {
-    if !valid_seconds(seconds) {
-        return Err(Error::Invalid("Invalid concentric budget").into());
-    }
-    let budget = Budget::start(seconds);
-    py.detach(|| build(&ring, normal, mixed, &|| budget.check(), max_layers))
-        .map_err(Into::into)
-}
-
 pub(crate) fn oriented(points: &[Point], face: &[usize], normal: Point) -> bool {
     let polygon: Vec<_> = face.iter().map(|&v| points[v]).collect();
     crate::face_checks::valid(&polygon)
@@ -463,9 +438,6 @@ pub(crate) fn blend(
 mod tests;
 
 /// Select a physically acceptable fan/ring fill without exporting rejected layers.
-#[pyfunction]
-#[pyo3(signature=(ring, normal, masks, tolerance, seconds, chart=None, strength=1.))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn concentric_candidate(
     py: Python<'_>,
     ring: Vec<Point64>,
@@ -473,14 +445,10 @@ pub(crate) fn concentric_candidate(
     masks: Vec<u8>,
     tolerance: f64,
     seconds: Option<f64>,
-    chart: Option<crate::surface_coordinates::Chart>,
-    strength: f32,
 ) -> PyResult<Option<crate::work_queue::Expanded>> {
     if !valid_seconds(seconds)
         || !tolerance.is_finite()
         || tolerance < 0.
-        || !strength.is_finite()
-        || strength < 0.
         || masks.iter().any(|&mask| !(1..=7).contains(&mask))
         || masks
             .iter()
@@ -493,49 +461,33 @@ pub(crate) fn concentric_candidate(
     }
     let budget = Budget::start(seconds);
     py.detach(|| {
-        let mut limit = None;
-        loop {
-            let (points, faces, _) = match build(&ring, normal, false, &|| budget.check(), limit) {
-                Ok(built) => built,
-                Err(Error::Solve(..)) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            let layers = (points.len() - 1) / ring.len();
-            let points: Vec<Point> = points.iter().map(|p| p.map(|v| v as f32)).collect();
-            let normal = normal.map(|v| v as f32);
-            if let Some(chart) = &chart
-                && chart
-                    .project_checked(&points, &faces, strength, &budget)?
-                    .is_none()
-            {
-                if layers < 2 {
-                    return Ok(None);
-                }
-                limit = Some(layers / 2);
-                continue;
-            }
-            if crate::validation::trial_checks_owned(&points, &faces, normal, &|| budget.check())?
-                != Some(true)
-            {
-                return Ok(None);
-            }
-            if crate::reflection::maps(
-                &points.iter().map(|p| p.map(f64::from)).collect::<Vec<_>>(),
-                &faces,
-                &masks,
-                tolerance,
-                budget.remaining(),
-            )?
-            .is_none()
-            {
-                return Ok(None);
-            }
-            return Ok(Some(crate::work_queue::Expanded::mapped(
-                ring.len(),
-                points,
-                faces,
-            )));
+        let (points, faces, _) = match build(&ring, normal, false, &|| budget.check(), None) {
+            Ok(built) => built,
+            Err(Error::Solve(..)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut points: Vec<Point> = points.iter().map(|p| p.map(|v| v as f32)).collect();
+        if !crate::reflection::fit_disk(
+            ring.len(),
+            &mut points,
+            &faces,
+            &masks,
+            tolerance,
+            &budget,
+        )? {
+            return Ok(None);
         }
+        let normal = normal.map(|v| v as f32);
+        if crate::validation::trial_checks_owned(&points, &faces, normal, &|| budget.check())?
+            != Some(true)
+        {
+            return Ok(None);
+        }
+        Ok(Some(crate::work_queue::Expanded::mapped(
+            ring.len(),
+            points,
+            faces,
+        )))
     })
     .map_err(Into::into)
 }

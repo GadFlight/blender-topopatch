@@ -1,111 +1,125 @@
-"""Reconstruct a cropped square lattice from the surviving quad fan at each rim vertex."""
+"""Grow regular quad patches from the remaining face counts at a 3D rim."""
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from mathutils import Vector
-from .geometry_core import remaining_seconds, native_call
 from .geometry import check_deadline
-from .analysis_engine import current_engine, using_native
-from . import batch_trials
-from .grid_quality import BoundaryFit, GridHints, Pair
-from . import adaptive_input
+from . import adaptive_input, batch_diffusion, batch_trials
+from .grid_quality import GridHints, Pair
 
 
 @dataclass(frozen=True)
 class ClippedGrid:
-    boundary: tuple[Pair, ...]
-    cells: tuple[Pair, ...]
+    boundary: int
+    points: list[Vector]
+    cells: list[tuple[int, ...]]
 
     def continuity_cost(self, hints: GridHints) -> float:
-        cells = set(self.cells)
-        broken = 0
-        for a, b in hints.symmetric:
-            x, y = self.boundary[a]
-            u, v = self.boundary[b]
-            if x == u:
-                connected = all((x-1, j) in cells and (x, j) in cells
-                                for j in range(min(y, v), max(y, v)))
-            elif y == v:
-                connected = all((i, y-1) in cells and (i, y) in cells
-                                for i in range(min(x, u), max(x, u)))
-            else:
-                connected = False
-            broken += not connected
+        # Across a regular interior vertex only one edge is opposite the incoming edge.
+        neighbors: list[set[int]] = [set() for _ in self.points]
+        beside: dict[Pair, set[int]] = {}
+        for face in self.cells:
+            for i, v in enumerate(face):
+                a, b = face[i-1], face[(i+1)%4]
+                neighbors[v].update((a, b))
+                beside.setdefault((v, a), set()).add(b)
+                beside.setdefault((v, b), set()).add(a)
+        def connected(a: int, b: int) -> bool:
+            for start in neighbors[a]:
+                if len(beside[a, start]) != 2:
+                    continue
+                u, v = a, start
+                while v >= self.boundary:
+                    u, v = v, next(iter(neighbors[v] - beside[v, u] - {u}))
+                if v == b:
+                    return True
+            return False
+        broken = sum(not connected(a, b) for a, b in hints.symmetric)
         return 2 * broken / max(1, len(hints.symmetric))
 
 
-def available(fans: adaptive_input.Fans, deadline: float | None) -> bool:
-    engine = current_engine() if using_native() else None
-    if engine is None:
-        return infer_fans(fans, deadline) is not None
-    with native_call('checking the cropped grid boundary', failure=True):
-        return engine.has_clipped_grid(fans.counts, fans.eligible, fans.open_rim,
-            [(min(pair), max(pair)) for pair in fans.chords],
-            remaining_seconds(deadline))
-
-
-def infer_fans(fans: adaptive_input.Fans, deadline: float | None) -> ClippedGrid | None:
-    """Use only outside connectivity; refuse incomplete fans or a non-simple lattice rim.
-
-    Four quads meet at a regular vertex. With k surviving outside quads, the fill
-    needs 4-k inside quads and the lattice boundary turns k-2 quarter turns.
-    """
-    count = len(fans.counts)
-    if count < 4 or not fans.eligible or not fans.open_rim:
+def advance(ring: list[Vector], remaining: list[int], deadline: float | None,
+            project: Callable[[Vector], Vector | None]) -> ClippedGrid | None:
+    n = len(ring)
+    if (n < 4 or n%2 or len(remaining) != n or sum(remaining) != 2*n-4
+            or any(k < 1 or k > 3 for k in remaining)):
         return None
-    turns = [n-2 for n in fans.counts]
-    if sum(turns) != 4:
-        return None
-    points: list[Pair] = [(0, 0)]
-    x = y = 0
-    dx, dy = 1, 0
-    for i in range(1, count + 1):
-        check_deadline(deadline, 'tracing the cropped grid boundary')
-        x, y = x + dx, y + dy
-        turn = turns[i % count]
-        if turn == 1:
-            dx, dy = -dy, dx
-        elif turn == -1:
-            dx, dy = dy, -dx
-        if i < count:
-            points.append((x, y))
-    if (x, y) != (0, 0) or len(set(points)) != len(points):
-        return None
-    # Unit orthogonal edges can intersect only at lattice vertices. Scan each
-    # row's vertical crossings to enumerate cells without a bounding-box sweep.
-    crossings: dict[int, list[int]] = {}
-    for (x, y), (u, v) in zip(points, points[1:] + points[:1]):
-        if x == u:
-            crossings.setdefault(min(y, v), []).append(x)
-    cells: list[Pair] = []
-    for row, xs in sorted(crossings.items()):
-        check_deadline(deadline, 'enumerating cropped grid cells')
-        xs.sort()
-        if len(xs) % 2 != 0:
+    front = list(range(n))
+    points = ring.copy()
+    faces: list[tuple[int, ...]] = []
+    # A one-face corner fixes three corners of a quad. Two consecutive
+    # one-face corners fix all four and close a strip without adding a vertex.
+    while len(front) > 4:
+        check_deadline(deadline, 'advancing quad rows')
+        if len(faces) >= min(65536, n*n//16):
             return None
-        for left, right in zip(xs[::2], xs[1::2]):
-            cells.extend((column, row) for column in range(left, right))
-    boundary = dict(zip(points, range(count), strict=True))
-    for x, y in cells:
-        check_deadline(deadline, 'checking cropped grid attachments')
-        corners = ((x, y), (x+1, y), (x+1, y+1), (x, y+1))
-        for p, q in zip(corners, corners[1:] + corners[:1]):
-            a, b = boundary.get(p), boundary.get(q)
-            if a is not None and b is not None and frozenset((a, b)) in fans.chords:
+        best: tuple[bool, float, int] | None = None
+        for i, b in enumerate(front):
+            if remaining[b] != 1:
+                continue
+            a, c = front[i-1], front[(i+1)%len(front)]
+            if remaining[a] == 1:
+                continue
+            key = remaining[c] != 1, (points[a]-points[c]).length_squared, i
+            if best is None or key < best:
+                best = key
+        if best is None:
+            return None
+        grow, _, i = best
+        a, b, c = front[i-1], front[i], front[(i+1)%len(front)]
+        if grow:
+            d = len(points)
+            point = project(points[a]+(points[c]-points[b]))
+            if point is None:
                 return None
-    return ClippedGrid(tuple(points), tuple(cells)) if len(cells) > 0 else None
+            points.append(point)
+            remaining.append(4)
+            front[i] = d
+        else:
+            d = front[(i+2)%len(front)]
+            if remaining[d] == 1:
+                return None
+            del front[i]
+            del front[i%len(front)]
+        faces.append((a, b, c, d))
+        for v in faces[-1]:
+            remaining[v] -= 1
+    if any(remaining[v] != 1 for v in front):
+        return None
+    faces.append(tuple(front))
+    return ClippedGrid(n, points, faces)
+
+
+def infer_fans(fans: adaptive_input.Fans, ring: list[Vector],
+               deadline: float | None) -> ClippedGrid | None:
+    if not fans.eligible or not fans.open_rim:
+        return None
+    layout = advance(ring, [4-k for k in fans.counts], deadline, lambda p: p)
+    if layout is None:
+        return None
+    for face in layout.cells:
+        check_deadline(deadline, 'checking cropped grid attachments')
+        if any(frozenset((face[i-1], v)) in fans.chords for i, v in enumerate(face)):
+            return None
+    return layout
 
 
 def owned(ring: list[Vector], layout: ClippedGrid,
           deadline: float | None) -> batch_trials.Layout:
-    fitted = BoundaryFit.fit_points(layout.boundary, ring)
-    points = [point.copy() for point in ring]
-    vertices = dict(zip(layout.boundary, range(len(ring)), strict=True))
-    faces: list[tuple[int, ...]] = []
-    for x, y in layout.cells:
-        check_deadline(deadline, 'building the cropped grid')
-        corners = ((x, y), (x+1, y), (x+1, y+1), (x, y+1))
-        for u, v in corners:
-            if (u, v) not in vertices:
-                vertices[u, v] = len(points)
-                points.append(fitted.position(u, v))
-        faces.append(tuple(vertices[p] for p in corners))
-    return batch_trials.Layout(len(ring), points, faces)
+    points = diffuse(ring, len(layout.points), layout.cells, deadline)
+    return batch_trials.Layout(len(ring), points, layout.cells)
+
+
+def diffuse(ring: list[Vector], count: int, faces: Sequence[tuple[int,...]],
+            deadline: float | None) -> list[Vector]:
+    n = len(ring)
+    neighbors: list[set[int]] = [set() for _ in range(count)]
+    for face in faces:
+        for i, v in enumerate(face):
+            neighbors[v].update((face[i-1], face[(i+1)%4]))
+    diffusion = batch_diffusion.Context()
+    movable = list(range(n, len(neighbors)))
+    diffusion.extend([(0.,0.,0.)]*len(neighbors), [(i, sorted(neighbors[i])) for i in movable])
+    tolerance = max((p-ring[0]).length for p in ring)*1e-7
+    moved = diffusion.solve_positions(movable, dict(enumerate(ring)), tolerance, deadline)
+    points = [p.copy() for p in ring] + [moved[i] for i in movable]
+    return points

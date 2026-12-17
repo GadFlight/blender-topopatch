@@ -9,7 +9,6 @@ from numpy.typing import NDArray
 from bpy.types import (Float2Attribute, FloatVectorAttribute, Int2Attribute, IntAttribute, Mesh,
                        Object)
 from bmesh.types import BMesh
-from .analysis_engine import current_engine, using_native
 from .recovery_identity import intrinsic_collision, boolean_values
 from .batch_arrays import BlenderInt, Flags, Integers, frozen
 
@@ -137,10 +136,6 @@ def material_indices(mesh: Mesh) -> Integers:
 
 def selected_rows(snapshot: Snapshot, domain: str) -> list[int]:
     """Visible selected rows, preserving Blender element order."""
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        return engine.selected_rows(snapshot.flags['.select_' + domain].view(np.uint8),
-                                    snapshot.flags['.hide_' + domain].view(np.uint8))
     rows: NDArray[np.intp] = np.flatnonzero(
         snapshot.flags['.select_' + domain] & ~snapshot.flags['.hide_' + domain])
     return [rows.item(i) for i in range(len(rows))]

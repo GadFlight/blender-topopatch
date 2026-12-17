@@ -17,7 +17,10 @@ fn unchanged_degenerate_face_does_not_cancel_other_moves() {
     .unwrap();
     let budget = Budget::start(None);
     let mut owner = capture(&mesh, vec![0, 4], Vec::new(), None, &budget).unwrap();
-    let result = owner.run_owned(1e-5, false, None, &budget).ok().unwrap();
+    let result = owner
+        .run_owned(1e-5, false, None, 20, &budget)
+        .ok()
+        .unwrap();
     assert_eq!(result[..4], owner.source[..4]);
     assert_ne!(result[4], owner.source[4]);
     assert!(crate::face_checks::valid(&result[4..8]));

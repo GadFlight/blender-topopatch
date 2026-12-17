@@ -4,13 +4,12 @@ use crate::vector::{
     cross, mathutils_dot as dot, mathutils_length as length, mathutils_normalized as normalized,
     sub,
 };
-use crate::{Point, budget::Budget, errors::Error, surface_coordinates::Chart};
+use crate::{Point, budget::Budget, errors::Error};
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::PI;
 
 type Pair = (usize, usize);
-type Neighbor = (Point, bool);
 type RankedRim = (f64, f64, usize, usize);
 type GridChoice = (crate::work_queue::Expanded, f64, usize, usize);
 
@@ -101,7 +100,6 @@ pub(crate) fn position(p: &[Point], w: usize, i: usize, j: usize) -> Point {
         v,
     )
 }
-#[pyclass]
 pub(crate) struct RimQueue {
     pub(crate) points: std::sync::Arc<Vec<Point>>,
     outside: Vec<Vec<Point>>,
@@ -111,396 +109,43 @@ pub(crate) struct RimQueue {
     budget: Budget,
     triangle: Option<(Vec<Point>, Vec<usize>, [usize; 3])>,
     goal: Option<crate::goal_projection::GoalProjection>,
-    chart: Option<Chart>,
-    strength: f32,
     relax: bool,
     hints: Vec<Pair>,
     pub(crate) composition: Option<std::sync::Arc<Composition>>,
-    /// For a rim without a chart: its layouts are physical, so the queue applies the rule.
-    /// A chart maps working coordinates and applies its own.
+    /// Layouts with a face across one of these mirror planes are refused.
     pub(crate) seam: crate::work_queue::Seam,
 }
 
-#[cfg(test)]
-#[path = "../../tests/rim_prefilter.rs"]
-mod prefilter_tests;
-
 impl RimQueue {
-    fn next_partitions(&mut self, maps: Option<&[Vec<usize>]>) -> Result<Vec<Pair>, Error> {
-        // Keep the original batch boundaries and ordering. Only omit geometry work
-        // for partitions that Density would discard after ranking this same batch.
-        let end = (self.cursor + 32).min(self.candidates.len());
-        let mut ranked = Vec::new();
-        let n = self.points.len();
-        for i in self.cursor..end {
-            self.budget.check()?;
-            let (_, structural, start, width) = self.candidates[i];
-            if maps.is_some_and(|maps| {
-                !crate::density_plan::DensityPlan::compatible_partition(
-                    width,
-                    n / 2 - width,
-                    start,
-                    maps,
-                    n,
-                )
-            }) {
-                continue;
-            }
-            if self.relax || self.preview_valid(start, width)? {
-                ranked.push((structural + self.geometry(start, width)?, start, width));
-            }
-        }
-        self.cursor = end;
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        Ok(ranked.into_iter().map(|(_, s, w)| (s, w)).collect())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn select_circle(
-        &mut self,
-        py: Python<'_>,
-        graph: &crate::virtual_graph::Graph,
-        ring: Vec<usize>,
-        masks: Vec<u8>,
-        tolerance: f64,
-        circular: bool,
-        width: Option<usize>,
-    ) -> PyResult<(bool, Option<crate::work_queue::Expanded>)> {
-        crate::virtual_graph::validate(graph)?;
-        if ring.len() < 3 || ring.iter().any(|&v| v >= graph.points.len()) {
-            return Err(Error::Invalid("Invalid circular-grid source boundary").into());
-        }
-        let full: Vec<Point> = ring
-            .iter()
-            .map(|&v| {
-                let p = graph.points[v];
-                [p.0 as f32, p.1 as f32, p.2 as f32]
-            })
-            .collect();
-        if self.chart.as_ref().is_some_and(|chart| {
-            !chart.matches_boundary(if self.composition.is_some() {
-                self.source_boundary()
-            } else {
-                &full
-            })
-        }) {
-            return Ok((false, None));
-        }
-        let order: Vec<_> = (0..ring.len())
-            .filter(|&i| ring.len().is_multiple_of(2) || i != 1)
-            .collect();
-        if self.points.len() != order.len()
-            || order
-                .iter()
-                .zip(self.points.iter())
-                .any(|(&i, &p)| full[i] != p)
-        {
-            return Err(Error::Invalid("Circular-grid ranking belongs to another boundary").into());
-        }
-        let mut fixed_width = width;
-        loop {
-            let batch = if width.is_some() {
-                let Some(w) = fixed_width.take() else { break };
-                vec![(0, w)]
-            } else {
-                self.next(py)?
-            };
-            if batch.is_empty() {
-                break;
-            }
-            for (start, w) in batch {
-                self.budget.check()?;
-                let rolled: Vec<_> = (0..order.len())
-                    .map(|i| order[(start + i) % order.len()])
-                    .collect();
-                let mut input =
-                    py.detach(|| crate::simple_grid::grid(&full, &rolled, w, &self.budget))?;
-                if !ring.len().is_multiple_of(2) {
-                    input.2.insert(0, vec![0, 1, 2]);
-                }
-                let symmetric = |points: &[Point]| -> Result<bool, Error> {
-                    if masks.is_empty() {
-                        return Ok(true);
-                    }
-                    let points: Vec<_> = points.iter().map(|p| p.map(f64::from)).collect();
-                    crate::reflection::maps(
-                        &points,
-                        &input.2,
-                        &masks,
-                        tolerance,
-                        self.budget.remaining(),
-                    )
-                    .map(|maps| maps.is_some())
-                };
-                if !py.detach(|| symmetric(&input.1))? {
-                    continue;
-                }
-                let points = if circular {
-                    crate::inner::circularize(
-                        py,
-                        (*graph).clone(),
-                        ring.clone(),
-                        input.1.clone(),
-                        input.2.clone(),
-                        self.budget.remaining(),
-                    )?
-                } else {
-                    input.1.clone()
-                };
-                if !py.detach(|| symmetric(&points))? {
-                    continue;
-                }
-                input.1 = points;
-                input = self.combined(input);
-                if self.chart.is_none() && !self.seam.admits(&input.1, &input.2) {
-                    continue;
-                }
-                if let Some(chart) = &self.chart {
-                    let mapped = py.detach(|| {
-                        chart.project_checked(&input.1, &input.2, self.strength, &self.budget)
-                    })?;
-                    if mapped.is_none() {
-                        continue;
-                    }
-                }
-                let result = crate::work_queue::Expanded::retained(std::sync::Arc::new(input));
-                if let Some(goal) = &self.goal
-                    && py.detach(|| goal.mapped(&result, &self.budget))?.is_none()
-                {
-                    continue;
-                }
-                return Ok((true, Some(result)));
-            }
-        }
-        Ok((true, None))
-    }
-
-    fn source_boundary(&self) -> &[Point] {
-        self.composition.as_ref().map_or_else(
-            || {
-                self.triangle
-                    .as_ref()
-                    .map_or(self.points.as_slice(), |(rim, _, _)| rim.as_slice())
-            },
-            |outer| &outer.points[..outer.boundary],
-        )
-    }
-    fn combined(&self, input: crate::adaptive::Input) -> crate::adaptive::Input {
-        match &self.composition {
-            Some(outer) => outer.combined(&input),
-            None => input,
-        }
-    }
-    fn quality(&self, input: &crate::adaptive::Input) -> Result<Option<f64>, Error> {
-        if let Some(chart) = &self.chart {
-            let composed;
-            let input = if let Some(outer) = &self.composition {
-                composed = outer.combined(input);
-                &composed
-            } else {
-                input
-            };
-            let Some((physical, faces)) =
-                chart.project_checked(&input.1, &input.2, self.strength, &self.budget)?
-            else {
-                return Ok(None);
-            };
-            layout_quality(&physical, &faces, input.0, &|| self.budget.check()).map(Some)
-        } else {
-            if !self.seam.axes().is_empty() || self.goal.is_some() {
-                let composed;
-                let complete = if let Some(outer) = &self.composition {
-                    composed = outer.combined(input);
-                    &composed
-                } else {
-                    input
-                };
-                if let Some(goal) = &self.goal {
-                    let candidate = crate::work_queue::Expanded::retained(std::sync::Arc::new(
-                        complete.clone(),
-                    ));
-                    if goal.mapped(&candidate, &self.budget)?.is_none() {
-                        return Ok(None);
-                    }
-                }
-                if !self.seam.admits(&complete.1, &complete.2) {
-                    return Ok(None);
-                }
-            }
-            let inner;
-            let input = if let Some(outer) = &self.composition
-                && !outer.prefix.is_empty()
-            {
-                inner = outer.core_layout(input);
-                &inner
-            } else {
-                input
-            };
-            layout_quality(&input.1, &input.2, input.0, &|| self.budget.check()).map(Some)
-        }
-    }
-    fn sample(&self, p: Point) -> Result<Option<(Point, Point)>, Error> {
-        if let Some(chart) = &self.chart {
-            chart.metric_sample(p, self.strength)
-        } else {
-            Ok(Some((p, self.normal)))
-        }
-    }
-    fn geometry(&self, start: usize, w: usize) -> Result<f64, Error> {
-        let (n, h) = (self.points.len(), self.points.len() / 2 - w);
-        let ring: Vec<_> = (0..n).map(|i| self.points[(start + i) % n]).collect();
-        let mut cache = HashMap::new();
-        let mut sample = |i, j| -> Result<Option<(Point, Point)>, Error> {
-            if let Some(&p) = cache.get(&(i, j)) {
-                return Ok(p);
-            }
-            self.budget.check()?;
-            let p = self.sample(position(&ring, w, i, j))?;
-            cache.insert((i, j), p);
-            Ok(p)
-        };
-        let mut turns = Vec::new();
-        let mut distortion = Vec::new();
-        let mut samples: BTreeSet<_> = (0..n)
-            .step_by((n / 32).max(1))
-            .map(|i| (i + n - start) % n)
-            .collect();
-        samples.extend([0, w, w + h, 2 * w + h]);
-        for index in samples {
-            let (i, j) = address(index, w, h);
-            let corner = (i == 0 || i == w) && (j == 0 || j == h);
-            let (ni, nj) = if j == 0 || j == h {
-                (i, if j == 0 { 1 } else { h - 1 })
-            } else {
-                (if i == 0 { 1 } else { w - 1 }, j)
-            };
-            let (Some((vertex, normal)), Some((inner, _))) = (sample(i, j)?, sample(ni, nj)?)
-            else {
-                return Ok(f64::INFINITY);
-            };
-            let inside = sub(inner, vertex);
-            let inside = sub(inside, scale(normal, dot(inside, normal)));
-            for &outside in &self.outside[(start + index) % n] {
-                let outside = sub(outside, scale(normal, dot(outside, normal)));
-                if corner {
-                    turns.push(PI)
-                } else if length(inside) > 0. && length(outside) > 0. {
-                    turns.push(
-                        (-dot(normalized(inside), normalized(outside)))
-                            .clamp(-1., 1.)
-                            .acos(),
-                    );
-                    distortion.push((length(inside) / length(outside)).ln().abs());
-                }
-            }
-        }
-        for fu in [0.1, 0.5, 0.9] {
-            for fv in [0.1, 0.5, 0.9] {
-                let (i, j) = (
-                    ((fu * w as f64) as usize).min(w - 1),
-                    ((fv * h as f64) as usize).min(h - 1),
-                );
-                let (Some((origin, normal)), Some((u, _)), Some((v, _))) =
-                    (sample(i, j)?, sample(i + 1, j)?, sample(i, j + 1)?)
-                else {
-                    return Ok(f64::INFINITY);
-                };
-                let (u, v) = (sub(u, origin), sub(v, origin));
-                if length(u).min(length(v)) == 0. || dot(cross(u, v), normal) <= 0. {
-                    distortion.push(100.)
-                } else {
-                    distortion.push(
-                        (length(u) / length(v)).ln().abs()
-                            + dot(normalized(u), normalized(v)).abs(),
-                    )
-                }
-            }
-        }
-        let worst_turn = turns.iter().copied().fold(0., f64::max) / (PI / 18.);
-        let mean_turn = turns.iter().sum::<f64>() / turns.len().max(1) as f64 / (PI / 18.);
-        Ok(0.25 * worst_turn.round_ties_even() / 9.
-            + mean_turn.round_ties_even() / 9.
-            + 2. * distortion.iter().copied().fold(0., f64::max)
-            + distortion.iter().sum::<f64>() / distortion.len().max(1) as f64)
-    }
-    fn preview_valid(&self, start: usize, w: usize) -> Result<bool, Error> {
-        let (n, h) = (self.points.len(), self.points.len() / 2 - w);
-        let ring: Vec<_> = (0..n).map(|i| self.points[(start + i) % n]).collect();
-        let mut cells = BTreeSet::new();
-        for i in 0..w {
-            cells.extend([(i, 0), (i, h - 1)]);
-        }
-        for j in 0..h {
-            cells.extend([(0, j), (w - 1, j)]);
-        }
-        for u in [0.1, 0.5, 0.9] {
-            for v in [0.1, 0.5, 0.9] {
-                cells.insert((
-                    ((u * w as f64) as usize).min(w - 1),
-                    ((v * h as f64) as usize).min(h - 1),
-                ));
-            }
-        }
-        let axis = normalized(sub(ring[1], ring[0]));
-        let other = cross(self.normal, axis);
-        let mut cache = HashMap::new();
-        for (i, j) in cells {
-            self.budget.check()?;
-            let mut quad = Vec::with_capacity(4);
-            for key in [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)] {
-                quad.push(*cache.entry(key).or_insert_with(|| {
-                    let p = sub(position(&ring, w, key.0, key.1), ring[0]);
-                    [dot(p, axis), dot(p, other)]
-                }));
-            }
-            let [a, b, c, d] = [quad[0], quad[1], quad[2], quad[3]];
-            let area = [(a, b), (b, c), (c, d), (d, a)]
-                .iter()
-                .map(|(p, q)| p[0] * q[1] - p[1] * q[0])
-                .sum::<f64>();
-            if area <= 0.
-                || crate::validation::crossed(a, b, c, d)
-                || crate::validation::crossed(b, c, d, a)
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-}
-#[pymethods]
-impl RimQueue {
-    #[new]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         py: Python<'_>,
         points: Vec<Point>,
-        neighbors: Vec<Vec<Neighbor>>,
+        neighbors: Vec<Vec<Point>>,
         degrees: Vec<usize>,
         open: Vec<bool>,
         hints: Vec<Pair>,
-        chart: Option<Chart>,
-        strength: f32,
         seconds: Option<f64>,
         relax: bool,
     ) -> PyResult<Self> {
         let n = points.len();
-        if n < 4
-            || !n.is_multiple_of(2)
-            || neighbors.len() != n
+        if neighbors.len() != n
             || degrees.len() != n
             || open.len() != n
             || points.iter().flatten().any(|v| !v.is_finite())
             || neighbors
                 .iter()
                 .flatten()
-                .any(|(p, _)| p.iter().any(|v| !v.is_finite()))
+                .any(|p| p.iter().any(|v| !v.is_finite()))
             || hints.iter().any(|&(a, b)| a >= n || b >= n)
             || !crate::budget::valid_seconds(seconds)
-            || !strength.is_finite()
-            || strength < 0.
         {
             return Err(Error::Invalid("Invalid rectangular ranking input").into());
+        }
+        if n < 4 || !n.is_multiple_of(2) {
+            return Err(crate::errors::SolveError::new_err(format!(
+                "A rectangular grid needs at least four border edges and an even count. The selected border has {n}."
+            )));
         }
         let budget = Budget::start(seconds);
         py.detach(|| {
@@ -518,8 +163,6 @@ impl RimQueue {
                 candidates: Vec::new(),
                 cursor: 0,
                 budget: budget.clone(),
-                chart,
-                strength,
                 relax,
                 hints: hints.clone(),
                 triangle: None,
@@ -529,23 +172,10 @@ impl RimQueue {
             };
             for (i, row) in neighbors.into_iter().enumerate() {
                 budget.check()?;
-                let origin = result
-                    .sample(result.points[i])?
-                    .ok_or(Error::Invalid("Rim outside source chart"))?
-                    .0;
-                let mut outside = Vec::new();
-                for (p, working) in row {
-                    let point = if working {
-                        result
-                            .sample(p)?
-                            .ok_or(Error::Invalid("Exterior outside source chart"))?
-                            .0
-                    } else {
-                        p
-                    };
-                    outside.push(sub(point, origin));
-                }
-                result.outside.push(outside);
+                let origin = result.points[i];
+                result
+                    .outside
+                    .push(row.into_iter().map(|p| sub(p, origin)).collect());
             }
             let area = (0..n)
                 .map(|i| {
@@ -626,129 +256,33 @@ impl RimQueue {
         })
         .map_err(PyErr::from)
     }
-    #[allow(clippy::too_many_arguments)]
-    fn circle_grid_retained(
-        &mut self,
-        py: Python<'_>,
-        graph: &crate::graph_context::GraphContext,
-        ring: Vec<usize>,
-        masks: Vec<u8>,
-        tolerance: f64,
-        circular: bool,
-        width: Option<usize>,
-    ) -> PyResult<(bool, Option<crate::work_queue::Expanded>)> {
-        self.select_circle(py, &graph.graph, ring, masks, tolerance, circular, width)
+
+    pub(crate) fn next(&mut self, py: Python<'_>) -> PyResult<Vec<Pair>> {
+        py.detach(|| self.next_partitions(None))
+            .map_err(PyErr::from)
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn circle_grid(
-        &mut self,
-        py: Python<'_>,
-        graph: crate::virtual_graph::Graph,
-        ring: Vec<usize>,
-        masks: Vec<u8>,
-        tolerance: f64,
-        circular: bool,
-        width: Option<usize>,
-    ) -> PyResult<(bool, Option<crate::work_queue::Expanded>)> {
-        self.select_circle(py, &graph, ring, masks, tolerance, circular, width)
+
+    pub(crate) fn done(&self) -> bool {
+        self.cursor == self.candidates.len()
     }
-    /// The first 32 chart-ranked partitions, preceded on a low-density source by
-    /// rectangles closest to its face count that continue every symmetric edge pair.
-    pub(crate) fn loop_partitions(
-        &mut self,
-        py: Python<'_>,
-        reference: Option<usize>,
-    ) -> PyResult<Vec<Pair>> {
-        let n = self.points.len();
-        let mut pairs = Vec::new();
-        while pairs.len() < 32 && !self.done() {
-            pairs.extend(self.next(py)?);
-        }
-        pairs.truncate(32);
-        if let Some(cells) = reference.filter(|v| *v > 0 && *v <= n) {
-            let half = n / 2;
-            if let Some(width) = (1..half).min_by_key(|&w| (w * (half - w)).abs_diff(cells)) {
-                let mut preferred: Vec<_> = (0..n)
-                    .filter(|&i| {
-                        self.hints
-                            .iter()
-                            .all(|&(a, b)| continues(a, b, i, width, n))
-                    })
-                    .map(|i| (i, width))
-                    .collect();
-                let mut seen: BTreeSet<_> = preferred.iter().copied().collect();
-                preferred.extend(pairs.into_iter().filter(|p| seen.insert(*p)));
-                return Ok(preferred);
-            }
-        }
-        Ok(pairs)
-    }
-    /// The queue ranks the even remainder. Fit, validate and score the full odd disk,
-    /// including its fixed triangle, for every grid partition.
-    fn set_triangle(&mut self, rim: Vec<Point>, corner: usize) -> PyResult<()> {
-        let n = rim.len();
-        if n != self.points.len() + 1
-            || n < 5
-            || n.is_multiple_of(2)
-            || corner >= n
-            || rim.iter().flatten().any(|v| !v.is_finite())
-        {
-            return Err(Error::Invalid("Invalid odd grid boundary").into());
-        }
-        let order: Vec<_> = (0..n)
-            .map(|i| (corner + n - 1 + i) % n)
-            .filter(|&i| i != corner)
-            .collect();
-        if !order
+
+    /// Structural order breaks ties between alignments at the requested face count.
+    pub(crate) fn density_partitions(&self, target: f64, limit: usize) -> Vec<Pair> {
+        let mut ranked: Vec<_> = self
+            .candidates
             .iter()
-            .zip(self.points.iter())
-            .all(|(&i, p)| rim[i] == *p)
-        {
-            return Err(Error::Invalid("Triangle does not match the ranked grid boundary").into());
-        }
-        self.triangle = Some((rim, order, [(corner + n - 1) % n, corner, (corner + 1) % n]));
-        Ok(())
+            .enumerate()
+            .map(|(index, &(_, _, start, width))| {
+                let count = width * (self.points.len() / 2 - width);
+                ((count as f64 - target).abs(), index, (start, width))
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        ranked.into_iter().take(limit).map(|r| r.2).collect()
     }
-    fn set_goal(&mut self, goal: crate::goal_projection::GoalProjection) {
-        self.goal = Some(goal);
-    }
-    /// Join every grid this queue builds to fixed outer rings before it is mapped, ranked
-    /// and returned. `core` lists the rings' innermost vertices in this queue's rim order.
-    fn compose(
-        &mut self,
-        boundary: usize,
-        points: Vec<Point>,
-        faces: Vec<Vec<usize>>,
-        core: Vec<usize>,
-    ) -> PyResult<()> {
-        let rim = self
-            .triangle
-            .as_ref()
-            .map_or(self.points.as_slice(), |(rim, _, _)| rim);
-        if boundary > points.len()
-            || core.len() != rim.len()
-            || core
-                .iter()
-                .zip(rim.iter())
-                .any(|(&v, rim)| points.get(v) != Some(rim))
-            || points.iter().flatten().any(|v| !v.is_finite())
-            || faces
-                .iter()
-                .any(|face| face.len() < 3 || face.iter().any(|&v| v >= points.len()))
-        {
-            return Err(Error::Invalid("Outer rings do not end on this grid rim").into());
-        }
-        self.composition = Some(std::sync::Arc::new(Composition {
-            boundary,
-            points,
-            faces,
-            order: (0..core.len()).collect(),
-            core,
-            prefix: Vec::new(),
-        }));
-        Ok(())
-    }
-    #[pyo3(signature=(normal,masks,tolerance,fans=None))]
+}
+
+impl RimQueue {
     pub(crate) fn best_grid(
         &mut self,
         py: Python<'_>,
@@ -756,14 +290,7 @@ impl RimQueue {
         masks: Vec<u8>,
         tolerance: f64,
         fans: Option<crate::clipped_grid::FanEvidence>,
-    ) -> PyResult<(bool, Option<GridChoice>)> {
-        if self
-            .chart
-            .as_ref()
-            .is_some_and(|chart| !chart.matches_boundary(self.source_boundary()))
-        {
-            return Ok((false, None));
-        }
+    ) -> PyResult<Option<GridChoice>> {
         if normal.iter().any(|v| !v.is_finite()) {
             return Err(Error::Invalid("Invalid grid normal").into());
         }
@@ -772,7 +299,16 @@ impl RimQueue {
             if counts.len() != self.points.len() {
                 return Err(Error::Invalid("Clipped grid fan count differs from the rim").into());
             }
-            py.detach(|| crate::clipped_grid::infer(&counts, eligible, open_rim, &chords, &budget))?
+            py.detach(|| {
+                crate::clipped_grid::infer(
+                    &self.points,
+                    &counts,
+                    eligible,
+                    open_rim,
+                    &chords,
+                    &budget,
+                )
+            })?
         } else {
             None
         };
@@ -798,6 +334,24 @@ impl RimQueue {
         // Keep the two historical search passes and their attempt limits.
         let mut best: Option<(f64, usize, usize, crate::work_queue::Expanded)> = None;
         // Repeated results cannot beat the improving incumbent, but still consume attempt slots.
+        let rated = |input, base: f64, continuity: f64, start: usize, width: usize| {
+            let score = crate::candidate_audit::Score::new(
+                &budget,
+                None,
+                vec![
+                    ("base", base),
+                    ("extra", continuity),
+                    ("total", base + continuity),
+                ],
+                [base + continuity, start as f64, width as f64],
+            );
+            crate::work_queue::Expanded::retained(std::sync::Arc::new(input)).assessed(
+                &budget,
+                "simple grid",
+                score,
+                &[],
+            )
+        };
         let mut fitted = BTreeSet::new();
         'passes: for repair in [false, true] {
             self.cursor = 0;
@@ -866,9 +420,7 @@ impl RimQueue {
                                         .count() as f64
                                     / self.hints.len().max(1) as f64;
                                 Ok(Some((
-                                    crate::work_queue::Expanded::retained(std::sync::Arc::new(
-                                        input,
-                                    )),
+                                    rated(input, score, continuity, start, width),
                                     score + continuity,
                                 )))
                             },
@@ -930,10 +482,10 @@ impl RimQueue {
                     let Some(score) = self.quality(&input)? else {
                         return Ok(None);
                     };
-                    let score = score + clipped.continuity(&self.hints, &budget)?;
+                    let continuity = clipped.continuity(&self.hints, &budget)?;
                     Ok(Some((
-                        crate::work_queue::Expanded::retained(std::sync::Arc::new(input)),
-                        score,
+                        rated(input, score, continuity, 0, 0),
+                        score + continuity,
                     )))
                 },
             )?;
@@ -943,21 +495,343 @@ impl RimQueue {
                 best = Some((score, 0, 0, candidate));
             }
         }
-        Ok((
-            true,
-            best.map(|(score, start, width, candidate)| {
-                let candidate = if self.composition.is_some() {
-                    crate::work_queue::Expanded::retained(std::sync::Arc::new(
-                        self.combined(candidate.input.as_ref().clone()),
-                    ))
-                } else {
-                    candidate
-                };
-                (candidate, score, start, width)
-            }),
-        ))
+        Ok(best.map(|(score, start, width, candidate)| {
+            let candidate = if self.composition.is_some() {
+                crate::work_queue::Expanded::retained(std::sync::Arc::new(
+                    self.combined(candidate.input.as_ref().clone()),
+                ))
+                .with_origins_from(&candidate)
+            } else {
+                candidate
+            };
+            (candidate, score, start, width)
+        }))
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/rim_prefilter.rs"]
+mod prefilter_tests;
+
+impl RimQueue {
+    fn next_partitions(&mut self, maps: Option<&[Vec<usize>]>) -> Result<Vec<Pair>, Error> {
+        // Keep the original batch boundaries and ordering. Only omit geometry work
+        // for partitions that Density would discard after ranking this same batch.
+        let end = (self.cursor + 32).min(self.candidates.len());
+        let mut ranked = Vec::new();
+        let n = self.points.len();
+        for i in self.cursor..end {
+            self.budget.check()?;
+            let (_, structural, start, width) = self.candidates[i];
+            if maps.is_some_and(|maps| {
+                !crate::density_plan::DensityPlan::compatible_partition(
+                    width,
+                    n / 2 - width,
+                    start,
+                    maps,
+                    n,
+                )
+            }) {
+                continue;
+            }
+            if self.relax || self.preview_valid(start, width)? {
+                ranked.push((structural + self.geometry(start, width)?, start, width));
+            }
+        }
+        self.cursor = end;
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        Ok(ranked.into_iter().map(|(_, s, w)| (s, w)).collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_circle(
+        &mut self,
+        py: Python<'_>,
+        graph: &crate::virtual_graph::Graph,
+        ring: Vec<usize>,
+        masks: Vec<u8>,
+        tolerance: f64,
+        circular: bool,
+        width: Option<usize>,
+    ) -> PyResult<Option<crate::work_queue::Expanded>> {
+        crate::virtual_graph::validate(graph)?;
+        if ring.len() < 3 || ring.iter().any(|&v| v >= graph.points.len()) {
+            return Err(Error::Invalid("Invalid circular-grid source boundary").into());
+        }
+        let full: Vec<Point> = ring
+            .iter()
+            .map(|&v| {
+                let p = graph.points[v];
+                [p.0 as f32, p.1 as f32, p.2 as f32]
+            })
+            .collect();
+        let order: Vec<_> = (0..ring.len())
+            .filter(|&i| ring.len().is_multiple_of(2) || i != 1)
+            .collect();
+        if self.points.len() != order.len()
+            || order
+                .iter()
+                .zip(self.points.iter())
+                .any(|(&i, &p)| full[i] != p)
+        {
+            return Err(Error::Invalid("Circular-grid ranking belongs to another boundary").into());
+        }
+        let mut fixed_width = width;
+        loop {
+            let batch = if width.is_some() {
+                let Some(w) = fixed_width.take() else { break };
+                vec![(0, w)]
+            } else {
+                self.next(py)?
+            };
+            if batch.is_empty() {
+                break;
+            }
+            for (start, w) in batch {
+                self.budget.check()?;
+                let rolled: Vec<_> = (0..order.len())
+                    .map(|i| order[(start + i) % order.len()])
+                    .collect();
+                let mut input =
+                    py.detach(|| crate::simple_grid::grid(&full, &rolled, w, &self.budget))?;
+                if !ring.len().is_multiple_of(2) {
+                    input.2.insert(0, vec![0, 1, 2]);
+                }
+                let symmetric = |points: &[Point]| -> Result<bool, Error> {
+                    if masks.is_empty() {
+                        return Ok(true);
+                    }
+                    let points: Vec<_> = points.iter().map(|p| p.map(f64::from)).collect();
+                    crate::reflection::maps(
+                        &points,
+                        &input.2,
+                        &masks,
+                        tolerance,
+                        self.budget.remaining(),
+                    )
+                    .map(|maps| maps.is_some())
+                };
+                if !py.detach(|| symmetric(&input.1))? {
+                    continue;
+                }
+                let points = if circular {
+                    let owned = py.detach(|| (*graph).clone());
+                    crate::inner::circularize(
+                        py,
+                        owned,
+                        ring.clone(),
+                        input.1.clone(),
+                        input.2.clone(),
+                        self.budget.remaining(),
+                    )?
+                } else {
+                    input.1.clone()
+                };
+                if !py.detach(|| symmetric(&points))? {
+                    continue;
+                }
+                input.1 = points;
+                input = self.combined(input);
+                if !self.seam.admits(&input.1, &input.2) {
+                    continue;
+                }
+                let result = crate::work_queue::Expanded::retained(std::sync::Arc::new(input));
+                if let Some(goal) = &self.goal
+                    && py.detach(|| goal.mapped(&result, &self.budget))?.is_none()
+                {
+                    continue;
+                }
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
+    fn combined(&self, input: crate::adaptive::Input) -> crate::adaptive::Input {
+        match &self.composition {
+            Some(outer) => outer.combined(&input),
+            None => input,
+        }
+    }
+    fn quality(&self, input: &crate::adaptive::Input) -> Result<Option<f64>, Error> {
+        if !self.seam.axes().is_empty() || self.goal.is_some() {
+            let composed;
+            let complete = if let Some(outer) = &self.composition {
+                composed = outer.combined(input);
+                &composed
+            } else {
+                input
+            };
+            if let Some(goal) = &self.goal {
+                let candidate =
+                    crate::work_queue::Expanded::retained(std::sync::Arc::new(complete.clone()));
+                if goal.mapped(&candidate, &self.budget)?.is_none() {
+                    return Ok(None);
+                }
+            }
+            if !self.seam.admits(&complete.1, &complete.2) {
+                return Ok(None);
+            }
+        }
+        let inner;
+        let input = if let Some(outer) = &self.composition
+            && !outer.prefix.is_empty()
+        {
+            inner = outer.core_layout(input);
+            &inner
+        } else {
+            input
+        };
+        layout_quality(&input.1, &input.2, input.0, &|| self.budget.check()).map(Some)
+    }
+    fn geometry(&self, start: usize, w: usize) -> Result<f64, Error> {
+        let (n, h) = (self.points.len(), self.points.len() / 2 - w);
+        let ring: Vec<_> = (0..n).map(|i| self.points[(start + i) % n]).collect();
+        let mut cache = HashMap::new();
+        let normal = self.normal;
+        let mut sample = |i, j| -> Result<Point, Error> {
+            if let Some(&p) = cache.get(&(i, j)) {
+                return Ok(p);
+            }
+            self.budget.check()?;
+            let p = position(&ring, w, i, j);
+            cache.insert((i, j), p);
+            Ok(p)
+        };
+        let mut turns = Vec::new();
+        let mut distortion = Vec::new();
+        let mut samples: BTreeSet<_> = (0..n)
+            .step_by((n / 32).max(1))
+            .map(|i| (i + n - start) % n)
+            .collect();
+        samples.extend([0, w, w + h, 2 * w + h]);
+        for index in samples {
+            let (i, j) = address(index, w, h);
+            let corner = (i == 0 || i == w) && (j == 0 || j == h);
+            let (ni, nj) = if j == 0 || j == h {
+                (i, if j == 0 { 1 } else { h - 1 })
+            } else {
+                (if i == 0 { 1 } else { w - 1 }, j)
+            };
+            let (vertex, inner) = (sample(i, j)?, sample(ni, nj)?);
+            let inside = sub(inner, vertex);
+            let inside = sub(inside, scale(normal, dot(inside, normal)));
+            for &outside in &self.outside[(start + index) % n] {
+                let outside = sub(outside, scale(normal, dot(outside, normal)));
+                if corner {
+                    turns.push(PI)
+                } else if length(inside) > 0. && length(outside) > 0. {
+                    turns.push(
+                        (-dot(normalized(inside), normalized(outside)))
+                            .clamp(-1., 1.)
+                            .acos(),
+                    );
+                    distortion.push((length(inside) / length(outside)).ln().abs());
+                }
+            }
+        }
+        for fu in [0.1, 0.5, 0.9] {
+            for fv in [0.1, 0.5, 0.9] {
+                let (i, j) = (
+                    ((fu * w as f64) as usize).min(w - 1),
+                    ((fv * h as f64) as usize).min(h - 1),
+                );
+                let (origin, u, v) = (sample(i, j)?, sample(i + 1, j)?, sample(i, j + 1)?);
+                let (u, v) = (sub(u, origin), sub(v, origin));
+                if length(u).min(length(v)) == 0. || dot(cross(u, v), normal) <= 0. {
+                    distortion.push(100.)
+                } else {
+                    distortion.push(
+                        (length(u) / length(v)).ln().abs()
+                            + dot(normalized(u), normalized(v)).abs(),
+                    )
+                }
+            }
+        }
+        let worst_turn = turns.iter().copied().fold(0., f64::max) / (PI / 18.);
+        let mean_turn = turns.iter().sum::<f64>() / turns.len().max(1) as f64 / (PI / 18.);
+        Ok(0.25 * worst_turn.round_ties_even() / 9.
+            + mean_turn.round_ties_even() / 9.
+            + 2. * distortion.iter().copied().fold(0., f64::max)
+            + distortion.iter().sum::<f64>() / distortion.len().max(1) as f64)
+    }
+    fn preview_valid(&self, start: usize, w: usize) -> Result<bool, Error> {
+        let (n, h) = (self.points.len(), self.points.len() / 2 - w);
+        let ring: Vec<_> = (0..n).map(|i| self.points[(start + i) % n]).collect();
+        let mut cells = BTreeSet::new();
+        for i in 0..w {
+            cells.extend([(i, 0), (i, h - 1)]);
+        }
+        for j in 0..h {
+            cells.extend([(0, j), (w - 1, j)]);
+        }
+        for u in [0.1, 0.5, 0.9] {
+            for v in [0.1, 0.5, 0.9] {
+                cells.insert((
+                    ((u * w as f64) as usize).min(w - 1),
+                    ((v * h as f64) as usize).min(h - 1),
+                ));
+            }
+        }
+        let axis = normalized(sub(ring[1], ring[0]));
+        let other = cross(self.normal, axis);
+        let mut cache = HashMap::new();
+        for (i, j) in cells {
+            self.budget.check()?;
+            let mut quad = Vec::with_capacity(4);
+            for key in [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)] {
+                quad.push(*cache.entry(key).or_insert_with(|| {
+                    let p = sub(position(&ring, w, key.0, key.1), ring[0]);
+                    [dot(p, axis), dot(p, other)]
+                }));
+            }
+            let [a, b, c, d] = [quad[0], quad[1], quad[2], quad[3]];
+            let area = [(a, b), (b, c), (c, d), (d, a)]
+                .iter()
+                .map(|(p, q)| p[0] * q[1] - p[1] * q[0])
+                .sum::<f64>();
+            if area <= 0.
+                || crate::validation::crossed(a, b, c, d)
+                || crate::validation::crossed(b, c, d, a)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+impl RimQueue {
+    /// The first 32 ranked partitions, preceded on a low-density source by
+    /// rectangles closest to its face count that continue every symmetric edge pair.
+    pub(crate) fn loop_partitions(
+        &mut self,
+        py: Python<'_>,
+        reference: Option<usize>,
+    ) -> PyResult<Vec<Pair>> {
+        let n = self.points.len();
+        let mut pairs = Vec::new();
+        while pairs.len() < 32 && !self.done() {
+            pairs.extend(self.next(py)?);
+        }
+        pairs.truncate(32);
+        if let Some(cells) = reference.filter(|v| *v > 0 && *v <= n) {
+            let half = n / 2;
+            if let Some(width) = (1..half).min_by_key(|&w| (w * (half - w)).abs_diff(cells)) {
+                let mut preferred: Vec<_> = (0..n)
+                    .filter(|&i| {
+                        self.hints
+                            .iter()
+                            .all(|&(a, b)| continues(a, b, i, width, n))
+                    })
+                    .map(|i| (i, width))
+                    .collect();
+                let mut seen: BTreeSet<_> = preferred.iter().copied().collect();
+                preferred.extend(pairs.into_iter().filter(|p| seen.insert(*p)));
+                return Ok(preferred);
+            }
+        }
+        Ok(pairs)
+    }
     pub(crate) fn density_plan(
         &mut self,
         py: Python<'_>,
@@ -993,29 +867,6 @@ impl RimQueue {
             )
         })
         .map_err(Into::into)
-    }
-
-    /// Structural order breaks ties between alignments at the requested face count.
-    pub(crate) fn density_partitions(&self, target: f64, limit: usize) -> Vec<Pair> {
-        let mut ranked: Vec<_> = self
-            .candidates
-            .iter()
-            .enumerate()
-            .map(|(index, &(_, _, start, width))| {
-                let count = width * (self.points.len() / 2 - width);
-                ((count as f64 - target).abs(), index, (start, width))
-            })
-            .collect();
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        ranked.into_iter().take(limit).map(|r| r.2).collect()
-    }
-
-    pub(crate) fn next(&mut self, py: Python<'_>) -> PyResult<Vec<Pair>> {
-        py.detach(|| self.next_partitions(None))
-            .map_err(PyErr::from)
-    }
-    pub(crate) fn done(&self) -> bool {
-        self.cursor == self.candidates.len()
     }
 }
 /// Simple Fill's area/density and edge distortion preference, shared with source mapping.
@@ -1090,22 +941,4 @@ pub(crate) fn layout_quality(
         + 2. * worst
         + total / faces.len() as f64
         + 0.05 * angle_error / corners.max(1) as f64)
-}
-
-#[pyfunction]
-pub(crate) fn score_layout(
-    py: Python<'_>,
-    points: pyo3::buffer::PyBuffer<f32>,
-    faces: Vec<Vec<usize>>,
-    boundary: usize,
-    seconds: Option<f64>,
-) -> PyResult<f64> {
-    if !crate::budget::valid_seconds(seconds) {
-        return Err(Error::Invalid("Invalid layout quality budget").into());
-    }
-    let budget = Budget::start(seconds);
-    let storage = crate::mesh_input::read(py, points, 3)?;
-    let (points, _) = storage.as_chunks::<3>();
-    py.detach(|| layout_quality(points, &faces, boundary, &|| budget.check()))
-        .map_err(Into::into)
 }

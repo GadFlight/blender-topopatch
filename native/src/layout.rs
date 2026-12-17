@@ -1,7 +1,6 @@
 //! Quad topology templates generated inside parallel native candidate jobs.
 use crate::adaptive::Layout;
 use crate::errors::Error;
-use crate::vector::{add, scale, sub};
 use std::collections::BTreeMap;
 
 pub type Transition = (usize, i32, usize, usize);
@@ -229,47 +228,4 @@ fn reduction_band(
         }
     }
     Ok(band)
-}
-
-pub(crate) struct BoundaryFit {
-    center: crate::Point,
-    x: f64,
-    y: f64,
-    u: crate::Point,
-    v: crate::Point,
-}
-impl BoundaryFit {
-    pub(crate) fn new(points: &[[f64; 2]], ring: &[crate::Point]) -> Result<Self, Error> {
-        let count = ring.len() as f64;
-        let x = points.iter().map(|&[x, _]| x).sum::<f64>() / count;
-        let y = points.iter().map(|&[_, y]| y).sum::<f64>() / count;
-        let center = crate::vector::mean(ring.iter().copied());
-        let (mut xx, mut xy, mut yy) = (0., 0., 0.);
-        let (mut bx, mut by) = ([0.; 3], [0.; 3]);
-        for (&[px, py], &vertex) in points.iter().zip(ring) {
-            let (u, v) = (px - x, py - y);
-            xx += u * u;
-            xy += u * v;
-            yy += v * v;
-            bx = add(bx, scale(sub(vertex, center), u));
-            by = add(by, scale(sub(vertex, center), v));
-        }
-        let determinant = xx * yy - xy * xy;
-        if determinant <= 0. {
-            return Err(Error::Invalid("A lattice boundary must span both axes"));
-        }
-        Ok(Self {
-            center,
-            x,
-            y,
-            u: scale(sub(scale(bx, yy), scale(by, xy)), 1. / determinant),
-            v: scale(sub(scale(by, xx), scale(bx, xy)), 1. / determinant),
-        })
-    }
-    pub(crate) fn position(&self, [x, y]: [f64; 2]) -> crate::Point {
-        add(
-            add(self.center, scale(self.u, x - self.x)),
-            scale(self.v, y - self.y),
-        )
-    }
 }

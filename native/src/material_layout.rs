@@ -2,83 +2,17 @@
 use crate::Point64;
 use crate::budget::{Budget, valid_seconds};
 use crate::errors::Error;
-use crate::flow::{Geometry, OutsideContext, OutsideInput, layout_cost};
+use crate::flow::{Geometry, OutsideContext, OutsideInput};
 use crate::region_context::untangle::LayoutBoundary;
 use crate::vector::{cross, distance, dot, sub};
 use pyo3::prelude::*;
 use std::collections::BTreeMap;
 
 type Edge = (usize, usize);
-#[pyfunction]
-pub(crate) fn material_repairs(groups: Vec<Vec<usize>>, failed: Vec<usize>) -> Vec<Vec<usize>> {
-    let mut required = Vec::new();
-    let mut optional = Vec::new();
-    for group in groups {
-        if group.iter().any(|i| failed.contains(i)) {
-            required.extend(group);
-        } else {
-            optional.push(group);
-        }
-    }
-    let mut choices = vec![required.clone()];
-    for (i, group) in optional.iter().take(6).enumerate() {
-        let mut single = required.clone();
-        single.extend(group);
-        choices.push(single.clone());
-        for second in &optional[..i] {
-            let mut pair = single.clone();
-            pair.extend(second);
-            choices.push(pair);
-        }
-    }
-    choices
-}
-/// The domain subsets worth assembling: none, the required repairs or the first families,
-/// everything, and for a density target each family left out in turn.
-#[pyfunction]
-pub(crate) fn material_choices(
-    families: Vec<Vec<usize>>,
-    failed: Vec<usize>,
-    parts: usize,
-    scan: bool,
-    density: bool,
-) -> Vec<Vec<usize>> {
-    let all: Vec<_> = (0..parts).collect();
-    let mut choices = vec![Vec::new()];
-    if failed.is_empty() {
-        choices.push(all.clone());
-        let offered = if scan {
-            families.len()
-        } else {
-            families.len().min(6)
-        };
-        choices.extend(families[..offered].iter().cloned());
-    } else {
-        choices.extend(material_repairs(families.clone(), failed));
-        choices.push(all.clone());
-    }
-    if density && (3..=6).contains(&families.len()) {
-        for family in &families {
-            choices.push(
-                all.iter()
-                    .copied()
-                    .filter(|i| !family.contains(i))
-                    .collect(),
-            );
-        }
-    }
-    for choice in &mut choices {
-        choice.sort_unstable();
-        choice.dedup();
-    }
-    choices
-}
-
 type Piece = (Vec<usize>, Vec<Point64>, Vec<Vec<usize>>);
 /// Join one alternative per material domain into a whole-disk layout for each choice.
 /// A domain uses its proposal when the choice names it and its source faces otherwise.
 /// Border vertices are shared by source index; `positions` holds each one's coordinates.
-#[pyfunction]
 pub(crate) fn material_assemble(
     py: Python<'_>,
     ring: Vec<usize>,
@@ -155,32 +89,30 @@ fn flat_cell(q: [Point64; 4]) -> bool {
         })
 }
 
+/// The first of the `missing` faces that no surface of `faces` in its slot covers, if any.
 /// A convex planar quad represents the same surface with either diagonal.
-#[pyfunction]
 pub(crate) fn material_diagonals(
     faces: Vec<(Vec<usize>, i32)>,
     missing: Vec<(Vec<usize>, i32)>,
-    points: BTreeMap<usize, Point64>,
-) -> PyResult<Option<usize>> {
-    let flat = |a, b, c, d| -> Result<bool, Error> {
+    point: impl Fn(usize) -> Point64,
+) -> Option<usize> {
+    let flat = |a, b, c, d| {
         let mut quad = [[0.; 3]; 4];
         for (p, v) in quad.iter_mut().zip([a, b, c, d]) {
-            *p = *points
-                .get(&v)
-                .ok_or(Error::Invalid("Missing material vertex"))?;
+            *p = point(v);
         }
-        Ok(flat_cell(quad))
+        flat_cell(quad)
     };
-    let triangles = |face: &[usize]| -> Result<Vec<[usize; 3]>, Error> {
-        Ok(match *face {
+    let triangles = |face: &[usize]| -> Vec<[usize; 3]> {
+        match *face {
             [a, b, c] => vec![[a, b, c]],
-            [a, b, c, d] if flat(a, b, c, d)? => vec![[a, b, c], [a, c, d]],
+            [a, b, c, d] if flat(a, b, c, d) => vec![[a, b, c], [a, c, d]],
             _ => Vec::new(),
-        })
+        }
     };
     let mut thirds = BTreeMap::<(usize, usize, i32), Vec<usize>>::new();
     for (face, slot) in faces {
-        for tri in triangles(&face)? {
+        for tri in triangles(&face) {
             for i in 0..3 {
                 let (a, b, c) = (tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]);
                 thirds
@@ -191,9 +123,9 @@ pub(crate) fn material_diagonals(
         }
     }
     for (index, (face, slot)) in missing.into_iter().enumerate() {
-        let parts = triangles(&face)?;
+        let parts = triangles(&face);
         if parts.is_empty() {
-            return Ok(Some(index));
+            return Some(index);
         }
         for tri in parts {
             let mut covered = false;
@@ -210,7 +142,7 @@ pub(crate) fn material_diagonals(
                     continue;
                 };
                 for &d in ab {
-                    if !tri.contains(&d) && bc.contains(&d) && flat(a, b, c, d)? {
+                    if !tri.contains(&d) && bc.contains(&d) && flat(a, b, c, d) {
                         covered = true;
                         break;
                     }
@@ -220,29 +152,17 @@ pub(crate) fn material_diagonals(
                 }
             }
             if !covered {
-                return Ok(Some(index));
+                return Some(index);
             }
         }
     }
-    Ok(None)
+    None
 }
-fn edges(face: &[usize]) -> impl Iterator<Item = Edge> + '_ {
+pub(crate) fn edges(face: &[usize]) -> impl Iterator<Item = Edge> + '_ {
     face.iter()
         .copied()
         .zip(face.iter().copied().cycle().skip(1))
         .take(face.len())
-}
-
-#[pyfunction]
-#[pyo3(signature=(faces, labels, seconds=None))]
-pub(crate) fn material_domains(
-    py: Python<'_>,
-    faces: Vec<Vec<usize>>,
-    labels: Vec<i32>,
-    seconds: Option<f64>,
-) -> PyResult<Vec<(Vec<usize>, Vec<usize>)>> {
-    let budget = Budget::checked(seconds)?;
-    Ok(py.detach(|| connected_domains(&faces, &labels, &budget))?)
 }
 
 type Domains = Vec<(Vec<usize>, Vec<usize>)>;
@@ -252,6 +172,26 @@ pub(crate) fn connected_domains(
     labels: &[i32],
     budget: &Budget,
 ) -> Result<Domains, Error> {
+    Ok(domain_loops(faces, labels, budget)?
+        .into_iter()
+        .map(|(members, mut loops)| {
+            let rim = if loops.len() == 1 {
+                loops.pop().unwrap()
+            } else {
+                Vec::new()
+            };
+            (members, rim)
+        })
+        .collect())
+}
+
+type DomainLoops = (Vec<usize>, Vec<Vec<usize>>);
+
+pub(crate) fn domain_loops(
+    faces: &[Vec<usize>],
+    labels: &[i32],
+    budget: &Budget,
+) -> Result<Vec<DomainLoops>, Error> {
     budget.check()?;
     if faces.len() != labels.len() {
         return Err(Error::Invalid("Invalid material domain input"));
@@ -295,52 +235,38 @@ pub(crate) fn connected_domains(
                 simple &= next.insert(a, b).is_none();
             }
         }
-        let mut ring = Vec::new();
-        if let Some(&start) = next.keys().next() {
+        let mut loops = Vec::new();
+        while let Some(&start) = next.keys().next() {
+            let mut ring = Vec::new();
             let mut v = start;
             while let Some(w) = next.remove(&v) {
                 budget.check()?;
                 ring.push(v);
                 v = w;
             }
-            simple &= v == start && next.is_empty();
+            simple &= v == start && ring.len() >= 3;
+            loops.push(ring);
         }
         if !simple {
-            ring.clear();
+            loops.clear();
         }
         members.sort_unstable();
-        out.push((members, ring));
+        out.push((members, loops));
     }
     Ok(out)
 }
 
-type Labeled = (Vec<Point64>, Vec<Vec<usize>>, Vec<i32>);
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature=(boundary, layouts, outside, seconds=None, masks=Vec::new(), tolerance=0.00002, target=None, guide=None, fitted=Vec::new()))]
-pub(crate) fn material_layout(
-    py: Python<'_>,
-    boundary: usize,
-    layouts: Vec<Labeled>,
-    outside: OutsideInput,
-    seconds: Option<f64>,
-    masks: Vec<u8>,
-    tolerance: f64,
-    target: Option<f64>,
-    guide: Option<crate::physical_relax::GuideMesh>,
-    fitted: Vec<usize>,
-) -> PyResult<(usize, Vec<Point64>, bool)> {
-    admitted_layout(
-        py, boundary, layouts, outside, seconds, masks, tolerance, target, guide, fitted, None,
-    )
-    .map(|(index, (points, _), limited)| (index, points, limited))
-}
+type Labeled = crate::material_crossings::Layout;
+use crate::candidate_audit::{Link, Score as AuditScore};
+pub(crate) use crate::fill_score::Rank as LayoutRank;
+type Admitted = (usize, Geometry, bool, LayoutRank, Link);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admitted_layout(
     py: Python<'_>,
     boundary: usize,
     layouts: Vec<Labeled>,
+    parents: Vec<Vec<Link>>,
     outside: OutsideInput,
     seconds: Option<f64>,
     masks: Vec<u8>,
@@ -348,8 +274,10 @@ pub(crate) fn admitted_layout(
     target: Option<f64>,
     guide: Option<crate::physical_relax::GuideMesh>,
     fitted: Vec<usize>,
-    exterior: Option<LayoutBoundary<'_>>,
-) -> PyResult<(usize, Geometry, bool)> {
+    exterior: LayoutBoundary<'_>,
+    interval: Option<[f64; 2]>,
+    seam_width: Option<f64>,
+) -> PyResult<Admitted> {
     if !valid_seconds(seconds) {
         return Err(Error::Invalid("Invalid material time limit").into());
     }
@@ -357,20 +285,23 @@ pub(crate) fn admitted_layout(
         let budget = Budget::start(seconds);
         let ctx = OutsideContext::new(outside);
         let mut best = None;
-        let score = |g: &Geometry, budget: &Budget| -> Result<f64, Error> {
+        let source = crate::disk_input::RowSource::for_faces(exterior.source, exterior.replaced, &budget)?;
+        let rating = |g: &Geometry, cost: f64, budget: &Budget| {
+            let points = g.0.iter().map(|p| p.map(|x| x as f32)).collect::<Vec<_>>();
+            source.rank(&points, &g.1, exterior.replaced.len(), target, cost, budget)
+        };
+        let record=|g:&Geometry,labels:&[i32],rank:LayoutRank,stage,inputs:Vec<Link>,flow:Option<crate::flow::Score>|{
+            let input=crate::candidate_audit::Geometry::Precise(std::sync::Arc::new((boundary,g.0.clone(),g.1.clone())));
+            let mut score=AuditScore::ranked(rank);
+            if let Some(flow)=flow {score=score.flow(&flow);}
+            if let Some([lo,hi])=interval {score=score.term("lower",lo).term("upper",hi);}
+            budget.journal.record(stage,input,labels,score,inputs)
+        };
+        let score = |g: &Geometry, budget: &Budget| -> Result<_, Error> {
             let check = || budget.check();
-            let (flow, (mean, worst, _)) = if g.1.iter().all(|face| face.len() == 4) {
-                ctx.rank(g, &check)?
-            } else {
-                ctx.validate_candidate(g, &check)?;
-                let [mean, worst, third] =
-                    crate::explore::polygon_shape_checked(&g.0, &g.1, &check)?;
-                (
-                    crate::flow::evaluate(g, &ctx.0, &ctx.1, &ctx.2, &check)?,
-                    (mean, worst, third),
-                )
-            };
-            Ok(layout_cost(mean, worst, flow.path_cost))
+            ctx.validate_candidate(g,&check)?;
+            let flow=crate::flow::evaluate(g,&ctx.0,&ctx.1,&ctx.2,&check)?;
+            Ok((rating(g, flow.cost(Default::default()), budget)?,flow))
         };
         let valid = |g: &Geometry, check_exterior: bool, budget: &Budget| {
             budget.check()?;
@@ -382,9 +313,9 @@ pub(crate) fn admitted_layout(
                     return Ok(false);
                 }
             }
-            Ok(crate::band_intersection::valid(&points, &g.1, budget)?
-                && (!check_exterior
-                    || exterior.map_or(Ok(true), |e| e.clear(&points, &g.1, budget))?))
+            // The initial join has already checked contacts. Edits invalidate that check.
+            Ok(!check_exterior || (crate::band_intersection::valid(&points, &g.1, budget)?
+                && exterior.clear(&points, &g.1, budget)?))
         };
         let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
         let mut longest_trial = 0.0_f64;
@@ -398,8 +329,8 @@ pub(crate) fn admitted_layout(
             {
                 return Err(Error::Invalid("Invalid material layout"));
             }
-            if let Some(maps) = crate::reflection::maps(
-                &layout.0,
+            if let Some(maps) = crate::reflection::generated_maps(
+                boundary, &layout.0,
                 &layout.1,
                 &masks,
                 tolerance,
@@ -411,28 +342,106 @@ pub(crate) fn admitted_layout(
         if ordered.is_empty() && !masks.is_empty() {
             return Err(Error::Reflection);
         }
-        let has_fitted = ordered.iter().any(|(i, _, _)| fitted.contains(i));
-        let count_error = |count: usize| {
-            target.map_or(0., |n| {
-                let error = (n - count as f64).abs();
-                if has_fitted && error <= n * 0.01 {
-                    0.
-                } else {
-                    error
-                }
-            })
-        };
-        ordered.sort_by(|(_, a, _), (_, b, _)| {
-            count_error(a.1.len()).total_cmp(&count_error(b.1.len()))
-        });
-        for (i, (points, faces, labels), maps) in ordered {
-            let error = count_error(faces.len());
-            if best
-                .as_ref()
-                .is_some_and(|((old, _), _, _, _, _)| error > *old)
+        let count_error = |count: usize| target.map_or(0., |n| (count as f64/n).ln().abs());
+        let mut ranked = Vec::with_capacity(ordered.len());
+        for (i, layout, maps) in ordered {
+            let error = count_error(layout.1.len());
+            let mut seam = 0.;
+            if let (Some(width), Some(target)) = (seam_width, target)
+                && let Some((arcs, _)) = crate::material_crossings::arcs(
+                    &layout.0, &layout.1, &layout.2, boundary, &budget,
+                )?
             {
-                break;
+                let closed: Vec<_> = arcs.iter().filter(|(key, _)| key.2 == usize::MAX).collect();
+                if !closed.is_empty() {
+                    let seam_error = closed
+                        .iter()
+                        .map(|(_, p)| {
+                            let perimeter = p
+                                .windows(2)
+                                .map(|w| distance(layout.0[w[0]], layout.0[w[1]]))
+                                .sum::<f64>();
+                            ((p.len() - 1) as f64 * width / perimeter.max(1e-12))
+                                .ln()
+                                .abs()
+                        })
+                        .sum::<f64>()
+                        / closed.len() as f64;
+                    let mut incidence = vec![0usize; layout.0.len()];
+                    for f in &layout.1 {
+                        for &v in f {
+                            incidence[v] += 1;
+                        }
+                    }
+                    let turns = incidence[boundary..]
+                        .iter()
+                        .map(|&n| n.abs_diff(4))
+                        .sum::<usize>();
+                    seam = seam_error + turns as f64 / layout.1.len() as f64;
+                    if trace {eprintln!("material candidate {i} faces={} seam_counts={:?} target={target:.1} width={width:.5} turns={turns} error={error:.3}",layout.1.len(),closed.iter().map(|(_,p)|p.len()-1).collect::<Vec<_>>());}
+                }
             }
+            ranked.push((error, seam, i, layout, maps));
+        }
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let guide = guide.as_ref().map(|mesh| crate::physical_relax::guide(mesh, &budget)).transpose()?;
+        let improve = |g: &mut Geometry, labels: &[i32], cost: &mut LayoutRank, link:&mut Link| -> Result<(), Error> {
+            if let Some(surface) = &guide {
+                let raw = crate::work_queue::Expanded::mapped(
+                    boundary,
+                    g.0.iter().map(|p| p.map(|x| x as f32)).collect(),
+                    g.1.clone(),
+                );
+                let fixed = crate::disk_input::recovery::seam_vertices(&g.1, labels);
+                let mut groups = BTreeMap::<i32, std::collections::BTreeSet<usize>>::new();
+                for (face, &slot) in g.1.iter().zip(labels) {
+                    budget.check()?;
+                    groups.entry(slot).or_default().extend(
+                        face.iter()
+                            .copied()
+                            .filter(|&v| v >= boundary && fixed.binary_search(&v).is_err()),
+                    );
+                }
+                for corners_only in [true, false] {
+                    let Ok(relaxed) = crate::physical_relax::smooth_passes(
+                        &raw,
+                        &masks,
+                        tolerance,
+                        &fixed,
+                        &budget,
+                        Some(surface),
+                        corners_only,
+                    )?
+                    else {
+                        continue;
+                    };
+                    for vertices in groups.values() {
+                        let mut trial = g.clone();
+                        for &i in vertices {
+                            trial.0[i] = relaxed.input.1[i].map(f64::from);
+                        }
+                        let (value,flow) = score(&trial, &budget)?;
+                        let evidence=record(&trial,labels,value,"material smoothing",vec![link.clone()],Some(flow));
+                        if value < *cost && valid(&trial, true, &budget)? {
+                            *link=evidence;
+                            *g = trial;
+                            *cost = value;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        // Keep directional misses available as reserves, but never let one
+        // displace a fitting candidate inside the interval being searched.
+        let key = |rank: LayoutRank, g: &Geometry| {
+            let ratio = g.1.len() as f64 / exterior.replaced.len() as f64;
+            let outside = interval.is_some_and(|[lo,hi]| !(lo<=ratio && ratio<hi));
+            let excess = if crate::budget::current_refinement().1 { 0. } else { rank.excess };
+            (excess, outside, rank.cost)
+        };
+        let mut crossed_join = false;
+        for (_, seam, i, (points, faces, labels), maps) in ranked {
             // Leave time for another validation and the final mirror check.
             if best.is_some() && budget.remaining().is_some_and(|s| s < 3. * longest_trial) {
                 ranking_limited = true;
@@ -441,17 +450,12 @@ pub(crate) fn admitted_layout(
             let started = std::time::Instant::now();
             let mut g: Geometry = (points, faces);
             let assessment = (|| {
-                if let Some(exterior) = exterior
-                    && !exterior.join(&mut g.0, &mut g.1, &labels, &masks, &maps, &budget)?
+                if !exterior.join(&mut g.0, &mut g.1, &labels, &masks, &maps, &budget)?
                 {
+                    crossed_join = true;
                     if trace {
-                        eprintln!("material layout {i} refused at the exterior");
+                        eprintln!("material layout {i} still crossed after joining");
                     }
-                    return Ok(None);
-                }
-                let cost = score(&g, &budget)?;
-                let rank = (error, cost);
-                if best.as_ref().is_some_and(|(old, _, _, _, _)| rank >= *old) {
                     return Ok(None);
                 }
                 if !valid(&g, false, &budget)? {
@@ -460,10 +464,37 @@ pub(crate) fn admitted_layout(
                     }
                     return Ok(None);
                 }
-                Ok(Some((rank, maps)))
+                let (mut rank,flow) = score(&g, &budget)?;
+                // Compare the best valid placement of each joined topology.
+                let mut link=record(&g,&labels,rank,"material join",parents[i].clone(),Some(flow));
+                match improve(&mut g, &labels, &mut rank,&mut link) {
+                    Ok(()) | Err(Error::Solve(..)) => (),
+                    Err(Error::Timeout) => ranking_limited = true,
+                    Err(e) => return Err(e),
+                }
+                if seam!=0. {
+                    rank=rank.adjusted(seam);
+                    link=record(&g,&labels,rank,"seam spacing",vec![link],None);
+                }
+                if trace {
+                    eprintln!("material scored {i} faces={} rank={rank:?}", g.1.len());
+                }
+                let order=key(rank,&g);
+                link=budget.journal.rescore(&link,"material comparison",
+                    AuditScore::ranked(rank).ordered([order.0,f64::from(order.1),order.2]));
+                if best.as_ref().is_some_and(|(old, _, other, _, _, _)| order >= key(*old,other)) {
+                    return Ok(None);
+                }
+                Ok(Some((rank, maps, link)))
             })();
             match assessment {
-                Ok(Some((rank, maps))) => best = Some((rank, i, g, labels, maps)),
+                Ok(Some((rank, maps, link))) => {
+                    best = Some((rank, i, g, labels, maps,link));
+                    // All generated density alternatives compete, even under First Found.
+                    if crate::budget::current_refinement().1 && target.is_none() {
+                        break;
+                    }
+                }
                 // One alternative that cannot be scored leaves the others competing.
                 Ok(None) | Err(Error::Solve(..)) => (),
                 Err(Error::Timeout) if best.is_some() => {
@@ -474,16 +505,19 @@ pub(crate) fn admitted_layout(
             }
             longest_trial = longest_trial.max(started.elapsed().as_secs_f64());
         }
-        let ((_, mut cost), index, mut g, labels, maps) = best.ok_or(Error::Solve(
-            "No joined material fill passed the face and intersection checks.",
+        let (mut cost, index, mut g, labels, maps,mut link) = best.ok_or(Error::Solve(
+            if crossed_join {
+                "No joined material fill passed the geometry checks. An attempted fill crossed itself or intersected faces outside the patch."
+            } else {
+                "The tested fills could not be joined along the material boundaries."
+            },
             0,
         ))?;
         if ranking_limited {
-            return Ok((index, g, true));
+            return Ok((index, g, true, cost,link));
         }
-        let seam_moves = !fitted.contains(&index);
-        if !seam_moves && guide.is_none() {
-            return Ok((index, g, false));
+        if fitted.contains(&index) || target.is_some() {
+            return Ok((index, g, false, cost,link));
         }
         // Leave time for the caller to validate and publish this feasible layout.
         let budget = Budget::start(
@@ -516,7 +550,7 @@ pub(crate) fn admitted_layout(
         };
         let (incident, seam) = match setup() {
             Ok(value) => value,
-            Err(Error::Timeout) => return Ok((index, g, true)),
+            Err(Error::Timeout) => return Ok((index, g, true, cost,link)),
             Err(e) => return Err(e),
         };
         let source = g.0.clone();
@@ -525,7 +559,7 @@ pub(crate) fn admitted_layout(
         let mut winner = g.0.clone();
         let refined = (|| -> Result<(), Error> {
             let mut arcs = Vec::new();
-            for (&v, neighbors) in seam.iter().filter(|_| seam_moves) {
+            for (&v, neighbors) in &seam {
                 budget.check()?;
                 if maps.iter().any(|map| position_order(map[v], v).is_lt())
                     || v < boundary
@@ -549,14 +583,15 @@ pub(crate) fn admitted_layout(
                 .then(|| crate::flow::SeamScore::new(&ctx, &g, &budget))
                 .transpose()?;
             let base_cost = cost;
+            let base_link=link.clone();
             for reverse in [false, true].into_iter().filter(|_| !arcs.is_empty()) {
-                let mut beam = vec![(base_cost, source.clone())];
+                let mut beam = vec![(base_cost, source.clone(),base_link.clone())];
                 let mut attempts = 0;
                 for step in 0..arcs.len() {
                     budget.check()?;
                     let (_, v, a, b) = arcs[if reverse { arcs.len() - 1 - step } else { step }];
                     let mut choices = beam.clone();
-                    for (_, current) in &beam {
+                    for (_, current,parent) in &beam {
                         for target in [a, b] {
                             if attempts >= 48 {
                                 break;
@@ -637,6 +672,8 @@ pub(crate) fn admitted_layout(
                                 .as_ref()
                                 .unwrap()
                                 .cost(&ctx, &g, &source, &budget)?;
+                            let value = rating(&g, value, &budget)?;
+                            let evidence=record(&g,&labels,value,"seam movement",vec![parent.clone()],None);
                             if choices
                                 .iter()
                                 .filter(|candidate| candidate.0 <= value)
@@ -651,12 +688,13 @@ pub(crate) fn admitted_layout(
                             }
                             if value < cost {
                                 cost = value;
+                                link=evidence.clone();
                                 winner.clone_from(&g.0);
                             }
-                            choices.push((value, g.0.clone()));
+                            choices.push((value, g.0.clone(),evidence));
                         }
                     }
-                    choices.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    choices.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                     choices.truncate(2);
                     beam = choices;
                     if attempts >= 48 {
@@ -664,49 +702,7 @@ pub(crate) fn admitted_layout(
                     }
                 }
             }
-            if let Some(mesh) = guide {
-                let surface = crate::physical_relax::guide(&mesh, &budget)?;
-                let raw = crate::work_queue::Expanded::mapped(
-                    boundary,
-                    winner.iter().map(|p| p.map(|x| x as f32)).collect(),
-                    g.1.clone(),
-                );
-                let fixed: Vec<_> = seam.keys().copied().collect();
-                let mut groups = BTreeMap::<i32, std::collections::BTreeSet<usize>>::new();
-                for (face, &slot) in g.1.iter().zip(&labels) {
-                    budget.check()?;
-                    groups.entry(slot).or_default().extend(
-                        face.iter()
-                            .copied()
-                            .filter(|&v| v >= boundary && !seam.contains_key(&v)),
-                    );
-                }
-                for corners_only in [true, false] {
-                    let Ok(relaxed) = crate::physical_relax::smooth_passes(
-                        &raw,
-                        &masks,
-                        tolerance,
-                        &fixed,
-                        &budget,
-                        Some(&surface),
-                        corners_only,
-                    )?
-                    else {
-                        continue;
-                    };
-                    for vertices in groups.values() {
-                        g.0.clone_from(&winner);
-                        for &i in vertices {
-                            g.0[i] = relaxed.input.1[i].map(f64::from);
-                        }
-                        let value = score(&g, &budget)?;
-                        if value < cost && valid(&g, true, &budget)? {
-                            winner.clone_from(&g.0);
-                            cost = value;
-                        }
-                    }
-                }
-            }
+
             Ok(())
         })();
         let limited = match refined {
@@ -714,12 +710,11 @@ pub(crate) fn admitted_layout(
             Err(Error::Timeout) => true,
             Err(e) => return Err(e),
         };
-        Ok((index, (winner, g.1), limited || ranking_limited))
+        Ok((index, (winner, g.1), limited || ranking_limited, cost,link))
     })
     .map_err(Into::into)
 }
 
-#[pyfunction]
 pub(crate) fn material_reflect(
     mut points: Vec<Point64>,
     mut faces: Vec<Vec<usize>>,
@@ -734,30 +729,10 @@ pub(crate) fn material_reflect(
     }
     if mask.count_ones() % 2 == 1 {
         for face in &mut faces {
-            face.reverse();
+            if let Some(tail) = face.get_mut(1..) {
+                tail.reverse();
+            }
         }
     }
     (points, faces)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::material_repairs;
-
-    #[test]
-    fn repairs_keep_failed_families_and_pair_six_sound_ones() {
-        let groups = (0..10).map(|i| if i == 1 { vec![1, 2] } else { vec![i] });
-        let choices = material_repairs(groups.filter(|g| g != &[2]).collect(), vec![2, 5]);
-        assert_eq!(choices.len(), 22);
-        assert_eq!(
-            choices[..4],
-            [
-                vec![1, 2, 5],
-                vec![1, 2, 5, 0],
-                vec![1, 2, 5, 3],
-                vec![1, 2, 5, 3, 0]
-            ]
-        );
-        assert!(choices.iter().all(|choice| !choice.contains(&9)));
-    }
 }

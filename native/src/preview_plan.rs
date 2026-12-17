@@ -21,7 +21,7 @@ pub(crate) struct Frontier {
 /// and never trade against it; `quad_search.layout_rank` is the Python counterpart.
 pub(crate) fn layout_rank((m, s): LayoutAssessment) -> [f64; 8] {
     [
-        crate::flow::layout_cost(s.0, s.1, m.path_cost),
+        m.cost(Default::default()),
         s.0,
         s.1,
         (m.considered - m.exits) as f64 / m.considered.max(1) as f64,
@@ -81,12 +81,10 @@ impl Frontier {
             || ordinary)
     }
 }
-#[pyclass(frozen)]
 pub(crate) struct FullPlan {
     pub(crate) source: Arc<PreviewContext>,
     pub(crate) initial: Vec<Spec>,
     deferred: Specs,
-    partitions: usize,
 }
 impl FullPlan {
     fn queue(
@@ -115,84 +113,15 @@ impl FullPlan {
         valences: &[usize],
         check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<Self, Error> {
-        let (initial, deferred, partitions) = Specs::full_plan(&source.ring, valences, check)?;
+        let (initial, deferred, _) = Specs::full_plan(&source.ring, valences, check)?;
         Ok(Self {
             source,
             initial,
             deferred,
-            partitions,
         })
     }
 }
-#[pymethods]
 impl FullPlan {
-    #[getter]
-    fn initial_count(&self) -> usize {
-        self.initial.len()
-    }
-    pub(crate) fn poles(
-        &self,
-        py: Python<'_>,
-        counts: Vec<i32>,
-        eligible: bool,
-        chords: Vec<(usize, usize)>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::adaptive::PreviewPortfolio> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid pole preview budget").into());
-        }
-        py.detach(|| {
-            Self::poles_owned(
-                self.source.clone(),
-                counts,
-                eligible,
-                chords,
-                &crate::budget::Budget::start(seconds),
-            )
-        })
-        .map_err(Into::into)
-    }
-    pub(crate) fn sectors(
-        &self,
-        py: Python<'_>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::adaptive::PreviewPortfolio> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid sector preview budget").into());
-        }
-        py.detach(|| {
-            Self::sectors_owned(self.source.clone(), &crate::budget::Budget::start(seconds))
-        })
-        .map_err(Into::into)
-    }
-    pub(crate) fn clipped(
-        &self,
-        py: Python<'_>,
-        counts: Vec<i32>,
-        eligible: bool,
-        open_rim: bool,
-        chords: Vec<(usize, usize)>,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<crate::adaptive::PreviewPortfolio>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid cropped preview budget").into());
-        }
-        py.detach(|| {
-            Self::clipped_owned(
-                self.source.clone(),
-                counts,
-                eligible,
-                open_rim,
-                chords,
-                &crate::budget::Budget::start(seconds),
-            )
-        })
-        .map_err(Into::into)
-    }
-    #[getter]
-    fn deferred_partitions(&self) -> usize {
-        self.partitions
-    }
     pub(crate) fn deferred_queue(
         &self,
         seconds: Option<f64>,
@@ -215,7 +144,6 @@ impl FullPlan {
         )
     }
 }
-#[pyclass]
 pub(crate) struct DeferredQueue {
     queue: LayoutQueue,
     context: usize,
@@ -223,9 +151,7 @@ pub(crate) struct DeferredQueue {
     pending: usize,
     generated: usize,
 }
-#[pymethods]
 impl DeferredQueue {
-    #[pyo3(signature=(admit=true))]
     pub(crate) fn take_ready(&mut self, py: Python<'_>, admit: bool) -> PyResult<Option<Expanded>> {
         loop {
             while admit && self.pending < 64 {
@@ -249,19 +175,8 @@ impl DeferredQueue {
             }
         }
     }
-    fn rank(&self, py: Python<'_>, candidate: &Expanded) -> PyResult<LayoutAssessment> {
-        self.queue.rank(py, candidate)
-    }
     pub(crate) fn close(&mut self, py: Python<'_>) {
         self.queue.close(py)
-    }
-    #[getter]
-    fn generated(&self) -> usize {
-        self.generated
-    }
-    #[getter]
-    fn active_jobs(&self) -> usize {
-        self.queue.stats().3
     }
 }
 

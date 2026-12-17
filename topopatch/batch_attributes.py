@@ -4,6 +4,7 @@ import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
+from .surface_nearest import nearest_point
 from .analysis_engine import current_engine, using_native
 from .batch_arrays import Floats, Integers, integer_list
 
@@ -60,7 +61,7 @@ def surface_samples(source: Floats, offsets: Integers, corners: Integers, querie
     for i,query in enumerate(queries):
         target = query.item(0),query.item(1),query.item(2)
         origin = Vector(target)
-        point,_,face,distance = tree.find_nearest(origin)
+        point,_,face,distance = nearest_point(tree,origin)
         if point is None or face is None or distance is None:
             raise ValueError('Attribute transfer requires at least one donor face')
         owner = faces[face]

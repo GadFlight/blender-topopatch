@@ -5,9 +5,6 @@ from .batch_data import Flags, Integers, MeshData, frozen
 
 def flags(data: MeshData) -> Flags:
     """Boundary fans qualify; isolated, wire, overfull and disconnected fans do not."""
-    native = data.native_input()
-    if native is not None:
-        return np.frombuffer(native.manifold_flags(), dtype=np.bool_)
     return fallback(data)
 
 

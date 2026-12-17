@@ -1,7 +1,5 @@
 """Coarse boundary grouping and exact-count refinement of shared quad cells."""
 from math import ceil
-from .geometry_core import remaining_seconds, native_call
-from .analysis_engine import current_engine, using_native
 from mathutils import Vector
 from .adaptive_topology import Patch, Point
 from .geometry import check_deadline
@@ -77,21 +75,6 @@ def balanced_counts(faces: tuple[tuple[int, ...], ...], count: int, total: int,
     return [assigned[group] for group in groups]
 
 
-def expand(patch: Patch, boundary: tuple[Point, ...], starts: tuple[int, ...],
-           spacing: int, deadline: float | None = None) -> Patch | None:
-    check_deadline(deadline, 'expanding coarse layout')
-    engine = current_engine() if using_native() else None
-    if engine is None:
-        return expand_reference(patch, boundary, starts, spacing, deadline)
-    with native_call('expanding coarse layout in Rust'):
-        result = engine.expand_coarse(patch.points, patch.faces, boundary, starts, spacing,
-                                      remaining_seconds(deadline))
-    if result is None:
-        return None
-    points, faces = result
-    return Patch(len(boundary), tuple(points), tuple(faces))
-
-
 def strip_counts(faces: tuple[tuple[int, ...], ...], starts: tuple[int, ...], count: int,
                  deadline: float | None = None) -> tuple[
                      dict[tuple[int, int], tuple[int, int]], dict[tuple[int, int], int]] | None:
@@ -123,7 +106,7 @@ def strip_counts(faces: tuple[tuple[int, ...], ...], starts: tuple[int, ...], co
     return {edge: root(edge) for edge in edges}, counts
 
 
-def expand_reference(patch: Patch, boundary: tuple[Point, ...], starts: tuple[int, ...],
+def expand(patch: Patch, boundary: tuple[Point, ...], starts: tuple[int, ...],
            spacing: int, deadline: float | None = None) -> Patch | None:
     """Rectangularly refine each quad; opposite-edge strip classes share integer counts.
 

@@ -3,15 +3,16 @@ from dataclasses import dataclass
 from collections import deque
 from collections.abc import Callable
 from itertools import combinations
+from math import sqrt
 import numpy as np
+from numpy.typing import NDArray
 from mathutils import Vector
-from .geometry_core import remaining_seconds, native_call
-from .symmetry import reflected
+from .symmetry import MIRROR_DISTANCE, reflected
 from .batch_arrays import Integers, frozen, integer_list
 from .batch_regions import Selection, Region, Band, smallest_enclosure, enclosed_sides, closed_boundary
 from .batch_outward import Patch
 from .batch_data import Incidence, MeshData, matching_faces, cycle_keys
-from .geometry import check_deadline, PatchProblem, CircleRetry
+from .geometry import CalculationLimit, check_deadline, PatchProblem, CircleRetry, SeparatePatches
 from .symmetry import SymmetryError
 from . import batch_selection as selection_input
 from . import batch_path as path_routing
@@ -20,7 +21,6 @@ from . import batch_trials as trials
 from . import batch_bands
 from . import batch_region_resolve as resolve
 from .analysis_engine import NativeRegionImage
-from .analysis_engine import current_engine, using_native
 from .batch_constraints import Constraints
 
 
@@ -28,12 +28,6 @@ def boundary_variants(data: MeshData, faces: frozenset[int],
                       deadline: float | None) -> list[set[int]]:
     """Whole-face expansion and trimming by one edge-adjacent row; no quad is cut."""
     check_deadline(deadline, 'preparing boundary recovery')
-    native = data.native_input()
-    if native is not None:
-        with native_call('preparing boundary recovery'):
-            return [set(rows) for rows in native.boundary_variants(sorted(faces),
-                data.source.flags['.hide_poly'].view(np.uint8),
-                remaining_seconds(deadline))]
     data.index_edges()
     expanded, trimmed = set(faces), set(faces)
     for face in sorted(faces):
@@ -54,17 +48,6 @@ def cleanse_variants(data: MeshData, faces: frozenset[int], deadline: float | No
 def cleanse_edits(data: MeshData, faces: frozenset[int],
                      deadline: float | None, *, runs_only: bool = False) -> list[tuple[bool,list[int]]]:
     """Try local edits and short connected runs along the original one-step band."""
-    native = data.native_input()
-    if native is not None:
-        with native_call('preparing local border cleansing'):
-            queue = native.border_recoveries(
-                sorted(faces),data.source.flags['.hide_poly'].view(np.uint8),
-                remaining_seconds(deadline),False,False)
-            native_results: list[tuple[bool,list[int]]] = []
-            while (delta:=queue.take(False)) is not None:
-                if not runs_only or len(delta[1])>1:
-                    native_results.append(delta)
-            return native_results
     expanded, trimmed = boundary_variants(data, faces, deadline)
     edges: dict[tuple[int, ...], int] = {}
     for face in sorted(faces):
@@ -142,28 +125,26 @@ class RecoveryCandidates:
     rows: Callable[[], list[tuple[bool,list[int]]]] | None = None
     paired: Callable[[], list[tuple[bool,list[int]]]] | None = None
 
-    def take(self, minimal_only: bool) -> set[int] | None:
-        while self.pending:
-            edit = self.pending.popleft()
-            if not minimal_only or len(edit[1])<=1:
-                return recovery_faces(self.faces,edit)
+    def take(self) -> set[int] | None:
+        if self.pending:
+            return recovery_faces(self.faces,self.pending.popleft())
         if self.singles is not None:
             singles,self.singles=self.singles,None
             self.pending.extend(singles())
-            return self.take(minimal_only)
-        if not minimal_only and self.runs is not None:
+            return self.take()
+        if self.runs is not None:
             runs,self.runs=self.runs,None
             self.pending.extend(runs())
-            return self.take(False)
-        if not minimal_only and self.paired is not None:
+            return self.take()
+        if self.paired is not None:
             paired, self.paired = self.paired, None
             self.pending.extend(paired())
-            return self.take(False)
+            return self.take()
         # Whole rows are the largest edit, tried after every short edit and pair.
-        if not minimal_only and self.rows is not None:
+        if self.rows is not None:
             rows,self.rows=self.rows,None
             self.pending.extend(rows())
-            return self.take(False)
+            return self.take()
         return None
 
 
@@ -215,7 +196,6 @@ def cleanse_queue(data: MeshData, faces: frozenset[int], deadline: float | None,
 
     def order(group: list[tuple[bool,list[int]]]) -> list[tuple[bool,list[int]]]:
         if short_rims and len(group)>1:
-            # With an engine the variants above come from native topology, leaving this unbuilt.
             data.index_edges()
             group.sort(key=rim_change)
         if pairs:
@@ -239,20 +219,50 @@ def cleanse_queue(data: MeshData, faces: frozenset[int], deadline: float | None,
 def bands(selection: Selection, deadline: float | None) -> tuple[Band, ...] | None:
     check_deadline(deadline, 'finding selected bands')
     if not selection.bands_ready:
-        selection.bands = batch_bands.selected(selection.data, deadline)
+        selection.bands, selection.band_detail = batch_bands.selected(
+            selection.data, deadline, multiple=True)
         selection.bands_ready = True
     return selection.bands
 
 
 def regions(selection: Selection, deadline: float | None, *, allow_holes: bool = False,
-            allow_hidden_border: bool = False) -> tuple[Region, ...]:
+            allow_hidden_border: bool = False, expand: bool = True) -> tuple[Region, ...]:
     check_deadline(deadline, 'finding selected patches')
-    key = allow_holes, allow_hidden_border
+    key = allow_holes, allow_hidden_border, expand
     if key not in selection.regions:
         selection.regions[key] = resolve.selected(selection.data, deadline,
                                                   allow_holes=allow_holes,
-                                                  allow_hidden_border=allow_hidden_border)
+                                                  allow_hidden_border=allow_hidden_border,expand=expand)
     return selection.regions[key]
+
+
+def missing_mirror_detail(data: MeshData, row: int, axis: int, deadline: float | None) -> str:
+    positions = data.source.positions
+    target = tuple(positions.item(row,a)*(-1 if a == axis else 1) for a in range(3))
+    nearest, distance, close = 0, float('inf'), 0
+    try:
+        for start in range(0, len(positions), 4096):
+            check_deadline(deadline, 'measuring the nearest vertex to the mirror position')
+            delta = np.asarray(positions[start:start+4096],dtype=np.float64) - target
+            squared: NDArray[np.float64] = np.asarray(np.sum(np.square(delta),axis=1),dtype=np.float64)
+            candidate = int(np.argmin(squared))
+            if squared.item(candidate) < distance:
+                nearest, distance = start+candidate, squared.item(candidate)
+            close += int(np.count_nonzero(squared <= MIRROR_DISTANCE**2))
+    except CalculationLimit:
+        return ''  # An optional measurement must never replace a known refusal.
+    hidden = ' (hidden)' if data.source.flags['.hide_vert'].item(nearest) else ''
+    return (f'For unmatched vertex {row}, the nearest vertex to its reflected position is '
+            f'{nearest}{hidden}, {sqrt(distance):.6e} mesh units away. There are {close} candidates '
+            f'within the geometric comparison distance of {MIRROR_DISTANCE:.6e} mesh units.')
+
+
+def separate_patches(regions: tuple[Region, ...]) -> SeparatePatches:
+    counts = sorted((len(faces) for _,faces in regions),reverse=True)
+    sizes = ', '.join(map(str,counts))
+    return SeparatePatches(f'Select one patch at a time. The selection contains {len(counts)} '
+                           + f'separate patches ({sizes} faces). Select Largest Patch keeps the '
+                           + 'largest connected selection.')
 
 
 def require_images(selection: Selection, chosen: tuple[Region, ...],
@@ -261,8 +271,7 @@ def require_images(selection: Selection, chosen: tuple[Region, ...],
     """All selected components must be complete reflected copies of the first region."""
     if not maps:
         if len(chosen) > 1:
-            raise SymmetryError('Select one patch at a time. Additional selected patches must be '
-                                + 'matching copies under the enabled mesh symmetry axes.')
+            raise separate_patches(chosen)
         return
     _ = images(selection.data, chosen, maps, deadline, replacement=replacement)
 
@@ -297,18 +306,10 @@ def unpack_images(rows: list[NativeRegionImage]) -> list[Image]:
 
 
 def images(data: MeshData, regions: tuple[Region, ...], maps: tuple[tuple[int, Integers], ...],
-           deadline: float | None, *, constraints: Constraints | None = None,
-           replacement: bool = False) -> list[Image]:
-    """Resolve replacement footprints by border, or surviving faces by vertex correspondence."""
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        with native_call('matching mirrored regions', refusal=boundary.native_refusal):
-            context = data.native_regions(deadline)
-            assert context is not None
-            native_images = context.images([(ring,sorted(faces)) for ring,faces in regions],
-                maps if constraints is None else constraints.native_maps(),
-                remaining_seconds(deadline), replacement)
-        return unpack_images(native_images)
+           deadline: float | None, *, replacement: bool = False) -> list[Image]:
+    """Resolve replacement footprints by border, or surviving faces by vertex correspondence.
+
+    Python Code Only; the Rust helper matches images inside its fill and Circle calls."""
     data.index()
     source = data.source
     ring, faces = regions[0]
@@ -320,14 +321,28 @@ def images(data: MeshData, regions: tuple[Region, ...], maps: tuple[tuple[int, I
             check_deadline(deadline, 'matching mirrored regions')
             other = mapping[previous]
             if np.any(other < 0):
-                raise PatchProblem.from_indices(
-                    'The mirror map has no match for a border vertex.' if replacement else
-                    'The patch has a vertex without a mirrored counterpart.',
-                    set(integer_list(previous[other < 0])))
+                missing = set(integer_list(previous[other < 0]))
+                subject = 'One vertex has' if len(missing) == 1 else f'{len(missing)} vertices have'
+                location = 'patch border' if replacement else 'patch'
+                refused = PatchProblem.from_indices(
+                    f'{subject} no {"XYZ"[axis]}-axis mirror match on the {location}. '
+                    + 'Show Problem Vertices marks the affected selection. Enable Ignore Symmetry to use only the '
+                    + 'selected patch.',missing)
+                refused.diagnostic = missing_mirror_detail(data, min(missing), axis, deadline)
+                raise refused
             masks[mask | (1 << axis)] = other
-    if any(not np.array_equal(mapping[image], masks[mask ^ (1 << axis)]) for mask,
-           image in masks.items() for axis, mapping in maps):
-        raise SymmetryError('The enabled symmetry axes give conflicting vertex matches.')
+    for mask, image in sorted(masks.items()):
+        for axis, mapping in maps:
+            check_deadline(deadline, 'matching mirrored regions')
+            expected = masks[mask ^ (1 << axis)]
+            conflicts = np.flatnonzero(np.not_equal(mapping[image],expected)).astype(np.int32)
+            if len(conflicts):
+                row = conflicts.item(0)
+                vertex = image.item(row)
+                error = SymmetryError(f'The enabled mirror axes disagree on the {"XYZ"[axis]}-axis '
+                                      + f'match for vertex {vertex}. Show Problem Vertices marks it.')
+                error.vertices = (vertex,)
+                raise error
     mapping_rows = {
         mask: dict(zip(integer_list(members), integer_list(image), strict=True)) for mask,
         image in masks.items()}
@@ -347,16 +362,22 @@ def images(data: MeshData, regions: tuple[Region, ...], maps: tuple[tuple[int, I
             vertices = tuple(mapping[v] for v in integer_list(data.corners(face)))
             matches = matching_faces(data, vertices)
             if len(matches) != 1:
-                raise SymmetryError('A mirrored patch does not have matching face connectivity.')
+                error = SymmetryError('The reflected corners do not identify a single matching face. '
+                                      + 'Show Problem Vertices marks those corners.')
+                error.vertices = tuple(sorted(set(vertices)))
+                raise error
             copied.add(matches[0])
         barriers: set[int] = set()
         for a, b in zip(rim, rim[1:]+rim[:1]):
-            matches = [e for e in integer_list(data.vertex_edges.at(a))
-                       if (source.edges.item(e, 0) == b or source.edges.item(e, 1) == b)
-                       and not source.flags['.hide_edge'].item(e)]
-            if len(matches) == 0:
-                raise SymmetryError('A mirrored boundary is missing a visible edge.')
-            barriers.add(matches[0])
+            matches = [e for e in integer_list(data.vertex_edges.at(a)) if b in boundary.ends(data,e)]
+            visible = next((e for e in matches if not source.flags['.hide_edge'].item(e)), None)
+            if visible is None:
+                message = ('An edge on the mirrored border is hidden. Reveal it with Alt+H.' if matches
+                           else 'Two consecutive vertices on the mirrored border have no edge between them.')
+                error = SymmetryError(message+' Show Problem Vertices marks the two vertices.')
+                error.vertices = tuple(sorted((a,b)))
+                raise error
+            barriers.add(visible)
         if replacement and footprint is None:
             hidden: set[int] = {v for v in rim if any(source.flags['.hide_poly'].item(f)
                       for f in integer_list(data.vertex_faces.at(v)))} if boundary.has_hidden(data) else set()
@@ -395,17 +416,23 @@ def images(data: MeshData, regions: tuple[Region, ...], maps: tuple[tuple[int, I
             if resolved[key] != frozenset(copied):
                 raise SymmetryError('Mirrored boundaries enclose incompatible regions.')
         else:
-            if occupied & copied:
-                raise SymmetryError('The selected patch overlaps its mirror but their boundaries differ. '
-                    + 'Select a boundary that mirrors onto itself, or one side of a disjoint mirrored pair.')
+            if not copied.isdisjoint(occupied):
+                other_rim,other_faces = next((rim,faces) for rim,faces in resolved.items()
+                                             if not copied.isdisjoint(faces))
+                shared=len(copied & other_faces)
+                error=SymmetryError('The selected patch overlaps its mirror but their boundaries differ. '
+                    + f'They share {shared} faces, with {len(other_faces)-shared} and '
+                    + f'{len(copied)-shared} faces outside the overlap. Show Problem Vertices selects '
+                    + 'the differing border vertices. Select a patch that mirrors onto itself or enable Ignore Symmetry.')
+                error.vertices=tuple(sorted(key ^ other_rim))
+                raise error
             occupied.update(copied)
             resolved[key] = frozenset(copied)
         selected = any(source.flags['.select_poly'].item(f) for f in copied) or all(
             source.flags['.select_vert'].item(v) for v in rim)
         result.append(Image(rim, frozenset(copied), mask, selected))
     if any(resolved.get(frozenset(rim)) != region for rim, region in regions):
-        raise SymmetryError('Select one patch at a time. Additional selected patches must be '
-                            + 'matching copies under the enabled mesh symmetry axes.')
+        raise separate_patches(regions)
     return result
 
 
@@ -430,16 +457,12 @@ def rim_targets(data: MeshData, images: list[Image]) -> dict[int, Vector]:
 
 
 def circle_regions(data: MeshData, deadline: float | None) -> tuple[Region, ...]:
-    """Follow selected outlines through existing edges, without introducing face diagonals."""
+    """Follow selected outlines through existing edges, without introducing face diagonals.
+
+    Python Code Only; the Rust helper routes a Circle's outline in its request's call
+    (`region_circle.rs`).
+    """
     check_deadline(deadline,'routing the circle boundary')
-    with native_call('routing the circle boundary'):
-        native=data.native_regions(deadline)
-    if native is not None:
-        engine=current_engine()
-        assert engine is not None
-        with native_call('routing the circle boundary', refusal=boundary.native_refusal):
-            return tuple((tuple(ring),frozenset(faces)) for ring,faces in native.circle_regions(
-                remaining_seconds(deadline)))
     selection = selection_input.selected(data, deadline)
     routing = path_routing.Context(data)
     data.index()
@@ -479,20 +502,13 @@ def adapt_boundary(data: MeshData, ring: list[int], region: set[int], deadline: 
                    masks: tuple[int, ...] = (), cleanse: bool = False,
                    constraints: Constraints | None = None) -> tuple[list[int], set[int]]:
     """Choose the smallest adjacent triangle orbit using the captured source topology."""
-    engine = current_engine() if using_native() else None
-    if constraints is not None and engine is not None:
-        with native_call('adapting the patch boundary', refusal=boundary.native_refusal):
-            owner = constraints.source_owner()
-            if owner is not None:
-                return owner.adapt_boundary(ring,region,list(masks),cleanse,
-                    remaining_seconds(deadline))
-    if constraints is not None and images is None and masks:
-        images = constraints.nearby_images(ring)
     if len(region) == 0:
         # A face-derived rim would discard the explicit opening. Leave it intact for
         # the caller's Allow Tris fill rather than replacing only a neighboring face.
         raise CircleRetry('Boundary adaptation needs source faces to preserve the patch. '
                           + 'Choose Tris in Allowances to fill this opening with its existing rim.')
+    if constraints is not None and images is None and masks:
+        images = constraints.nearby_images(ring)
     if cleanse:
         original = frozenset(region)
         variants = boundary_variants(data, original, deadline) if masks else []

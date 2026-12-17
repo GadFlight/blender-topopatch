@@ -1,4 +1,5 @@
 """Smooth an open chain or closed loop, rejecting crossings and folded surface results."""
+from collections.abc import Callable
 from .geometry_core import remaining_seconds
 from .recovery_identity import editable_schema_poll
 from math import ceil, sqrt
@@ -23,7 +24,8 @@ from .budget import BudgetOperation
 from .path_spline import (SplineFitError, fit_closed_spline, fit_spline, fraction_samples,
                           sample_fractions, sample_spline)
 from .batch_data import CoordinatePlan, MeshData
-from .analysis_engine import failure_details, current_engine, NativeRegionContext, NativePathFinished
+from .analysis_engine import (failure_details, current_engine, NativeRegionContext,
+                              NativePathFinished, NativeSmoothedPath)
 from .batch_boundary import native_refusal
 from .batch_constraints import Constraints
 from .batch_repair import Context as RepairContext
@@ -123,6 +125,7 @@ class PathPlan:
     controls: int | None = None
     native: NativePathFinished | None = None
     warning: str = ''
+    smoothing_limited: bool = False
 
 
 class PathFitProblem(PatchProblem):
@@ -183,13 +186,14 @@ def smooth_path(data: MeshData, controls: int, surrounding_layers: int = 0,
     if native is not None:
         if constraints is not None and constraints.data is not data:
             raise ValueError('Symmetry constraints do not belong to this path input phase')
-        chain = list(guide or batch_selection.path(data, deadline))
-        return native_path(data, native, chain, controls, surrounding_layers, even_spacing,
-                           constraints, deadline, export_positions=export_positions, retry=True)
+        _, plan = native_smooth(data, native, (guide, False) if guide else None, controls,
+                                surrounding_layers, even_spacing, constraints, deadline,
+                                export_positions=export_positions)
+        return plan
     try:
         return plan_path(data, controls, surrounding_layers, deadline,
                          constraints=constraints, even_spacing=even_spacing, guide=guide,
-                         routing=routing, diffusion=diffusion, export_positions=export_positions)
+                         routing=routing, diffusion=diffusion)
     except SplineFitError as original:
         chain = list(guide or batch_selection.path(data, deadline))
         minimum = 3 if chain[0] == chain[-1] else 1
@@ -198,7 +202,7 @@ def smooth_path(data: MeshData, controls: int, surrounding_layers: int = 0,
             try:
                 result = plan_path(data, retry, surrounding_layers, deadline,
                                    constraints=constraints, even_spacing=even_spacing, guide=guide,
-                                   routing=routing, diffusion=diffusion, export_positions=export_positions)
+                                   routing=routing, diffusion=diffusion)
             except CircleRetry:
                 # A retry that fails for another reason does not explain the user's setting.
                 continue
@@ -218,7 +222,7 @@ def smooth_path(data: MeshData, controls: int, surrounding_layers: int = 0,
             try:
                 result = plan_path(data, retry, surrounding_layers, deadline,
                                    constraints=constraints, even_spacing=even_spacing, guide=guide,
-                                   routing=routing, diffusion=diffusion, export_positions=export_positions)
+                                   routing=routing, diffusion=diffusion)
             except CircleRetry:
                 continue
             result.controls = retry
@@ -245,25 +249,32 @@ def _check_pinned_faces(planner: Planner, pinned: list[int], targets: dict[int, 
         + 'its corners; use Topopatch on this area when its faces need replacing.', problem)
 
 
-def native_path(data: MeshData, native: NativeRegionContext, chain: list[int], controls: int,
-                surrounding: int, even: bool, constraints: Constraints | None,
-                deadline: float | None, *, export_positions: bool = True,
-                retry: bool = False) -> PathPlan:
+def native_smooth(data: MeshData, native: NativeRegionContext,
+                  guide: tuple[tuple[int, ...], bool] | None, controls: int | None,
+                  surrounding: int, even: bool, constraints: Constraints | None,
+                  deadline: float | None, *, export_positions: bool = True,
+                  found: Callable[[NativeSmoothedPath], None] = lambda _smoothed: None
+                  ) -> tuple[NativeSmoothedPath, PathPlan]:
+    """A Smooth Path request's one Rust helper call (`region_path.rs`): the selected path
+    unless `guide` retains it, the Control Points it starts from (`controls`, or the
+    default when None) or is clamped to, and the fitted, repaired path. `found` receives
+    the path and Control Points before a failure of the fit is raised."""
     engine=current_engine()
     assert engine is not None
-    def seconds() -> float | None:
-        return remaining_seconds(deadline)
     maps = None if constraints is None else constraints.native_maps()
-    used_controls = None
+    smoothed = native.smooth_path(guide, controls, even, maps, surrounding,
+                                  remaining_seconds(deadline))
+    error = smoothed.failure
+    if error is None or smoothed.stage != 'finding selected paths':
+        found(smoothed)
+    if error is not None and smoothed.stage == 'finding selected paths':
+        with native_call(smoothed.stage, refusal=native_refusal):
+            raise error
     try:
-        if retry:
-            finished, used_controls = native.fit_path(chain, controls, even, maps,
-                                                       surrounding, seconds())
-        else:
-            shaped = native.prepare_path(chain, controls, even, maps, seconds())
-            finished = shaped.complete(surrounding, seconds())
-    except TimeoutError as error:
-        raise CalculationLimit('fitting and repairing the path') from error
+        if error is not None:
+            raise error
+    except TimeoutError as timeout:
+        raise CalculationLimit(smoothed.stage) from timeout
     except ValueError as error:
         details=failure_details(error)
         if details.path_fit:
@@ -272,12 +283,14 @@ def native_path(data: MeshData, native: NativeRegionContext, chain: list[int], c
             raise SplineFitError(str(error)) from error
         outcome=details.repair
         if outcome is not None:
-            refuse_source_repair(data, outcome, 'path', deadline)
+            refuse_source_repair(data, outcome, 'path')
         if constraints is not None:
             constraints.refused(error)
         if isinstance(error,engine.SolveError):
             raise native_refusal(error) from error
         raise
+    finished = smoothed.finished
+    assert finished is not None
     notes:list[str]=[]
     if finished.damaged:
         notes.append('Repaired collapsed or overlapping points while fitting the path.')
@@ -287,7 +300,10 @@ def native_path(data: MeshData, native: NativeRegionContext, chain: list[int], c
                      + 'transition did not reduce that.')
     warning = ''
     smoothing=finished.smoothing_error()
-    if smoothing is not None:
+    smoothing_limited = isinstance(smoothing, TimeoutError)
+    if isinstance(smoothing, TimeoutError):
+        warning = 'Skipped Relax Outward because it reached the search limit.'
+    elif smoothing is not None:
         try:
             Constraints(data,() if constraints is None else constraints.maps,deadline).refused(smoothing)
         except CircleRetry as error:
@@ -295,17 +311,20 @@ def native_path(data: MeshData, native: NativeRegionContext, chain: list[int], c
     if finished.smoothing_folded:
         warning = 'Skipped Relax Outward to keep the faces valid.'
     positions = {v: Vector(p) for v, p in finished.positions()} if export_positions else {}
-    return PathPlan(positions, tuple(finished.chain),
-                    ' '.join(notes), controls=used_controls, native=finished, warning=warning)
+    return smoothed,PathPlan(positions, tuple(finished.chain), ' '.join(notes),
+                             controls=smoothed.used, native=finished, warning=warning,
+                             smoothing_limited=smoothing_limited)
 
 
 def plan_path(data: MeshData, controls: int, surrounding_layers: int = 0,
               deadline: float | None = None, *,
               constraints: Constraints | None = None, even_spacing: bool = False,
               guide: tuple[int, ...] | None = None, routing: batch_path.Context | None = None,
-              diffusion: batch_diffusion.Context | None = None,
-                export_positions: bool = True) -> PathPlan:
-    """Fit, project and repair an owned path without native geometry handles or mutation."""
+              diffusion: batch_diffusion.Context | None = None) -> PathPlan:
+    """Fit, project and repair an owned path without native geometry handles or mutation.
+
+    Python Code Only; the Rust helper fits the path in `native_smooth`'s one call.
+    """
     if diffusion is not None and (diffusion.source_edges is None
             or not same_buffer(diffusion.positions, data.source.positions)
             or not same_buffer(diffusion.source_edges, data.source.edges)):
@@ -316,10 +335,6 @@ def plan_path(data: MeshData, controls: int, surrounding_layers: int = 0,
         raise ValueError('Symmetry constraints do not belong to this path input phase')
     chain = list(guide or batch_selection.path(data, deadline))
     closed = chain[0] == chain[-1]
-    native=data.native_regions(deadline)
-    if native is not None and controls>=0:
-        return native_path(data,native,chain,controls,surrounding_layers,even_spacing,constraints,
-                           deadline, export_positions=export_positions)
     if constraints is not None and closed:
         chain = start_on_plane(chain, self_reflections(chain, constraints))
     check_deadline(deadline, 'reading the selected path')
@@ -382,8 +397,9 @@ def plan_path(data: MeshData, controls: int, surrounding_layers: int = 0,
                      + 'times their length where the path encloses single vertices; a wider '
                      + 'transition did not reduce that.')
     warning = ''
+    smoothing_limited = False
+    check_deadline(deadline, 'finishing the path repair')
     if surrounding_layers > 0:
-        smoothed: dict[int, Vector] | None = None
         try:
             prepared = positioned(data, positions)
             border = from_ring(
@@ -393,16 +409,17 @@ def plan_path(data: MeshData, controls: int, surrounding_layers: int = 0,
                 None if constraints is None else Correspondence(constraints.maps,owner=constraints.source_owner()))
             smoothed = {v: co for v, co in (positions | border.plan(deadline, True)).items()
                         if planner.point(v) != co or v in targets}
-        except CircleRetry as error:
-            warning = f'Skipped Relax Outward. {error}'
-        if smoothed is not None:
             if planner.valid(smoothed,targets,deadline):
                 positions = smoothed
             else:
                 warning = 'Skipped Relax Outward to keep the faces valid.'
-    check_deadline(deadline, 'finishing the path')
+        except CalculationLimit:
+            smoothing_limited = True
+            warning = 'Skipped Relax Outward because it reached the search limit.'
+        except CircleRetry as error:
+            warning = f'Skipped Relax Outward. {error}'
     return PathPlan({v: co.copy() for v, co in positions.items()}, tuple(chain),
-                    ' '.join(notes), warning=warning)
+                    ' '.join(notes), warning=warning,smoothing_limited=smoothing_limited)
 
 
 def max_controls(chain_length: int, *, closed: bool) -> int:
@@ -495,34 +512,55 @@ class SmoothPath(BudgetOperation):
             data = acquisition.state.mesh
             constraints = Constraints(data, acquisition.reflection_input(deadline), deadline)
             working = bmesh.from_edit_mesh(mesh)
-            chain, boundary_input = acquisition.path_guide(deadline)
-            closed = chain[0] == chain[-1]
-            if not self.properties.is_property_set('controls'):
-                self.controls = default_controls(len(chain), closed=closed)
-            maximum = max_controls(len(chain), closed=closed)
-            requested_controls = self.controls
-            limit = ''
-            if requested_controls > maximum:
-                self.controls = maximum
-                limit = (f'This path supports at most {maximum} Control Points '
-                         + f'(requested {requested_controls}).')
-            elif closed and requested_controls in (1, 2):
-                self.controls = 3
-                limit = (f'This closed loop needs at least 3 Control Points '
-                         + f'(requested {requested_controls}).')
             with native_call('reading the selected path'):
-                native = self.controls >= 0 and data.native_regions(deadline) is not None
-            plan = smooth_path(
-                data, self.controls, self.surrounding_layers, deadline,
-                constraints=constraints, even_spacing=self.even_spacing, guide=chain,
-                routing=None if native else acquisition.path_routing(),
-                diffusion=None if native else acquisition.diffusion_input(), export_positions=False)
+                native = data.native_regions(deadline)
+            limit = ''
+            if native is not None:
+                # One Rust helper call finds the path (unless Adjust Last Operation retains
+                # it), starts or clamps the Control Points and fits the path.
+                guide = acquisition.retained_path_guide()
+                def found(smoothed: NativeSmoothedPath) -> None:
+                    assert acquisition is not None
+                    if guide is None:
+                        acquisition.retain_path_guide((tuple(smoothed.chain), smoothed.boundary))
+                    self.controls = smoothed.controls
+                smoothed, plan = native_smooth(
+                    data, native, guide,
+                    self.controls if self.properties.is_property_set('controls') else None,
+                    self.surrounding_layers, self.even_spacing, constraints, deadline,
+                    export_positions=False, found=found)
+                chain, boundary_input = tuple(smoothed.chain), smoothed.boundary
+                limit = smoothed.limit
+                closed = chain[0] == chain[-1]
+            else:
+                chain, boundary_input = acquisition.path_guide(deadline)
+                closed = chain[0] == chain[-1]
+                if not self.properties.is_property_set('controls'):
+                    self.controls = default_controls(len(chain), closed=closed)
+                maximum = max_controls(len(chain), closed=closed)
+                requested_controls = self.controls
+                if requested_controls > maximum:
+                    self.controls = maximum
+                    limit = (f'This path supports at most {maximum} Control Points '
+                             + f'(requested {requested_controls}).')
+                elif closed and requested_controls in (1, 2):
+                    self.controls = 3
+                    limit = (f'This closed loop needs at least 3 Control Points '
+                             + f'(requested {requested_controls}).')
+                plan = smooth_path(
+                    data, self.controls, self.surrounding_layers, deadline,
+                    constraints=constraints, even_spacing=self.even_spacing, guide=chain,
+                    routing=acquisition.path_routing(),
+                    diffusion=acquisition.diffusion_input(), export_positions=False)
             verified_edges: list[int] | None = None
             if plan.native is not None:
                 with native_call('checking the completed path', handle=constraints.refused):
-                    positions, verified_edges = plan.native.checked(remaining_seconds(deadline))
+                    seconds = None if plan.smoothing_limited else remaining_seconds(deadline)
+                    positions, verified_edges = plan.native.checked(seconds)
                     plan.positions = {v: Vector(p) for v, p in positions}
             else:
+                if plan.smoothing_limited:
+                    constraints = Constraints(data,constraints.maps,None)
                 plan.positions = constraints.checked(plan.positions)
                 images = [dict((mask, other) for other, mask in constraints.orbit(index))
                           for index in plan.path]
@@ -535,6 +573,7 @@ class SmoothPath(BudgetOperation):
                 changed = f'Used {plan.controls} Control Points to {reason}.'
             self.adjustment_note = ' '.join(part for part in (limit, changed) if part)
             self.result_warning = plan.warning
+            self.search_limited = plan.smoothing_limited
             self.repair_note = (
                 ('Smoothed the selected patch boundary. ' if boundary_input else
                  'Smoothed the closed loop. ' if closed else

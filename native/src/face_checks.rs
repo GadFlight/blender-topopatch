@@ -1,8 +1,23 @@
 //! Intrinsic face checks shared by deformation limiting and final publication.
 use crate::vector::{cross, dot};
-use crate::{Point, budget::Budget, errors::Error, mesh_input::read};
-use pyo3::{buffer::PyBuffer, prelude::*};
-use rayon::prelude::*;
+use crate::{Point, errors::Error};
+
+pub(crate) const FITTED_FACE_FAILURE: &str = "A face in this proposed fill could not be split into stable, consistently oriented triangles after fitting to the surface.";
+pub(crate) const ROWS_FACE_FAILURE: &str = "The row layout search could not fit a valid fill to this surface. A proposed face folded over or collapsed during fitting. Try Inset Grid, a broader selection, or filling the selection in parts.";
+pub(crate) const INSET_FACE_FAILURE: &str = "The inset layout search could not fit a valid fill to this surface. A proposed face folded over or collapsed during fitting. Try another Interior or fill the selection in parts.";
+pub(crate) const ADAPTIVE_FACE_FAILURE: &str = "The row and Inset Grid searches could not fit a valid fill to this surface. Each encountered a face that folded over or collapsed during fitting. Try a broader selection or fill the selection in parts.";
+
+/// Name the search that reported a fitted face failure.
+pub(crate) fn summarize(error: Error, summary: &'static str) -> Error {
+    match error {
+        Error::Solve(message, 0) if message == FITTED_FACE_FAILURE => Error::Solve(summary, 0),
+        error => error,
+    }
+}
+
+/// A face no wider than this fraction of its longest edge has collapsed: its corners
+/// differ only by float32 rounding, so its consistent orientation means nothing.
+const COLLAPSED_WIDTH: f64 = 16. * f32::EPSILON as f64;
 
 pub(crate) fn valid(points: &[Point]) -> bool {
     if points.len() < 3 || points.iter().flatten().any(|p| !p.is_finite()) {
@@ -30,7 +45,13 @@ pub(crate) fn valid(points: &[Point]) -> bool {
         }
     }
     let squared = dot(normal, normal);
-    if !squared.is_finite() || squared <= 0. {
+    let longest = (0..local.len())
+        .map(|i| {
+            let edge = crate::vector::sub(local[(i + 1) % local.len()], local[i]);
+            dot(edge, edge)
+        })
+        .fold(0., f64::max);
+    if !squared.is_finite() || squared <= (longest * COLLAPSED_WIDTH).powi(2) {
         return false;
     }
     // Eight float32 ulps of the face area protect Blender's normal and diagonal
@@ -108,52 +129,6 @@ pub(crate) fn triangles(points: &[Point]) -> Vec<[usize; 3]> {
     } else {
         crate::tessellation::polygon(points)
     }
-}
-
-#[pyfunction]
-pub(crate) fn intrinsic_faces(
-    py: Python<'_>,
-    points: PyBuffer<f32>,
-    offsets: PyBuffer<i32>,
-    seconds: Option<f64>,
-) -> PyResult<Vec<usize>> {
-    let points = read(py, points, 3)?;
-    let offsets = read(py, offsets, 1)?;
-    if !crate::budget::valid_seconds(seconds)
-        || offsets.first() != Some(&0)
-        || offsets.last().copied() != Some((points.len() / 3) as i32)
-        || offsets
-            .windows(2)
-            .any(|w| w[0] < 0 || i64::from(w[1]) - i64::from(w[0]) < 3)
-    {
-        return Err(Error::Invalid("Invalid intrinsic face rows").into());
-    }
-    py.detach(|| {
-        let budget = Budget::start(seconds);
-        budget.check()?;
-        let check = |(i, w): (usize, &[i32])| -> Result<Option<usize>, Error> {
-            budget.check()?;
-            let polygon: &[Point] = points[w[0] as usize * 3..w[1] as usize * 3]
-                .as_chunks::<3>()
-                .0;
-            Ok((!valid(polygon)).then_some(i))
-        };
-        let rows: Vec<_> = if offsets.len() > 512 {
-            offsets
-                .par_windows(2)
-                .enumerate()
-                .map(check)
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            offsets
-                .windows(2)
-                .enumerate()
-                .map(check)
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        Ok(rows.into_iter().flatten().collect())
-    })
-    .map_err(|error: Error| error.into())
 }
 
 #[cfg(test)]

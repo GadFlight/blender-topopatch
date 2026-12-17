@@ -16,17 +16,15 @@ type Trials = Vec<Vec<Point>>;
 pub(crate) type Layout = (usize, usize, usize, Vec<[f64; 2]>, Vec<Vec<usize>>, usize);
 pub(crate) type Built = (Vec<Point>, Vec<Vec<usize>>, Trials);
 
-#[pyclass(frozen)]
 pub struct RankedPreview {
+    evidence: crate::candidate_audit::Link,
     input: Arc<Input>,
     rank: crate::flow::LayoutAssessment,
     planned: Option<(usize, bool)>,
     promising: bool,
 }
 
-#[pymethods]
 impl RankedPreview {
-    #[getter]
     fn label(&self) -> &'static str {
         if self.planned.is_some_and(|(_, regular)| regular) {
             "grid"
@@ -34,64 +32,27 @@ impl RankedPreview {
             "transitions"
         }
     }
-    #[getter]
-    fn promising(&self) -> bool {
-        self.promising
-    }
-    #[getter]
-    fn score(&self) -> crate::flow::LayoutAssessment {
-        self.rank
-    }
-
-    #[pyo3(signature=(index=0))]
-    fn geometry(&self, index: usize) -> PyResult<crate::flow::Geometry> {
-        if index != 0 {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "Preview index out of range",
-            ));
-        }
-        Ok((
-            self.input.1.iter().map(|p| p.map(f64::from)).collect(),
-            self.input.2.clone(),
-        ))
-    }
 }
 
 pub(crate) struct PreviewContext {
     pub(crate) ring: Arc<Vec<Point>>,
     pub(crate) normal: Point,
     pub(crate) flow: Arc<crate::flow::OutsideContext>,
-    pub(crate) mapping: Option<(crate::surface_coordinates::Chart, f32)>,
 }
 
 impl PreviewContext {
     fn rank_preview(
         &self,
         input: &Input,
-        budget: &crate::budget::Budget,
         check: &(impl Fn() -> Result<(), Error> + Sync),
     ) -> Result<crate::flow::LayoutAssessment, Error> {
-        let geometry = if let Some((chart, strength)) = &self.mapping {
-            let Some((points, faces)) =
-                chart.preview_checked(&input.1, &input.2, *strength, budget)?
-            else {
-                return Ok(crate::flow::unknown_rank(self.flow.2.len()));
-            };
-            (
-                points.into_iter().map(|p| p.map(f64::from)).collect(),
-                faces,
-            )
-        } else {
-            (
-                input.1.iter().map(|p| p.map(f64::from)).collect(),
-                input.2.clone(),
-            )
-        };
+        let geometry = (
+            input.1.iter().map(|p| p.map(f64::from)).collect(),
+            input.2.clone(),
+        );
         self.flow.rank(&geometry, check)
     }
 }
-
-use crate::flow::OutsideInput;
 
 enum FullOutput {
     Preview(RankedPreview),
@@ -104,7 +65,6 @@ enum FullOutput {
 }
 
 /// Preview generation/ranking and promising fits share one bounded completion queue.
-#[pyclass]
 pub struct FullResolutionQueue {
     context: Arc<PreviewContext>,
     jobs: Queue<FullOutput>,
@@ -120,7 +80,6 @@ type PortfolioRow = (
     bool,
     Option<(crate::work_queue::Expanded, crate::flow::LayoutAssessment)>,
 );
-#[pyclass(frozen)]
 pub(crate) struct PreviewPortfolio {
     source: Arc<PreviewContext>,
     previews: BTreeMap<usize, RankedPreview>,
@@ -134,6 +93,9 @@ impl PreviewPortfolio {
         self.labels.get(&index).copied()
     }
 
+    pub(crate) fn evidence(&self, index: usize) -> crate::candidate_audit::Link {
+        self.previews[&index].evidence.clone()
+    }
     pub(crate) fn input(&self, index: usize) -> Result<Arc<Input>, Error> {
         self.previews
             .get(&index)
@@ -155,7 +117,6 @@ impl PreviewPortfolio {
             self.source.flow.clone(),
         );
         Ok(PreviewFits {
-            source: self.source.clone(),
             queue,
             context,
             inputs: inputs.into_iter(),
@@ -178,11 +139,19 @@ impl PreviewPortfolio {
         let mut previews = BTreeMap::new();
         for (index, input) in inputs.into_iter().enumerate() {
             budget.check()?;
-            let rank = source.rank_preview(&input, budget, &|| budget.check())?;
+            let rank = source.rank_preview(&input, &|| budget.check())?;
+            let input = Arc::new(input);
             previews.insert(
                 index,
                 RankedPreview {
-                    input: Arc::new(input),
+                    evidence: budget.journal.record(
+                        "adaptive preview",
+                        input.clone(),
+                        &[],
+                        crate::candidate_audit::Score::layout(budget, rank, 0),
+                        None,
+                    ),
+                    input,
                     rank,
                     planned: None,
                     promising: false,
@@ -199,25 +168,7 @@ impl PreviewPortfolio {
         })
     }
 }
-#[pymethods]
 impl PreviewPortfolio {
-    pub(crate) fn fit_queue(
-        &self,
-        indices: Vec<usize>,
-        seconds: Option<f64>,
-        masks: Vec<u8>,
-        tolerance: f64,
-    ) -> PyResult<PreviewFits> {
-        if indices.iter().collect::<BTreeSet<_>>().len() != indices.len() {
-            return Err(Error::Invalid("Repeated portfolio fitting index").into());
-        }
-        let inputs = indices
-            .into_iter()
-            .map(|i| self.input(i).map(|input| (i, input)))
-            .collect::<Result<Vec<_>, Error>>()?;
-        self.shared_fits(inputs, seconds, masks, tolerance)
-    }
-    #[getter]
     pub(crate) fn limited(&self) -> bool {
         self.limited
     }
@@ -235,38 +186,15 @@ impl PreviewPortfolio {
             })
             .collect()
     }
-    fn geometry(&self, index: usize) -> PyResult<crate::flow::Geometry> {
-        let p = self
-            .previews
-            .get(&index)
-            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err("Unknown preview"))?;
-        Ok((
-            p.input.1.iter().map(|p| p.map(f64::from)).collect(),
-            p.input.2.clone(),
-        ))
-    }
 }
 
-#[pyclass]
 pub(crate) struct PreviewFits {
-    source: Arc<PreviewContext>,
     queue: LayoutQueue,
     context: usize,
     inputs: std::vec::IntoIter<(usize, Arc<Input>)>,
     pending: BTreeMap<usize, usize>,
 }
-#[pymethods]
 impl PreviewFits {
-    fn rank(
-        &self,
-        py: Python<'_>,
-        candidate: &Expanded,
-    ) -> PyResult<crate::flow::LayoutAssessment> {
-        py.detach(|| {
-            crate::flow::rank_input(&candidate.input, &self.source.flow, &|| self.queue.check())
-        })
-        .map_err(Into::into)
-    }
     pub(crate) fn take_ready(
         &mut self,
         py: Python<'_>,
@@ -297,30 +225,12 @@ impl PreviewFits {
             let Some(candidate) = self.queue.accepted_fit(self.context, &fitted)? else {
                 continue;
             };
-            let mapped = if let Some((chart, strength)) = &self.source.mapping {
-                py.detach(|| {
-                    chart.project_checked(
-                        &candidate.input.1,
-                        &candidate.input.2,
-                        *strength,
-                        &crate::budget::Budget::start(self.queue.remaining()),
-                    )
-                })?
-                .map(|(p, f)| Expanded::mapped(candidate.input.0, p, f))
-            } else {
-                Some(candidate.clone())
-            };
-            let Some(mapped) = mapped else { continue };
-            let rank = self.queue.rank(py, &mapped)?;
+            let rank = self.queue.rank(py, &candidate)?;
             return Ok(Some((index, candidate, rank)));
         }
     }
     pub(crate) fn close(&mut self, py: Python<'_>) {
         self.queue.close(py)
-    }
-    #[getter]
-    fn active_jobs(&self) -> usize {
-        self.queue.stats().3
     }
 }
 
@@ -361,12 +271,7 @@ impl FullResolutionQueue {
             )
         })?;
         Ok(Self {
-            context: Arc::new(PreviewContext {
-                ring,
-                normal,
-                flow,
-                mapping: None,
-            }),
+            context: Arc::new(PreviewContext { ring, normal, flow }),
             jobs,
             screen,
             owner: Arc::new(()),
@@ -574,30 +479,11 @@ impl FullResolutionQueue {
                         }
                         Err(error) => return Err(error),
                     };
-                    let Some(candidate) = candidate else { continue };
-                    let mapped = if let Some((chart, strength)) = &self.context.mapping {
-                        match py.detach(|| {
-                            chart.project_checked(
-                                &candidate.input.1,
-                                &candidate.input.2,
-                                *strength,
-                                &crate::budget::Budget::start(self.jobs.remaining()),
-                            )
-                        }) {
-                            Ok(value) => value.map(|(p, f)| {
-                                crate::work_queue::Expanded::mapped(candidate.input.0, p, f)
-                            }),
-                            Err(Error::Timeout) => {
-                                result.limited = true;
-                                break;
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
-                    } else {
-                        Some(candidate.clone())
+                    let Some(mut candidate) = candidate else {
+                        continue;
                     };
-                    let Some(mapped) = mapped else { continue };
-                    match self.rank(py, &mapped) {
+                    candidate.candidate = Some(result.evidence(index));
+                    match self.rank(py, &candidate) {
                         Ok(rank) => {
                             let label = result
                                 .label(index)
@@ -638,13 +524,17 @@ impl FullResolutionQueue {
             shared.check()?;
             let layout = crate::layout::generate(&spec, context.ring.len(), || shared.check())?;
             let input = position(&context.ring, &layout);
-            let rank = context.rank_preview(
-                &input,
-                &crate::budget::Budget::start(shared.remaining()),
-                &|| shared.check(),
-            )?;
+            let rank = context.rank_preview(&input, &|| shared.check())?;
+            let input = Arc::new(input);
             Ok(FullOutput::Preview(RankedPreview {
-                input: Arc::new(input),
+                evidence: shared.budget.journal.record(
+                    "adaptive preview",
+                    input.clone(),
+                    &[],
+                    crate::candidate_audit::Score::layout(&shared.budget, rank, 0),
+                    None,
+                ),
+                input,
                 planned,
                 promising: false,
                 rank,
@@ -653,81 +543,7 @@ impl FullResolutionQueue {
     }
 }
 
-#[pymethods]
 impl FullResolutionQueue {
-    #[new]
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(ring, normal, flow, seconds=None, capacity=64, screen=false,
-                       validate_quads=false, masks=Vec::new(), tolerance=1e-5))]
-    pub(crate) fn new(
-        py: Python<'_>,
-        ring: Vec<Point>,
-        normal: Point,
-        flow: OutsideInput,
-        seconds: Option<f64>,
-        capacity: usize,
-        screen: bool,
-        validate_quads: bool,
-        masks: Vec<u8>,
-        tolerance: f64,
-    ) -> PyResult<Self> {
-        Self::from_shared(
-            py,
-            Arc::new(ring),
-            normal,
-            Arc::new(crate::flow::OutsideContext::new(flow)),
-            seconds,
-            capacity,
-            screen,
-            validate_quads,
-            masks,
-            tolerance,
-        )
-    }
-
-    fn submit_preview(&mut self, spec: crate::layout::Spec) -> PyResult<usize> {
-        self.submit_preview_internal(spec, None)
-    }
-    fn assemble_ear(
-        &self,
-        py: Python<'_>,
-        core: &Expanded,
-        index: usize,
-        added: Option<Point>,
-        masks: Vec<u8>,
-        tolerance: f64,
-    ) -> PyResult<Option<Expanded>> {
-        py.detach(|| {
-            self.jobs.check()?;
-            crate::mixed_layout::assemble(
-                &self.context.ring,
-                core,
-                index,
-                added,
-                self.context.normal,
-                &masks,
-                tolerance,
-                &crate::budget::Budget::start(self.jobs.remaining()),
-            )
-        })
-        .map_err(Into::into)
-    }
-    fn rank_mixed(
-        &self,
-        py: Python<'_>,
-        candidate: &Expanded,
-        working: &Expanded,
-    ) -> PyResult<crate::flow::LayoutAssessment> {
-        py.detach(|| {
-            crate::flow::rank_polygon_input(
-                &candidate.input,
-                &working.input,
-                &self.context.flow,
-                &|| self.jobs.check(),
-            )
-        })
-        .map_err(Into::into)
-    }
     pub(crate) fn prepare_plan(
         &self,
         py: Python<'_>,
@@ -757,30 +573,6 @@ impl FullResolutionQueue {
         self.submit_preview_internal(spec, Some((index, regular)))
     }
 
-    pub(crate) fn run_plan(
-        &mut self,
-        py: Python<'_>,
-        plan: &crate::preview_plan::FullPlan,
-    ) -> PyResult<PreviewPortfolio> {
-        self.run_plan_observed(py, plan, None, &mut |_, _, _| Ok(()))
-    }
-
-    pub(crate) fn set_mapping(
-        &mut self,
-        chart: crate::surface_coordinates::Chart,
-        strength: f32,
-    ) -> PyResult<()> {
-        if !strength.is_finite() || strength < 0. || !chart.matches_boundary(&self.context.ring) {
-            return Err(PyValueError::new_err(
-                "Surface mapping does not match preview boundary",
-            ));
-        }
-        Arc::get_mut(&mut self.context)
-            .ok_or_else(|| PyValueError::new_err("Preview context is already in use"))?
-            .mapping = Some((chart, strength));
-        Ok(())
-    }
-
     fn submit_fit(&mut self, preview: &RankedPreview) -> PyResult<usize> {
         if preview.input.0 != self.context.ring.len()
             || preview.input.1[..preview.input.0] != *self.context.ring
@@ -796,31 +588,6 @@ impl FullResolutionQueue {
             let trials = crate::work_queue::fit_trials(&input, normal, screen, shared)?;
             Ok(FullOutput::Fit((input.1.clone(), input.2.clone(), trials)))
         })
-    }
-
-    fn take_ready(
-        &mut self,
-        py: Python<'_>,
-    ) -> PyResult<(usize, Option<RankedPreview>, Option<Fitted>)> {
-        let owner = self.jobs.validates_quads().then(|| self.owner.clone());
-        let (id, output) = self.jobs.take_ready(py)?;
-        Ok(match output {
-            FullOutput::Preview(mut preview) => {
-                if let Some((index, regular)) = preview.planned {
-                    preview.promising = self.frontier.add(index, preview.rank, regular)?;
-                }
-                (id, Some(preview), None)
-            }
-            FullOutput::Family(..) => {
-                return Err(Error::Invalid("Unexpected structured portfolio").into());
-            }
-            FullOutput::Fit(built) => (id, None, Some(Fitted::owned(built, owner))),
-        })
-    }
-
-    #[getter]
-    fn validates_quads(&self) -> bool {
-        self.jobs.validates_quads()
     }
 
     fn accepted_fit(&self, fitted: &Fitted) -> PyResult<Option<crate::work_queue::Expanded>> {
@@ -845,18 +612,6 @@ impl FullResolutionQueue {
     }
     pub(crate) fn close(&mut self, py: Python<'_>) {
         py.detach(|| self.jobs.close());
-    }
-    #[getter]
-    fn capacity(&self) -> usize {
-        self.jobs.capacity
-    }
-    #[getter]
-    fn workers_used(&self) -> usize {
-        self.jobs.workers_used()
-    }
-    #[getter]
-    fn active_jobs(&self) -> usize {
-        self.jobs.active_jobs()
     }
 }
 

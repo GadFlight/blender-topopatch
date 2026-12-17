@@ -1,13 +1,57 @@
 //! Symmetric projection over registered reflection orbits. `symmetry.Symmetry.project`
 //! remains the Python reference; the orbit decoding and its errors stay in Python.
+
+impl Orbits {
+    pub(crate) fn new() -> Self {
+        Orbits {
+            base: Vec::new(),
+            hidden: Vec::new(),
+            open_rim: Vec::new(),
+            orbits: Vec::new(),
+            orbit_of: Vec::new(),
+        }
+    }
+
+    /// Validate a whole batch before extending orbit membership.
+    pub(crate) fn add_orbits(&mut self, groups: Vec<Vec<Member>>) -> PyResult<()> {
+        let mut pending = HashMap::new();
+        for (group, members) in groups.iter().enumerate() {
+            if members.is_empty() {
+                return Err(PyValueError::new_err("Invalid orbit member"));
+            }
+            for &(row, mask) in members {
+                if row >= self.base.len() || mask > 7 {
+                    return Err(PyValueError::new_err("Invalid orbit member"));
+                }
+                if self.orbit_of[row].is_some()
+                    || pending
+                        .insert(row, group)
+                        .is_some_and(|previous| previous != group)
+                {
+                    return Err(PyValueError::new_err(
+                        "A vertex already belongs to an orbit",
+                    ));
+                }
+            }
+        }
+        for members in groups {
+            let index = self.orbits.len();
+            for &(row, _) in &members {
+                self.orbit_of[row] = Some(index);
+            }
+            self.orbits.push(members);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/phase_reflection.rs"]
 mod phase_tests;
-use crate::mesh_input::MeshInput;
 use crate::vector::distance;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::Point64;
 type Member = (usize, u8);
@@ -28,7 +72,6 @@ fn reflected(point: Point64, mask: u8) -> Point64 {
     })
 }
 
-#[pyclass]
 pub struct Orbits {
     base: Vec<Point64>,
     hidden: Vec<bool>,
@@ -143,15 +186,6 @@ impl Orbits {
         self.orbit_of.get(row).is_some_and(Option::is_some)
     }
 
-    pub(crate) fn complete_rows(&self, rows: &HashSet<usize>) -> bool {
-        rows.iter().all(|&row| {
-            self.registered(row)
-                && self.orbits[self.orbit_of[row].expect("registered orbit")]
-                    .iter()
-                    .all(|(other, _)| rows.contains(other))
-        })
-    }
-
     /// Register vertices with their source coordinates and blocking flags; returns the first row.
     pub(crate) fn add_vertices(
         &mut self,
@@ -173,114 +207,6 @@ impl Orbits {
         self.open_rim.extend(open_rim);
         self.orbit_of.resize(self.base.len(), None);
         Ok(start)
-    }
-}
-
-#[pymethods]
-impl Orbits {
-    #[new]
-    pub(crate) fn new() -> Self {
-        Orbits {
-            base: Vec::new(),
-            hidden: Vec::new(),
-            open_rim: Vec::new(),
-            orbits: Vec::new(),
-            orbit_of: Vec::new(),
-        }
-    }
-
-    /// Register source rows without rebuilding coordinate tuples in Python.
-    fn add_mesh_vertices(
-        &mut self,
-        mesh: &MeshInput,
-        rows: Vec<usize>,
-        hidden: Vec<bool>,
-        open_rim: Vec<bool>,
-    ) -> PyResult<usize> {
-        self.add_vertices(
-            mesh.points(&rows)?
-                .into_iter()
-                .map(|p| p.map(f64::from))
-                .collect(),
-            hidden,
-            open_rim,
-        )
-    }
-
-    /// Validate a whole batch before extending orbit membership.
-    pub(crate) fn add_orbits(&mut self, groups: Vec<Vec<Member>>) -> PyResult<()> {
-        let mut pending = HashMap::new();
-        for (group, members) in groups.iter().enumerate() {
-            if members.is_empty() {
-                return Err(PyValueError::new_err("Invalid orbit member"));
-            }
-            for &(row, mask) in members {
-                if row >= self.base.len() || mask > 7 {
-                    return Err(PyValueError::new_err("Invalid orbit member"));
-                }
-                if self.orbit_of[row].is_some()
-                    || pending
-                        .insert(row, group)
-                        .is_some_and(|previous| previous != group)
-                {
-                    return Err(PyValueError::new_err(
-                        "A vertex already belongs to an orbit",
-                    ));
-                }
-            }
-        }
-        for members in groups {
-            let index = self.orbits.len();
-            for &(row, _) in &members {
-                self.orbit_of[row] = Some(index);
-            }
-            self.orbits.push(members);
-        }
-        Ok(())
-    }
-
-    /// Project the proposed positions orbit by orbit in `order`.
-    ///
-    /// Returns the assigned (row, position) pairs in assignment order, the rows whose
-    /// position was absent or differs, and an optional failure (code, rows, distance).
-    #[pyo3(signature = (moved, order, strict, mirror_distance))]
-    fn project(
-        &self,
-        py: Python<'_>,
-        moved: Vec<Assignment>,
-        order: Vec<usize>,
-        strict: bool,
-        mirror_distance: f64,
-    ) -> PyResult<(Vec<Assignment>, Vec<usize>, Option<Failure>)> {
-        let count = self.base.len();
-        if moved
-            .iter()
-            .any(|&(row, p)| row >= count || p.iter().any(|x| !x.is_finite()))
-            || order
-                .iter()
-                .any(|&row| row >= count || self.orbit_of[row].is_none())
-            || !mirror_distance.is_finite()
-        {
-            return Err(PyValueError::new_err("Invalid projection input"));
-        }
-        let mut positions = vec![None; count];
-        for (row, point) in moved {
-            positions[row] = Some(point);
-        }
-        // Orbits are disjoint, so an orbit without a proposal now never gains one; its mean
-        // would be NaN. The Python reference refuses the same input.
-        if order.iter().any(|&row| {
-            self.orbits[self.orbit_of[row].expect("checked above")]
-                .iter()
-                .all(|&(other, _)| positions[other].is_none())
-        }) {
-            return Err(PyValueError::new_err(
-                "An ordered orbit has no proposed position",
-            ));
-        }
-        let result =
-            py.detach(move || project(self, &mut positions, &order, strict, mirror_distance));
-        Ok((result.assignments, result.changed, result.failure))
     }
 }
 

@@ -1,6 +1,5 @@
 //! Local completed-surface smoothing, with an immutable nearest-surface constraint.
 use crate::{Point, budget::Budget, errors::Error, work_queue::Expanded};
-use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::collections::BTreeSet;
 
@@ -60,6 +59,7 @@ fn aspect(points: &[Point], face: &[usize]) -> f64 {
 // Maximum squared cosine detects nearly straight and pinched corners even on equal-length edges.
 fn corner_extreme(points: &[Point], face: &[usize]) -> f64 {
     let mut worst = 0f64;
+    let n = (face.len() == 4).then(|| normal(points, face));
     for i in 0..face.len() {
         let p = points[face[i]];
         let a = points[face[(i + face.len() - 1) % face.len()]];
@@ -72,7 +72,24 @@ fn corner_extreme(points: &[Point], face: &[usize]) -> f64 {
             aa += u * u;
             bb += v * v;
         }
-        worst = worst.max(dot * dot / (aa * bb).max(f64::MIN_POSITIVE));
+        let scale = (aa * bb).max(f64::MIN_POSITIVE);
+        // Past 180 degrees, the squared cosine alone starts improving again.
+        let reflex = n.is_some_and(|n| {
+            let u: [f64; 3] = std::array::from_fn(|k| f64::from(p[k]) - f64::from(a[k]));
+            let v: [f64; 3] = std::array::from_fn(|k| f64::from(b[k]) - f64::from(p[k]));
+            (0..3)
+                .map(|k| {
+                    let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+                    (u[i] * v[j] - u[j] * v[i]) * n[k]
+                })
+                .sum::<f64>()
+                < 0.
+        });
+        worst = worst.max(if reflex {
+            2. + dot / scale.sqrt()
+        } else {
+            dot * dot / scale
+        });
     }
     worst
 }
@@ -105,7 +122,16 @@ fn correct_corners(
             let la = aa.sqrt();
             let lb = bb.sqrt();
             let c = (ab / (la * lb)).clamp(-1., 1.);
-            let weight = 0.3 * c.signum() * (25f64.to_radians() - c.abs().acos()) * aa.min(bb)
+            // A pinned short edge cannot respond to the correction. Scale by the
+            // length of the moving arm when only one endpoint is free.
+            let scale = if blocked[o] && blocked[a] {
+                3. * bb
+            } else if blocked[o] && blocked[b] {
+                3. * aa
+            } else {
+                aa.min(bb)
+            };
+            let weight = 0.3 * c.signum() * (25f64.to_radians() - c.abs().acos()) * scale
                 / (1. - c * c).max(1e-12).sqrt();
             for k in 0..3 {
                 let ga = weight * (v[k] / lb - c * u[k] / la) / la;
@@ -128,12 +154,12 @@ pub(crate) enum Refusal {
     NoMirrorMatch,
     InvalidFace(usize),
     NoSurface,
-    Intersection,
+    Intersection([usize; 2]),
 }
 
 impl Refusal {
     pub(crate) fn reason(&self) -> u8 {
-        if matches!(self, Self::Intersection) {
+        if matches!(self, Self::Intersection(_)) {
             crate::errors::reason::RELAX_INTERSECTION
         } else {
             0
@@ -147,9 +173,11 @@ impl Refusal {
             Self::NoMirrorMatch => {
                 "The patch has no matching layout across the enabled mirror axes."
             }
-            Self::InvalidFace(_) => "A face in the patch is already invalid before relaxation.",
+            Self::InvalidFace(_) => {
+                "A starting face could not be split into stable, consistently oriented triangles."
+            }
             Self::NoSurface => "The patch has no surface triangles to guide relaxation.",
-            Self::Intersection => crate::errors::reason::RELAX_INTERSECTS,
+            Self::Intersection(_) => crate::errors::reason::RELAX_INTERSECTS,
         }
     }
 }
@@ -346,7 +374,7 @@ pub(crate) fn smooth_passes(
                         let query = std::array::from_fn(|k| {
                             (f64::from(points[v][k]) + fractions[v] * offsets[v][k]) as f32
                         });
-                        surface.nearest(query, budget).map(|hit| hit.0)
+                        surface.project_step(query, budget)
                     }
                 };
                 if moving.len() < 1024 || rayon::current_num_threads() == 1 {
@@ -423,89 +451,79 @@ pub(crate) fn smooth_passes(
             }
             // Keep actual surface fits for rollback. Interpolating between fits
             // can leave the surface even when both endpoints lie on it.
-            if step == 1 || (correction && step == 0) {
+            if step == 1 || (correction && matches!(step, 0 | 3)) {
                 earlier.push(std::mem::replace(&mut points, proposed));
             } else {
                 points = proposed;
             }
         }
     }
+    if max_corner.iter().any(|&x| x > 1.0000001) && !earlier.is_empty() {
+        // On a concave patch a later correction can spread skew to neighboring cells.
+        let condition = |placement: &[Point]| -> Result<f64, Error> {
+            let positions: Vec<_> = placement.iter().map(|p| p.map(f64::from)).collect();
+            Ok(crate::fill_score::cells(&positions, faces, &|| budget.check())?.cost)
+        };
+        let mut cost = condition(&points)?;
+        for placement in earlier.iter_mut().rev() {
+            let score = condition(placement)?;
+            if score < cost {
+                std::mem::swap(&mut points, placement);
+                cost = score;
+            }
+        }
+    }
     if !crate::band_intersection::valid(&points, faces, budget)? {
-        for candidate in earlier.iter().rev().chain(std::iter::once(source)) {
-            if crate::band_intersection::valid(candidate, faces, budget)? {
-                return Ok(Ok(Expanded::mapped(
+        for earlier in earlier.iter().rev() {
+            if crate::band_intersection::valid(earlier, faces, budget)? {
+                return Ok(Ok(candidate.remapped(
                     *count,
-                    candidate.clone(),
+                    earlier.clone(),
                     faces.clone(),
                 )));
             }
         }
-        return Ok(Err(Refusal::Intersection));
+        let mut pair = None;
+        crate::band_intersection::visit(
+            source,
+            faces,
+            budget,
+            |_, _| true,
+            |a, b| {
+                pair = Some([a, b]);
+                false
+            },
+        )?;
+        return Ok(match pair {
+            Some(pair) => Err(Refusal::Intersection(pair)),
+            None => Ok(candidate.remapped(*count, source.clone(), faces.clone())),
+        });
     }
-    Ok(Ok(Expanded::mapped(*count, points, faces.clone())))
+    Ok(Ok(candidate.remapped(*count, points, faces.clone())))
 }
 
-/// Smoothed points, or the refusal's message with the invalid face it names and its
-/// `errors::reason` bits.
-type Smoothed = (Option<Vec<Point>>, &'static str, Option<usize>, u8);
-
-/// `run` for a layout Python holds as plain geometry rather than a retained candidate.
-#[pyfunction(signature=(boundary,points,faces,masks,tolerance,fixed,seconds,source_surface=None))]
+/// Smooth a plain layout whose first `boundary` points stay fixed, optionally against
+/// the faces it replaces (`source_surface`), and return its points.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn smooth_patch(
-    py: Python<'_>,
+pub(crate) fn smooth_points(
     boundary: usize,
     points: Vec<Point>,
     faces: Vec<Vec<usize>>,
-    masks: Vec<u8>,
+    masks: &[u8],
     tolerance: f64,
-    fixed: Vec<usize>,
-    seconds: Option<f64>,
-    source_surface: Option<GuideMesh>,
-) -> PyResult<Smoothed> {
-    if !crate::budget::valid_seconds(seconds)
-        || !tolerance.is_finite()
-        || tolerance < 0.
-        || boundary > points.len()
-        || points.iter().flatten().any(|v| !v.is_finite())
-        || faces
-            .iter()
-            .any(|face| face.len() < 3 || face.iter().any(|&v| v >= points.len()))
-        || fixed.iter().any(|&v| v >= points.len())
-        || masks.iter().any(|&mask| !(1..=7).contains(&mask))
-        || masks.iter().copied().collect::<BTreeSet<_>>().len() != masks.len()
-    {
-        return Err(Error::Invalid("Invalid surface smoothing input").into());
-    }
+    fixed: &[usize],
+    budget: &Budget,
+    source_surface: Option<&GuideMesh>,
+) -> Result<Result<Vec<Point>, Refusal>, Error> {
     if faces.is_empty() {
-        return Ok((None, Refusal::NoSurface.message(), None, 0));
+        return Ok(Err(Refusal::NoSurface));
     }
     let candidate = Expanded::mapped(boundary, points, faces);
-    let budget = Budget::start(seconds);
-    let result = py.detach(|| {
-        let guide = source_surface
-            .as_ref()
-            .map(|s| guide(s, &budget))
-            .transpose()?;
-        run_guided(
-            &candidate,
-            &masks,
-            tolerance,
-            &fixed,
-            &budget,
-            guide.as_ref(),
-        )
-    })?;
-    Ok(match result {
-        Ok(smoothed) => (Some(smoothed.input.1.clone()), "", None, 0),
-        Err(refusal) => {
-            let face = match refusal {
-                Refusal::InvalidFace(face) => Some(face),
-                Refusal::NoMirrorMatch | Refusal::NoSurface | Refusal::Intersection => None,
-            };
-            (None, refusal.message(), face, refusal.reason())
-        }
-    })
+    let guide = source_surface.map(|s| guide(s, budget)).transpose()?;
+    Ok(
+        run_guided(&candidate, masks, tolerance, fixed, budget, guide.as_ref())?
+            .map(|smoothed| smoothed.input.1.clone()),
+    )
 }
 
 #[cfg(test)]

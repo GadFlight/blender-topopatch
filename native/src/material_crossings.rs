@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) type Layout = (Vec<Point64>, Vec<Vec<usize>>, Vec<i32>);
-type ArcKey = (i32, i32, usize, usize);
+type ArcKey = (i32, i32, usize, usize, usize);
 type Arcs = (BTreeMap<ArcKey, Vec<usize>>, Vec<i32>);
 
 /// Match the labeled interface graph, including its fixed rim attachments and junctions.
@@ -95,9 +95,15 @@ pub(crate) fn arcs(
             if a > b {
                 path.reverse();
             }
-            if paths.insert((x, y, a.min(b), a.max(b)), path).is_some() {
-                return Ok(None);
+            let prefix = (x, y, a.min(b), a.max(b));
+            let mut instance = 0;
+            while paths.contains_key(&(prefix.0, prefix.1, prefix.2, prefix.3, instance)) {
+                if a != usize::MAX || b != usize::MAX {
+                    return Ok(None);
+                }
+                instance += 1;
             }
+            paths.insert((prefix.0, prefix.1, prefix.2, prefix.3, instance), path);
         }
     }
     Ok(Some((paths, rim_slots)))
@@ -195,7 +201,6 @@ pub(crate) fn fit(
     Ok(Some(result))
 }
 
-#[pyfunction]
 pub(crate) fn material_crossings(
     py: Python<'_>,
     rim: usize,
@@ -247,20 +252,44 @@ pub(crate) fn material_crossings(
             let (_, ids, _) = surface.nearest(center, &budget)?;
             labels.push(donors[ids[0] / 3]);
         }
-        let Some((candidate, rim_slots)) = arcs(&points, &polys, &labels, rim, &budget)? else {
+        let Some((mut candidate, rim_slots)) = arcs(&points, &polys, &labels, rim, &budget)? else {
             return Ok(None);
         };
-        if border != rim_slots
-            || original.keys().ne(candidate.keys())
-            || original
-                .iter()
-                .all(|(key, p)| candidate[key].len() == p.len())
-        {
+        if border != rim_slots || original.keys().ne(candidate.keys()) {
             return Ok(None);
         }
         let before = points.clone();
         for (key, mut path) in original {
-            let mut other = candidate[&key].clone();
+            // Distinct islands can have the same two material names. Match their
+            // locations independently of traversal order or the number of samples.
+            let matched = if key.2 == usize::MAX {
+                let center = |pts: &[Point64], ids: &[usize]| -> Point64 {
+                    let mut sum = [0.; 3];
+                    let mut length = 0.;
+                    for pair in ids.windows(2) {
+                        let (a, b) = (pts[pair[0]], pts[pair[1]]);
+                        let w = d2(a, b).sqrt();
+                        length += w;
+                        for k in 0..3 {
+                            sum[k] += w * (a[k] + b[k]) * 0.5;
+                        }
+                    }
+                    sum.map(|x| x / length.max(1e-30))
+                };
+                let at = center(&src, &path);
+                candidate
+                    .range(
+                        (key.0, key.1, key.2, key.3, 0)..=(key.0, key.1, key.2, key.3, usize::MAX),
+                    )
+                    .min_by(|(_, a), (_, b)| {
+                        d2(at, center(&points, a)).total_cmp(&d2(at, center(&points, b)))
+                    })
+                    .map(|(&k, _)| k)
+                    .unwrap()
+            } else {
+                key
+            };
+            let mut other = candidate.remove(&matched).unwrap();
             if key.2 == key.3 {
                 other.pop();
                 if key.2 == usize::MAX {

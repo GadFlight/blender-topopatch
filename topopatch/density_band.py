@@ -23,14 +23,18 @@ def perimeter(w: int, h: int) -> list[tuple[int,int]]:
             +[(w-i,h) for i in range(w)]+[(0,h-j) for j in range(h)])
 
 
-def template(width: int, height: int, xpairs: int, ypairs: int, layers: int, *, uniform: bool=False) -> Template:
+def template(width: int, height: int, xpairs: int, ypairs: int, layers: int, *,
+             uniform: bool=False, inner_transition: bool=False) -> Template:
     w,h = width,height
     outer = list(range(2*(w+h)))
     uv: list[UV] = [(i/w,j/h) for i,j in perimeter(w,h)]
     faces: list[Quad] = []
     lo_x,lo_y,sx,sy = 0.,0.,1.,1.
     vertices: dict[tuple[int,int],int] = {}
+    expansion=xpairs,ypairs
     for layer in range(layers):
+        if inner_transition:
+            xpairs,ypairs=expansion if layer==layers-1 else (0,0)
         nx,ny = w+2*xpairs,h+2*ypairs
         margins=2*(layers-layer) if uniform else 2
         ux,uy = sx/(nx+margins),sy/(ny+margins)

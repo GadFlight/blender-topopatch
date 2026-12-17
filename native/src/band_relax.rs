@@ -1,5 +1,5 @@
 //! Retained spatial band relaxation: ordered uniform diffusion, nearest projection and backtracking.
-use crate::region_context::{RegionContext, report};
+use crate::region_context::{Problem, RegionContext, report};
 use crate::source_reflection::SourceReflection;
 use crate::{
     Point,
@@ -12,7 +12,8 @@ use pyo3::prelude::*;
 use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
 
-pub(crate) type Step = (f64, Option<(Vec<Point>, Point, f64)>);
+/// A band relaxation step and the reason of the face that refused it.
+pub(crate) type Step = (f64, Option<String>);
 /// A relaxed band with its surroundings: the band relaxation, the surrounding vertices
 /// that moved, a projection failure of the surroundings, and any other refusal of them.
 pub(crate) type Completed = (
@@ -44,6 +45,8 @@ pub(crate) struct BandRelaxed {
     #[pyo3(get)]
     fraction: f64,
     #[pyo3(get)]
+    shape_fraction: f64,
+    #[pyo3(get)]
     started: bool,
     #[pyo3(get)]
     steps: Vec<Step>,
@@ -67,12 +70,17 @@ impl BandRelaxed {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "retained mesh, operation settings and execution budget"
+)]
 pub(crate) fn source(
     ctx: &RegionContext,
     py: Python<'_>,
     bands: Vec<(Vec<Vec<usize>>, Vec<usize>)>,
     maps: &Bound<'_, PyAny>,
     initial: Vec<(usize, Point)>,
+    goal: &str,
     debug: bool,
     seconds: Option<f64>,
 ) -> PyResult<BandRelaxed> {
@@ -90,7 +98,7 @@ pub(crate) fn source(
         return Err(Error::Invalid("Invalid source band relaxation rows").into());
     }
     let budget = Budget::start(seconds);
-    ctx.prepare(&budget)?;
+    py.detach(|| ctx.prepare(&budget))?;
     let maps = crate::source_constraints::read_maps(
         py,
         maps,
@@ -105,147 +113,175 @@ pub(crate) fn source(
             .collect();
         let _ = report(
             py,
-            crate::region_context::images::resolve(ctx, regions, &maps, &budget),
+            py.detach(|| crate::region_context::images::resolve(ctx, regions, &maps, &budget)),
         )?;
     } else if bands.len() != 1 {
-        return Err(Error::Solve("Select one patch at a time. Additional selected patches must be matching copies under mesh symmetry.", 0).into());
+        return Err(Error::Solve("Select one patch at a time. Additional selected patches must be matching copies under mesh symmetry.", crate::errors::reason::SEPARATE_PATCHES).into());
     }
     let (rings, mut faces) = bands.into_iter().next().unwrap();
-    faces.sort_unstable();
-    faces.dedup();
-    let current = ctx.with_mesh(&ctx.mesh.updated(&initial)?)?;
-    let repair = current.eligibility(&budget)?;
-    let vertices: BTreeSet<_> = faces
-        .iter()
-        .flat_map(|&f| current.corners(f).iter().map(|&v| v as usize))
-        .collect();
-    let rim: BTreeSet<_> = rings.iter().flatten().copied().collect();
-    if !rim.is_subset(&vertices) {
-        return Err(Error::Invalid("Band rims leave their source faces").into());
+    // A refusal with the source vertex whose reflection failed, if any.
+    struct Refusal(Problem, Option<usize>);
+    impl From<Error> for Refusal {
+        fn from(error: Error) -> Self {
+            Self(error.into(), None)
+        }
     }
-    let fixed = rim.clone();
-    report(
-        py,
-        current.require_visible(vertices.iter().copied(), &budget),
-    )?;
-    let correspond = if maps.is_empty() {
-        Vec::new()
-    } else {
-        let mut reflection = SourceReflection::new(
-            maps,
-            repair.hidden.clone(),
-            repair.open_rim.clone(),
-            crate::reflection::MIRROR_DISTANCE,
-            current.flags.hidden_vertices.len(),
-        )?;
-        let prepared = (|| {
-            for &v in &vertices {
-                if reflection
-                    .orbit(v, &budget)?
+    // Concurrent searches may be waiting for Python: hold it only to build errors.
+    let prepared = py.detach(|| -> Result<_, Refusal> {
+        faces.sort_unstable();
+        faces.dedup();
+        let current = ctx.with_mesh(&ctx.mesh.updated(&initial)?)?;
+        let repair = current.eligibility(&budget)?;
+        let vertices: BTreeSet<_> = faces
+            .iter()
+            .flat_map(|&f| current.corners(f).iter().map(|&v| v as usize))
+            .collect();
+        let rim: BTreeSet<_> = rings.iter().flatten().copied().collect();
+        if !rim.is_subset(&vertices) {
+            return Err(Error::Invalid("Band rims leave their source faces").into());
+        }
+        let fixed = rim.clone();
+        current
+            .require_visible(vertices.iter().copied(), &budget)
+            .map_err(|problem| Refusal(problem, None))?;
+        let correspond = if maps.is_empty() {
+            Vec::new()
+        } else {
+            let mut reflection = SourceReflection::new(
+                maps,
+                repair.hidden.clone(),
+                repair.open_rim.clone(),
+                crate::reflection::MIRROR_DISTANCE,
+                current.flags.hidden_vertices.len(),
+            )?;
+            let prepared = (|| {
+                for &v in &vertices {
+                    if reflection
+                        .orbit(v, &budget)?
+                        .iter()
+                        .any(|&(other, _)| repair.geometry_hidden(other))
+                    {
+                        return Err(Error::Solve(crate::region_context::HIDDEN_CONTACT, 0));
+                    }
+                }
+                crate::circle_coordinates::invariants(
+                    &current,
+                    &fixed.iter().copied().collect::<Vec<_>>(),
+                    &faces,
+                    &mut reflection,
+                    &budget,
+                )
+            })();
+            prepared.map_err(|error| Refusal(error.into(), reflection.failed))?
+        };
+        let rows: Vec<_> = vertices.iter().copied().collect();
+        let indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+        let moving: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| {
+                (!fixed.contains(&v) && !repair.hidden[v] && !repair.open_rim[v]).then_some(i)
+            })
+            .collect();
+        let moving_set: HashSet<_> = moving.iter().copied().collect();
+        let neighbors = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                if !moving_set.contains(&i) {
+                    return Ok(Vec::new());
+                }
+                current
+                    .mesh
+                    .topology
+                    .vertex_edges()
+                    .at(v)
                     .iter()
-                    .any(|&(other, _)| repair.geometry_hidden(other))
-                {
-                    return Err(Error::Solve(crate::region_context::HIDDEN_CONTACT, 0));
-                }
-            }
-            crate::circle_coordinates::invariants(
-                &current,
-                &fixed.iter().copied().collect::<Vec<_>>(),
-                &faces,
-                &mut reflection,
-                &budget,
-            )
-        })();
-        match prepared {
-            Ok(maps) => maps,
-            Err(error) => {
-                let error = PyErr::from(error);
-                if let Some(v) = reflection.failed {
-                    crate::errors::failure(py, &error)?.source_reflection_vertex = Some(v);
-                }
-                return Err(error);
+                    .map(|&e| {
+                        let [a, b] = current.ends(e as usize);
+                        let other = if a == v { b } else { a };
+                        indices
+                            .get(&other)
+                            .copied()
+                            .ok_or(Error::Invalid("Band interior has an exterior neighbor"))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let edges: BTreeSet<_> = faces
+            .iter()
+            .flat_map(|&f| current.face_edges(f).iter().map(|&e| e as usize))
+            .collect();
+        let scale = edges
+            .iter()
+            .map(|&e| {
+                let [a, b] = current.ends(e);
+                let delta = sub(current.point(a), current.point(b));
+                f64::from((delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt())
+            })
+            .sum::<f64>()
+            / edges.len() as f64;
+        let points = rows.iter().map(|&v| current.point(v)).collect();
+        let polygons = faces
+            .iter()
+            .map(|&f| {
+                current
+                    .corners(f)
+                    .iter()
+                    .map(|&v| indices[&(v as usize)])
+                    .collect()
+            })
+            .collect();
+        let maps = correspond
+            .into_iter()
+            .map(|(m, mapping)| {
+                (
+                    m,
+                    mapping
+                        .into_iter()
+                        .map(|(a, b)| (indices[&a], indices[&b]))
+                        .collect(),
+                )
+            })
+            .collect();
+        let input = Input {
+            layout: Expanded::mapped(0, points, polygons),
+            neighbors,
+            fixed: fixed.iter().map(|v| indices[v]).collect(),
+            moving,
+            scale,
+            maps,
+        };
+        Ok((current, rim, rows, indices, input))
+    });
+    let (current, rim, rows, indices, input) = prepared.map_err(|Refusal(problem, failed)| {
+        let error = problem.exception(py);
+        if let Some(v) = failed {
+            match crate::errors::failure(py, &error) {
+                Ok(mut details) => details.source_reflection_vertex = Some(v),
+                Err(lookup) => return lookup,
             }
         }
-    };
-    let rows: Vec<_> = vertices.iter().copied().collect();
-    let indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-    let moving: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| {
-            (!fixed.contains(&v) && !repair.hidden[v] && !repair.open_rim[v]).then_some(i)
-        })
-        .collect();
-    let moving_set: HashSet<_> = moving.iter().copied().collect();
-    let neighbors = rows
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            if !moving_set.contains(&i) {
-                return Ok(Vec::new());
-            }
-            current
-                .mesh
-                .topology
-                .vertex_edges()
-                .at(v)
-                .iter()
-                .map(|&e| {
-                    let [a, b] = current.ends(e as usize);
-                    let other = if a == v { b } else { a };
-                    indices
-                        .get(&other)
-                        .copied()
-                        .ok_or(Error::Invalid("Band interior has an exterior neighbor"))
-                })
-                .collect::<Result<Vec<_>, Error>>()
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    let edges: BTreeSet<_> = faces
-        .iter()
-        .flat_map(|&f| current.face_edges(f).iter().map(|&e| e as usize))
-        .collect();
-    let scale = edges
-        .iter()
-        .map(|&e| {
-            let [a, b] = current.ends(e);
-            let delta = sub(current.point(a), current.point(b));
-            f64::from((delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt())
-        })
-        .sum::<f64>()
-        / edges.len() as f64;
-    let points = rows.iter().map(|&v| current.point(v)).collect();
-    let polygons = faces
-        .iter()
-        .map(|&f| {
-            current
-                .corners(f)
-                .iter()
-                .map(|&v| indices[&(v as usize)])
-                .collect()
-        })
-        .collect();
-    let maps = correspond
-        .into_iter()
-        .map(|(m, mapping)| {
-            (
-                m,
-                mapping
-                    .into_iter()
-                    .map(|(a, b)| (indices[&a], indices[&b]))
-                    .collect(),
-            )
-        })
-        .collect();
-    let input = Input {
-        layout: Expanded::mapped(0, points, polygons),
-        neighbors,
-        fixed: fixed.iter().map(|v| indices[v]).collect(),
-        moving,
-        scale,
-        maps,
-    };
+        error
+    })?;
     let mut result = run(input, py, debug, &budget)?;
+    if goal != "ORIGINAL" {
+        let local = rings
+            .iter()
+            .map(|r| r.iter().map(|i| indices[i]).collect())
+            .collect::<Vec<_>>();
+        (result.layout, result.shape_fraction) = py.detach(|| {
+            crate::band_goal::shape(
+                &result.layout,
+                &local,
+                &current,
+                &rows,
+                &faces,
+                goal,
+                &budget,
+            )
+        })?;
+    }
     result.sources = rows;
     result.faces = faces;
     result.rim = rim.into_iter().collect();
@@ -262,25 +298,26 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
         maps,
     } = input;
     let (count, points, faces) = layout.input.as_ref();
-    if fixed.is_empty()
-        || neighbors.len() != points.len()
-        || !scale.is_finite()
-        || fixed.iter().chain(&moving).any(|&v| v >= points.len())
-        || neighbors.iter().flatten().any(|&v| v >= points.len())
-    {
-        return Err(Error::Invalid("Invalid retained band relaxation input").into());
-    }
-    budget.check()?;
+    // Concurrent searches may be waiting for Python: hold it only to build errors.
     {
         let masks: Vec<_> = maps.iter().map(|(mask, _)| *mask).collect();
-        let relaxed = py.detach(|| {
-            crate::physical_relax::run(
+        let relaxed = py.detach(|| -> PyResult<_> {
+            if fixed.is_empty()
+                || neighbors.len() != points.len()
+                || !scale.is_finite()
+                || fixed.iter().chain(&moving).any(|&v| v >= points.len())
+                || neighbors.iter().flatten().any(|&v| v >= points.len())
+            {
+                return Err(Error::Invalid("Invalid retained band relaxation input").into());
+            }
+            budget.check()?;
+            Ok(crate::physical_relax::run(
                 &layout,
                 &masks,
                 crate::reflection::MIRROR_DISTANCE,
                 &fixed,
                 budget,
-            )
+            )?)
         })?;
         if let Ok(relaxed) = relaxed {
             return Ok(BandRelaxed {
@@ -291,6 +328,7 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
                 rim: Vec::new(),
                 missed: 0,
                 fraction: 1.,
+                shape_fraction: 1.,
                 started: true,
                 steps: if debug { vec![(1., None)] } else { Vec::new() },
             });
@@ -298,77 +336,76 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
         // Smoothing needs a valid starting surface. A generated band can start with
         // straight-corner quads, which the equilibrium solve below moves into shape.
     }
-    let base = crate::splice::from_patch(points.clone(), faces.clone())?;
-    let origin = crate::vector::mean(fixed.iter().map(|&v| points[v]));
-    let tolerance = (scale * 1e-6).max(1e-12);
-    let mut targets: HashMap<_, _> = fixed.iter().map(|&v| (v, points[v])).collect();
-    if !moving.is_empty() {
-        let mut diffusion = crate::diffusion::Diffusion::new(&base, tolerance)?;
-        diffusion.add_neighbor_rows(moving.clone(), &neighbors)?;
-        let anchors = fixed
-            .iter()
-            .map(|&v| (v, sub(points[v], origin)))
-            .collect::<Vec<_>>();
-        let (diagonal, adjacent, rhs) =
-            diffusion.assemble(&moving, &anchors, budget.remaining(), Some(origin))?;
-        let solved = py.detach(|| {
-            crate::diffusion::solve_checked(
+    let (tree, targets, reach, normals, areas, indices, order) = py.detach(|| -> PyResult<_> {
+        let base = crate::splice::from_patch(points.clone(), faces.clone())?;
+        let origin = crate::vector::mean(fixed.iter().map(|&v| points[v]));
+        let tolerance = (scale * 1e-6).max(1e-12);
+        let mut targets: HashMap<_, _> = fixed.iter().map(|&v| (v, points[v])).collect();
+        if !moving.is_empty() {
+            let mut diffusion = crate::diffusion::Diffusion::new(&base, tolerance)?;
+            diffusion.add_neighbor_rows(moving.clone(), &neighbors)?;
+            let anchors = fixed
+                .iter()
+                .map(|&v| (v, sub(points[v], origin)))
+                .collect::<Vec<_>>();
+            let (diagonal, adjacent, rhs) =
+                diffusion.assemble(&moving, &anchors, budget.remaining(), Some(origin))?;
+            let solved = crate::diffusion::solve_checked(
                 &diagonal,
                 &adjacent,
                 &rhs,
                 tolerance,
                 budget.remaining(),
                 &|| budget.check(),
-            )
-        })?;
-        targets.extend(
-            moving
-                .iter()
-                .zip(solved)
-                .map(|(&v, p)| (v, std::array::from_fn(|a| origin[a] + p[a] as f32))),
-        );
-    }
-    let reach = targets
-        .iter()
-        .map(|(&v, &p)| mathutils_length(sub(p, points[v])))
-        .fold(0., f64::max)
-        + scale * 0.05;
-    let tree = py.detach(|| {
-        crate::surface_projector::TriangleDistance::from_mesh(
+            )?;
+            targets.extend(
+                moving
+                    .iter()
+                    .zip(solved)
+                    .map(|(&v, p)| (v, std::array::from_fn(|a| origin[a] + p[a] as f32))),
+            );
+        }
+        let reach = targets
+            .iter()
+            .map(|(&v, &p)| mathutils_length(sub(p, points[v])))
+            .fold(0., f64::max)
+            + scale * 0.05;
+        let tree = crate::surface_projector::TriangleDistance::from_mesh(
             &base,
             (0..faces.len()).collect(),
             budget,
-        )
-    })?;
-    let normals: Vec<_> = faces
-        .iter()
-        .map(|f| {
-            crate::validation::polygon_normal(&f.iter().map(|&v| points[v]).collect::<Vec<_>>())
-        })
-        .collect();
-    let areas: Vec<_> = faces
-        .iter()
-        .map(|f| {
-            crate::validation::mathutils_area(&f.iter().map(|&v| points[v]).collect::<Vec<_>>())
-        })
-        .collect();
-    let indices: HashMap<_, _> = moving.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-    if maps.iter().any(|(_, m)| {
-        moving
+        )?;
+        let normals: Vec<_> = faces
             .iter()
-            .any(|v| !m.contains_key(v) || !indices.contains_key(&m[v]))
-    }) {
-        return Err(Error::Solve(
-            "Surface projection would mix fixed and movable mirrored vertices.",
-            0,
-        )
-        .into());
-    }
-    let order = points
-        .iter()
-        .enumerate()
-        .map(|(v, &p)| (v, (p, v as i64)))
-        .collect();
+            .map(|f| {
+                crate::validation::polygon_normal(&f.iter().map(|&v| points[v]).collect::<Vec<_>>())
+            })
+            .collect();
+        let areas: Vec<_> = faces
+            .iter()
+            .map(|f| {
+                crate::validation::mathutils_area(&f.iter().map(|&v| points[v]).collect::<Vec<_>>())
+            })
+            .collect();
+        let indices: HashMap<_, _> = moving.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+        if maps.iter().any(|(_, m)| {
+            moving
+                .iter()
+                .any(|v| !m.contains_key(v) || !indices.contains_key(&m[v]))
+        }) {
+            return Err(Error::Solve(
+                "Surface projection would mix fixed and movable mirrored vertices.",
+                0,
+            )
+            .into());
+        }
+        let order: HashMap<_, _> = points
+            .iter()
+            .enumerate()
+            .map(|(v, &p)| (v, (p, v as i64)))
+            .collect();
+        Ok((tree, targets, reach, normals, areas, indices, order))
+    })?;
     let started = reach > 0.;
     let symmetry = !maps.is_empty();
     let mut steps = Vec::new();
@@ -408,7 +445,14 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
                     &|| budget.check(),
                 )? {
                     if debug {
-                        steps.push((fraction, Some((polygon, normal, area))));
+                        let reason =
+                            crate::validation::face_damage(&polygon, normal, area, &|| {
+                                budget.check()
+                            })?
+                            .ok_or(crate::errors::Error::Invalid(
+                                "Native band validation disagreed with its diagnostic predicate",
+                            ))?;
+                        steps.push((fraction, Some(reason)));
                     }
                     failed = true;
                     break;
@@ -467,6 +511,7 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
         rim: Vec::new(),
         missed,
         fraction,
+        shape_fraction: 1.,
         started,
         steps,
     })

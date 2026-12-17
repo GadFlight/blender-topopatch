@@ -1,17 +1,17 @@
 """Shared surrounding-layer ownership and damped relaxation over local BTR rows."""
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from .surface_nearest import nearest_point
 from . import physical_relax
 from .batch_arrays import Flags, Floats, FloatVector, Integers, integer_list
 from .batch_data import MeshData
 from .batch_repair import Context
 from .geometry import CircleRetry, check_deadline
 from .batch_boundary import HIDDEN_CONTACT
-from .batch_reflection import Projector
 
 class FaceChecks(Protocol):
     polygons: list[Integers]
@@ -22,16 +22,6 @@ type Orbit = Callable[[int], tuple[tuple[int, int], ...]]
 type Project = Callable[[Floats, list[int]], None]
 type Expand = Callable[[set[int]], set[int]]
 type FinalBlocks = Callable[[Floats, Floats], set[int]]
-
-
-def reflection_groups(projector: Projector) -> list[list[tuple[int,int]]]:
-    visited: set[int] = set()
-    groups: list[list[tuple[int,int]]] = []
-    for v,orbit in projector.orbits.items():
-        if v not in visited:
-            groups.append(list(orbit))
-            visited.update(other for other,_ in orbit)
-    return groups
 
 
 def grow(data: MeshData, ring: set[int], interior: set[int], layers: int, move_boundary: bool,
@@ -69,6 +59,10 @@ def protect(movable: set[int], ring: set[int], interior: set[int], move_boundary
     movable.difference_update(interior)
 
 
+def sweep_passes(tangent: bool) -> int:
+    return 30 if tangent else 20
+
+
 @dataclass
 class Sweep:
     """Share numerical steps while callers own projection and final-face policy."""
@@ -83,12 +77,15 @@ class Sweep:
     expand: Expand
     final_blocks: FinalBlocks
     surface: BVHTree | None = None
+    # For movable rows, the two boundary neighbours a boundary vertex balanced on one side
+    # only may slide between (native LocalRelaxation::slides).
+    slides: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     def projected(self, proposal: Floats, only: list[int]) -> None:
         if self.surface is not None:
             for v in only:
                 check_deadline(self.deadline,'projecting the relaxed surroundings')
-                hit,_,_,_ = self.surface.find_nearest(Vector((
+                hit,_,_,_ = nearest_point(self.surface,Vector((
                     proposal.item(v,0),proposal.item(v,1),proposal.item(v,2))))
                 if hit is not None:
                     proposal[v] = hit.x,hit.y,hit.z
@@ -118,7 +115,7 @@ class Sweep:
             proposal[indices] = baseline[indices]+delta
             self.projected(proposal, integer_list(indices))
 
-    def run(self) -> Floats:
+    def run(self, passes: int | None = None) -> Floats:
         counts = np.array([len(row) for row in self.neighbors], dtype=np.int32)
         owners = np.repeat(np.arange(len(self.movable)), counts)
         linked = np.array([v for row in self.neighbors for v in row], dtype=np.int32)
@@ -129,13 +126,21 @@ class Sweep:
                 self.surface = physical_relax.surface(self.source,self.table.polygons,self.deadline)
             if self.surface is None:
                 return positions
-        for _ in range(30 if self.tangent else 20):
+        if passes is None:
+            passes = sweep_passes(self.tangent)
+        for _ in range(passes):
             check_deadline(self.deadline, 'relaxing the surroundings')
             sums: Floats = np.zeros((len(self.movable), 3), dtype=np.float32)
             np.add.at(sums, owners, positions[linked])
             delta: Floats = (sums/np.maximum(counts[:, None], 1)-positions[self.movable]).astype(
                 np.float32)
             delta[counts == 0] = 0
+            # A boundary vertex balanced on one side only moves along the boundary.
+            for row,(a,b) in self.slides.items():
+                along: FloatVector = np.asarray(positions[b]-positions[a],dtype=np.float32)
+                step: FloatVector = np.asarray(delta[row],dtype=np.float32)
+                length = np.float32(np.sum(along*along,dtype=np.float32))
+                delta[row] = along*(np.float32(np.sum(step*along,dtype=np.float32))/length) if length>0 else 0
             proposal = positions.copy()
             proposal[self.movable] += np.float32(.5 if self.tangent else .8)*delta
             self.projected(proposal, moving)

@@ -89,7 +89,7 @@ pub(crate) fn accepted_normal(
             &|| budget.check(),
         )?
         .ok_or(Error::Invalid(
-            "Circle facing refusal disagreed with its diagnostic predicate",
+            "TopoCircle facing refusal disagreed with its diagnostic predicate",
         ))?;
     Err(crate::region_context::Problem::vertices(
         &format!(
@@ -150,33 +150,37 @@ pub(crate) fn flatten_scoped(
 ) -> PyResult<(Vec<Point>, Vec<usize>, Point)> {
     let (count, points, faces) = candidate.input.as_ref();
     if *count < 3 || *count > points.len() || ![*count, points.len()].contains(&ids.len()) {
-        return Err(Error::Invalid("Invalid retained Circle relaxation border").into());
+        return Err(Error::Invalid("Invalid retained TopoCircle relaxation border").into());
     }
     let border = &points[..*count];
     let (center, normal) = match scope.as_ref().and_then(|s| s.frame) {
         Some(frame) => frame,
         None => plane(py, border, ids, masks, budget)?,
     };
-    let mut bad = std::collections::BTreeSet::new();
-    let mut zero = false;
-    for face in faces {
-        budget.check()?;
-        let origin = points[face[0]];
-        let mut normal = [0f32; 3];
-        for i in 0..face.len() {
-            let term = cross(
-                sub(points[face[i]], origin),
-                sub(points[face[(i + 1) % face.len()]], origin),
-            );
-            for a in 0..3 {
-                normal[a] += term[a];
+    // Concurrent searches may be waiting for Python: hold it only to build errors.
+    let (bad, zero) = py.detach(|| -> Result<_, Error> {
+        let mut bad = std::collections::BTreeSet::new();
+        let mut zero = false;
+        for face in faces {
+            budget.check()?;
+            let origin = points[face[0]];
+            let mut normal = [0f32; 3];
+            for i in 0..face.len() {
+                let term = cross(
+                    sub(points[face[i]], origin),
+                    sub(points[face[(i + 1) % face.len()]], origin),
+                );
+                for a in 0..3 {
+                    normal[a] += term[a];
+                }
+            }
+            if crate::vector::dot(normal, normal).sqrt() * 0.5 == 0. {
+                zero = true;
+                bad.extend(face.iter().filter(|&&v| v < ids.len()).map(|&v| ids[v]));
             }
         }
-        if crate::vector::dot(normal, normal).sqrt() * 0.5 == 0. {
-            zero = true;
-            bad.extend(face.iter().filter(|&&v| v < ids.len()).map(|&v| ids[v]));
-        }
-    }
+        Ok((bad, zero))
+    })?;
     if check_source && zero {
         let error = SolveError::new_err(
             "Some original faces have zero area. These faces cannot guide the replacement surface. Show Problem Vertices selects their vertices. A replacement Interior with Goal Shape Flat can rebuild them while keeping the rim.",
@@ -198,30 +202,34 @@ pub(crate) fn flatten_scoped(
         flat[v] = std::array::from_fn(|a| flat[v][a] - normal[a] * distance);
     }
     if !moving.is_empty() {
-        let mesh = crate::splice::from_patch(flat.clone(), faces.clone())?;
-        let origin = crate::vector::mean(fixed.iter().map(|&v| flat[v]));
-        let scale = fixed
-            .iter()
-            .map(|&v| mathutils_length(sub(flat[v], center)))
-            .fold(0., f64::max);
-        let mut diffusion = crate::diffusion::Diffusion::new(&mesh, scale * 1e-6)?;
-        if let Some(scope) = &scope {
-            diffusion.add_neighbor_rows(moving.clone(), &scope.neighbors)?;
-        } else {
-            diffusion.add_source_rows(moving.clone())?;
-        }
-        let anchors: Vec<_> = fixed.iter().map(|&v| (v, sub(flat[v], origin))).collect();
-        let (diagonal, neighbors, rhs) =
-            diffusion.assemble(&moving, &anchors, budget.remaining(), Some(origin))?;
-        let solved = py.detach(|| {
-            crate::diffusion::solve_checked(
+        let (flat_ref, fixed_ref, moving_ref, scope_ref) = (&flat, &fixed, &moving, &scope);
+        // Diffusion reports lazy Python errors, which need no Python to construct.
+        let (origin, solved) = py.detach(|| -> PyResult<_> {
+            let (flat, fixed, moving) = (flat_ref, fixed_ref, moving_ref);
+            let mesh = crate::splice::from_patch(flat.clone(), faces.clone())?;
+            let origin = crate::vector::mean(fixed.iter().map(|&v| flat[v]));
+            let scale = fixed
+                .iter()
+                .map(|&v| mathutils_length(sub(flat[v], center)))
+                .fold(0., f64::max);
+            let mut diffusion = crate::diffusion::Diffusion::new(&mesh, scale * 1e-6)?;
+            if let Some(scope) = scope_ref {
+                diffusion.add_neighbor_rows(moving.clone(), &scope.neighbors)?;
+            } else {
+                diffusion.add_source_rows(moving.clone())?;
+            }
+            let anchors: Vec<_> = fixed.iter().map(|&v| (v, sub(flat[v], origin))).collect();
+            let (diagonal, neighbors, rhs) =
+                diffusion.assemble(moving, &anchors, budget.remaining(), Some(origin))?;
+            let solved = crate::diffusion::solve_checked(
                 &diagonal,
                 &neighbors,
                 &rhs,
                 scale * 1e-6,
                 budget.remaining(),
                 &|| budget.check(),
-            )
+            )?;
+            Ok((origin, solved))
         })?;
         for (v, p) in moving.into_iter().zip(solved) {
             flat[v] = std::array::from_fn(|a| origin[a] + p[a] as f32);
@@ -244,12 +252,12 @@ pub(crate) fn flatten_scoped(
         Ok::<_, Error>(true)
     })?;
     if !valid {
-        return Err(Error::Solve("Moving the existing vertices failed the projected face checks near the border. Relax Patch preserves every connection, so it cannot repair this layout. Simple Fill can rebuild those connections.", 0).into());
+        return Err(Error::Solve("Moving the existing vertices would fold or collapse a face near the border. A fill that rebuilds the connections may work here.", 0).into());
     }
     Ok((flat, fixed, normal))
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ProjectionStatus {
     pub(crate) missed: usize,
     pub(crate) outside: usize,

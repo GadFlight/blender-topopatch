@@ -1,4 +1,5 @@
 """Local development recordings: native input scenes, exact source and rejection evidence."""
+from . import candidate_audit
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from bpy.types import Context, Operator
 from .analysis_engine import deployed_binary, using_native
 from .capture_lock import storage_access
 from .preferences import addon_preferences, trial_seconds
+from .mesh_utils import CandidateRefusal, RefusedInput
 
 ROOT = Path(__file__).resolve().parent / 'development-captures'
 
@@ -109,8 +111,17 @@ def active() -> bool:
 
 
 def rejection(error: BaseException) -> None:
+    candidates = error.candidates if isinstance(error, RefusedInput) else ()
     event('rejected', reason=str(error), exception=type(error).__name__,
+          diagnostic=error.diagnostic if isinstance(error, RefusedInput) else '',
+          candidates=refused_candidates(candidates),
           traceback=''.join(traceback.format_exception(error)))
+
+
+def refused_candidates(candidates: tuple[CandidateRefusal, ...]) -> list[Json]:
+    return [dict(border=row.border, stage=row.stage, reason=row.message, reasons=row.reasons,
+                 vertices=list(row.vertices), measured=None if row.measured is None else
+                 list(row.measured), diagnostic=row.diagnostic) for row in candidates]
 
 
 def archive_sources() -> Path:
@@ -206,7 +217,8 @@ def capture(context: Context, operator: Operator) -> Generator[str]:
 
 
 def checkpoint(context: Context, idname: str, options: dict[str, Json], *, capture_path: str,
-               **details: Json) -> Path:
+               evidence: candidate_audit.Archive | None = None,
+               warn: Callable[[str],None] = lambda _: None, **details: Json) -> Path:
     """Keep one attempt deliberately: promote its automatic capture, or save the input now.
 
     Promotion moves the capture directory, trace included, under `checkpoints/`. Saving now
@@ -214,6 +226,7 @@ def checkpoint(context: Context, idname: str, options: dict[str, Json], *, captu
     unchanged, as after a refusal; the caller decides that by passing an empty `capture_path`.
     Raises RuntimeError when `capture_path` names no promotable capture, and OSError,
     RuntimeError or TypeError when nothing could be written, leaving no partial directory.
+    The candidate evidence is optional: `warn` reports its failure and the attempt is kept.
     """
     with storage_access(ROOT):
         checkpoints = ROOT / CHECKPOINTS
@@ -236,6 +249,8 @@ def checkpoint(context: Context, idname: str, options: dict[str, Json], *, captu
         except (OSError, RuntimeError, TypeError):
             rmtree(directory, ignore_errors=True)
             raise
+        if evidence is not None:
+            candidate_audit.save(directory,evidence,warn)
         return directory
 
 

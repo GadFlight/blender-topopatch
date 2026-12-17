@@ -1,5 +1,4 @@
 """One-row material bands sharing a monotone sequence of crossing counts."""
-from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
@@ -8,13 +7,13 @@ from time import monotonic
 from bisect import bisect_left
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from .surface_nearest import nearest_point
 from . import batch_patch, quad_search
 from .adaptive_topology import Patch, Point
 from .batch_band_layout import sector_template
 from .candidate_symmetry import reflection_maps
 from .material_crossings import Layout, arcs, fit
-from .analysis_engine import current_engine, using_native
-from .geometry_core import CalculationLimit, check_deadline, native_call, remaining_seconds
+from .geometry_core import CalculationLimit, check_deadline
 from .patch_intersections import triangles_clear
 from .symmetry import MIRROR_DISTANCE
 
@@ -22,115 +21,23 @@ PIECES_PER_COUNT = 3
 FINALISTS = 8
 
 type Edge = tuple[int,int]
-type Opposites = dict[Edge,list[tuple[Edge,int]]]
 
 
 def edge(a: int,b: int) -> Edge:
     return min(a,b),max(a,b)
 
 
-def crossing_rows(source: Layout, masks: tuple[int,...], axes: tuple[int,...], target: float,
-                  deadline: float | None) -> tuple[list[Layout],bool]:
-    """Split quad rows through material interfaces, sharing each edge sample."""
-    points,faces,slots = source
-    if target<=len(faces) or any(len(f)!=4 for f in faces):
-        return [],False
-    links: Opposites = defaultdict(list)
-    for f,slot in zip(faces,slots,strict=True):
-        check_deadline(deadline,'finding material rows')
-        sides = [edge(a,b) for a,b in pairwise(f+f[:1])]
-        for i,e in enumerate(sides):
-            links[e].append((sides[(i+2)%4],slot))
-    seen: set[Edge] = set()
-    rows: list[set[Edge]] = []
-    for first in sorted(links):
-        check_deadline(deadline,'tracing material rows')
-        if first in seen:
-            continue
-        row = {first}
-        seen.add(first)
-        pending = [first]
-        while pending:
-            check_deadline(deadline,'tracing material rows')
-            for opposite,_ in links[pending.pop()]:
-                if opposite not in seen:
-                    seen.add(opposite)
-                    row.add(opposite)
-                    pending.append(opposite)
-        if all(len(links[e])==2 for e in row):
-            rows.append(row)
-    maps = reflection_maps(Patch(0,points,faces),masks,MIRROR_DISTANCE,deadline)
-    if maps is None:
-        return [],False
-    owners = {e:i for i,row in enumerate(rows) for e in row}
-    used: set[int] = set()
-    groups: list[tuple[float,set[Edge]]] = []
-    for i,row in enumerate(rows):
-        if i in used or not any(links[e][0][1]!=links[e][1][1] for e in row):
-            continue
-        images = {owners.get(edge(mapping[a],mapping[b])) for mapping in maps for a,b in row}
-        if None in images:
-            continue
-        group = {i,*(j for j in images if j is not None)}
-        cuts = {e for j in group for e in rows[j]}
-        used.update(group)
-        groups.append((sum(dist(points[a],points[b]) for a,b in sorted(cuts))/len(cuts),cuts))
-    result: list[Layout] = []
-    combined: set[Edge] = set()
-    for _,cuts in sorted(groups,key=lambda group:-group[0])[:FINALISTS]:
-        splits = (cuts,combined|cuts) if combined else (cuts,)
-        combined.update(cuts)
-        for split in splits:
-            try:
-                layout = split_rows(source,split,axes,target,deadline)
-            except CalculationLimit:
-                return result,True
-            if layout is not None:
-                result.append(layout)
-    return result,False
+def interface_count(layout: Layout, deadline: float | None) -> int:
+    owners: dict[Edge,int] = {}
+    count = 0
+    for face,slot in zip(layout[1],layout[2],strict=True):
+        check_deadline(deadline,'counting material interface samples')
+        for a,b in pairwise(face+face[:1]):
+            e = edge(a,b)
+            count += owners.get(e,slot)!=slot
+            owners[e] = slot
+    return count
 
-
-def split_rows(source: Layout, split: set[Edge],
-               axes: tuple[int,...], target: float, deadline: float | None) -> Layout | None:
-    points,faces,slots = source
-    if len(faces)+len(split)>65536:
-        return None
-    coords = list(points)
-    mids: dict[Edge,int] = {}
-    for a,b in sorted(split):
-        mids[a,b] = len(coords)
-        coords.append(mix(points[a],points[b],.5))
-    polys: list[tuple[int,...]] = []
-    labels: list[int] = []
-    for f,slot in zip(faces,slots,strict=True):
-        check_deadline(deadline,'splitting shared material rows')
-        start = len(polys)
-        cuts = [(i,mid) for i,(a,b) in enumerate(pairwise(f+f[:1]))
-                if (mid:=mids.get(edge(a,b))) is not None]
-        if len(cuts)==4:
-            indices = [mid for _,mid in cuts]
-            center = len(coords)
-            coords.append((sum(points[v][0] for v in f)*.25,
-                           sum(points[v][1] for v in f)*.25,
-                           sum(points[v][2] for v in f)*.25))
-            polys.extend((v,indices[i],center,indices[i-1]) for i,v in enumerate(f))
-        elif len(cuts)==2 and cuts[1][0]==cuts[0][0]+2:
-            (i,a),(j,b) = cuts
-            polys.extend(((a,f[i+1],f[j],b),(b,f[(j+1)%4],f[i],a)))
-        elif cuts:
-            return None
-        else:
-            polys.append(f)
-            labels.append(slot)
-            continue
-        if any(min(coords[v][axis] for v in poly)<-MIRROR_DISTANCE
-               and max(coords[v][axis] for v in poly)>MIRROR_DISTANCE
-               for poly in polys[start:] for axis in axes):
-            return None
-        labels.extend([slot]*(len(polys)-len(labels)))
-    if len(polys)>65536 or abs(len(polys)-target)>=target-len(faces):
-        return None
-    return tuple(coords),tuple(polys),tuple(labels)
 
 
 def mix(a: Point,b: Point,t: float) -> Point:
@@ -207,7 +114,7 @@ def pieces(top: list[Point],bottom: list[Point],mirror: bool,forward: bool,
                         w = (1-v)*u+v*t
                         def coord(i: int) -> float:
                             return base[i]+(round(v)-v)*((1-w)*(bottom[0][i]-top[0][i])+w*(bottom[-1][i]-top[-1][i]))
-                        hit = tree.find_nearest(Vector((coord(0),coord(1),coord(2))))[0]
+                        hit = nearest_point(tree,Vector((coord(0),coord(1),coord(2))))[0]
                         if hit is None:
                             return []
                         idx = len(points)
@@ -229,6 +136,70 @@ def pieces(top: list[Point],bottom: list[Point],mirror: bool,forward: bool,
     return [piece for count in sorted(best) for _,piece in best[count]]
 
 
+def paired_rows(source: Layout, rim: int, seam: list[int], labels: list[int], axis: int | None,
+                deadline: float | None) -> Layout | None:
+    """Turn a three-row strip around each end of a shared material curve."""
+    pts,faces,slots = source
+    width = len(seam)-3
+    if width<2 or rim!=2*(width+4) or max(seam[0],seam[-1])>=rim or abs(seam[-1]-seam[0])!=rim//2:
+        return None
+    if axis is not None and (width%2 or pts[seam[0]][axis]*pts[seam[-1]][axis]>=0):
+        return None
+    points = list(pts[:rim])+[pts[v] for v in seam[1:-1]]
+    path = [seam[0],*range(rim,len(points)),seam[-1]]
+    cells: list[tuple[int,...]] = []
+    materials: list[int] = []
+    for row in (path,path[::-1]):
+        outer = [(row[0]+i)%rim for i in range(width+5)]
+        slot = labels[row[0]]
+        tree = BVHTree.FromPolygons(pts,[f for f,l in zip(faces,slots,strict=True) if l==slot])
+        rows = [outer[2:-2]]
+        for depth in (1,2):
+            rows.append(list(range(len(points),len(points)+width+1)))
+            for a,b in zip(rows[0],row[1:-1],strict=True):
+                check_deadline(deadline,'fitting paired material rows')
+                hit = nearest_point(tree,Vector(mix(points[a],points[b],depth/3)))[0]
+                if hit is None:
+                    return None
+                points.append((hit.x,hit.y,hit.z))
+        rows.append(row[1:-1])
+        for a,b in pairwise(rows):
+            cells.extend((a[i],a[i+1],b[i+1],b[i]) for i in range(width))
+        for end,step in ((0,1),(-1,-1)):
+            a,b,c,d = (r[end] for r in rows)
+            corner = outer[end+step]
+            for face in ((outer[end],corner,c,d),(corner,a,b,c)):
+                cells.append(face if step==1 else face[::-1])
+        count = 3*width+4
+        materials.extend([slot]*count)
+        neighbors: dict[int,set[int]] = {v:set() for r in rows[1:3] for v in r}
+        for f in cells[-count:]:
+            for u,v in pairwise(f+f[:1]):
+                if u in neighbors:
+                    neighbors[u].add(v)
+                if v in neighbors:
+                    neighbors[v].add(u)
+        for _ in range(4):
+            updated = points.copy()
+            for v,ns in neighbors.items():
+                check_deadline(deadline,'smoothing paired material rows')
+                p = sum((Vector(points[u]) for u in sorted(ns)),Vector())/len(ns)
+                hit = nearest_point(tree,p)[0]
+                if hit is None:
+                    return None
+                updated[v] = hit.x,hit.y,hit.z
+            points = updated
+        if axis is not None:
+            for r in rows[1:3]:
+                for i in range(width//2+1):
+                    p = list(points[r[i]])
+                    p[axis] = -p[axis] if i<width//2 else 0.
+                    points[r[width-i]] = p[0],p[1],p[2]
+    if not any((0,1) in pairwise(f+f[:1]) for f in faces):
+        cells = [f[::-1] for f in cells]
+    return tuple(points),tuple(cells),tuple(materials)
+
+
 def candidates(source: Layout,rim: int,masks: tuple[int,...],target: float,
                deadline: float | None, *,
                join_boundary: Callable[[Patch,tuple[int,...],tuple[tuple[int,...],...],float | None],
@@ -236,28 +207,14 @@ def candidates(source: Layout,rim: int,masks: tuple[int,...],target: float,
                ) -> tuple[list[Layout],bool]:
     if target>6*rim:
         return [],False
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        with native_call('planning continuous strips across material boundaries',retry=True):
-            layouts,limited = engine.material_strips(rim,source,masks,target,remaining_seconds(deadline))
-        offered: list[Layout] = []
-        for pts,faces,slots in layouts:
-            patch = Patch.from_geometry(rim,pts,faces)
-            if join_boundary is not None:
-                maps = reflection_maps(patch,masks,MIRROR_DISTANCE,deadline)
-                if maps is None:
-                    continue
-                result = join_boundary(patch,tuple(slots),maps,deadline)
-                if result is None:
-                    continue
-                patch = result
-            offered.append((patch.points,patch.faces,tuple(slots)))
-        return offered,limited
     if masks and (len(masks)!=1 or masks[0] not in (1,2,4)):
         return [],False
     axis = masks[0].bit_length()-1 if masks else None
     pts,faces,slots = source
     traced = arcs(pts,faces,slots,rim,deadline)
+    if traced is not None and len(traced[0])==1:
+        layout = paired_rows(source,rim,next(iter(traced[0].values())),traced[1],axis,deadline)
+        return ([] if layout is None else [layout]),False
     if traced is None or len(traced[0])!=2:
         return [],False
     paths,labels = traced
@@ -277,7 +234,7 @@ def candidates(source: Layout,rim: int,masks: tuple[int,...],target: float,
         return [],False
     def curve(slot: int,row: list[int]) -> list[Point]:
         x,y = row[0],row[-1]
-        ids = paths.get((min(slot,center),max(slot,center),min(x,y),max(x,y)),[])
+        ids = paths.get((min(slot,center),max(slot,center),min(x,y),max(x,y),0),[])
         return [pts[i] for i in (ids if x<y else ids[::-1])]
     first,second = curve(cap,top),curve(end,bottom)
     upper,lower = top[1:-1],bottom[1:-1]

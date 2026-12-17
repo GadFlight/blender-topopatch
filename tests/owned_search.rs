@@ -24,7 +24,7 @@ fn structured_fits_share_partition_queue_and_are_not_repeated() {
                     .assess(
                         py,
                         candidate.clone(),
-                        rank,
+                        |_| Ok(rank),
                         label,
                         &crate::budget::Budget::start(None),
                     )
@@ -153,8 +153,6 @@ fn chosen(py: Python<'_>, boundary: &SearchBoundary, mirrored: bool) -> (usize, 
         [0., 0., 1.],
         Vec::new(),
         1e-5,
-        None,
-        0.,
         None,
         false,
         None,

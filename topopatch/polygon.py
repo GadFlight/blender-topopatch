@@ -5,8 +5,6 @@ from math import atan2
 import numpy as np
 from bmesh.types import BMesh
 from mathutils import Vector
-from mathutils.bvhtree import BVHTree
-from .geometry_core import remaining_seconds
 from .geometry import (CalculationLimit, CircleRetry, FloatVector, Rows, check_deadline,
                        fit_polygon)
 from .interiors import Replacement
@@ -19,9 +17,9 @@ from .batch_diffusion import Context as Diffusion
 from .batch_repair import Context as RepairContext
 from .batch_adapt import Planner, refuse_source_repair
 from .batch_outward import PolygonTable
-from .analysis_engine import failure_details, current_engine,NativeRegionContext,NativePolygonShape,using_native
+from .analysis_engine import failure_details, current_engine, NativePolygoned, using_native
 from .batch_boundary import native_refusal
-from . import batch_surface
+from . import batch_rebuild
 from . import patch_plan
 from . import batch_polygon
 from . import batch_regions
@@ -79,103 +77,78 @@ def ordered_corners(data: MeshData,
 
 @dataclass
 class Shape:
-    _positions: dict[int, Vector] | None
-    _faces: set[int] | None
+    positions: dict[int, Vector]
+    faces: set[int]
     guide: SurfaceGuide | None
     count: int
-    native: NativePolygonShape | None = None
-
-    @property
-    def positions(self) -> dict[int,Vector]:
-        if self._positions is None:
-            assert self.native is not None
-            self._positions={v:Vector(p) for v,p in self.native.positions()}
-        return self._positions
-
-    @property
-    def faces(self) -> set[int]:
-        if self._faces is None:
-            assert self.native is not None
-            self._faces = set(integer_list(np.frombuffer(self.native.faces_view(), dtype=np.int32)))
-        return self._faces
-
-    @property
-    def retained(self) -> NativePolygonShape | None:
-        return self.native if self._positions is None else None
 
 
-def native_shape(data:MeshData,native:NativeRegionContext,angles:float,equal:float,
-                 status:ProjectionStatus,deadline:float | None,goal:GoalShape,
-                 constraints:Constraints | None,selection:batch_regions.Selection | None
-                 ) -> Shape:
-    engine=current_engine()
+def polygon_request(angles: float, equal_sides: float, goal: GoalShape, constrained: bool,
+                    outline: batch_regions.PolygonOutline | None) -> dict[str, object]:
+    """A Polygon request for `RegionContext.polygon` (`region_polygon.rs`), reusing the
+    outline an earlier request on the same selection routed."""
+    return {'angles': angles, 'equal': equal_sides, 'goal': goal, 'constrained': constrained,
+            'outline': None if outline is None else outline.native}
+
+
+def polygon_fill(data: MeshData, angles: float, equal_sides: float, status: ProjectionStatus,
+                 goal: GoalShape, constraints: Constraints | None,
+                 selection: batch_regions.Selection) -> batch_rebuild.PolygonFill:
+    """The Polygon stages of the request's one Rust helper call: `take` records the outline
+    it routed and the shape's projection, and raises a failure of either."""
+    engine = current_engine()
     assert engine is not None
-    def seconds() -> float | None:
-        return remaining_seconds(deadline)
-    def failure_status(error:Exception) -> None:
-        details = failure_details(error)
-        progress = details.projection_status
-        if progress is not None:
-            status.missed+=progress[0]
-            status.outside+=progress[1]
-            status.projection_started=details.projection_started
-    try:
-        maps=None if constraints is None else constraints.native_maps()
-        outline=None if selection is None else selection.polygon
-        owner=None if outline is None else outline.native
-        if owner is None or not owner.compatible(native,maps):
-            owner=native.prepare_polygon(maps,seconds())
-            outline = batch_regions.PolygonOutline(tuple(owner.corners()),
-                () if constraints is None else tuple(axis for axis, _ in constraints.maps),
-                None, None, owner)
-            if selection is not None:
-                selection.polygon=outline
-        assert outline is not None
-        shaped=owner.shape(angles,equal,goal,seconds())
-    except TimeoutError as error:
-        failure_status(error)
-        raise CalculationLimit('preparing and shaping the polygon') from error
-    except ValueError as error:
-        failure_status(error)
-        outcome=failure_details(error).repair
-        if outcome is not None:
-            refuse_source_repair(data, outcome, 'polygon', deadline)
-        if constraints is not None:
-            constraints.refused(error)
-        if isinstance(error,engine.SolveError):
-            raise native_refusal(error) from error
-        raise
-    status.missed+=shaped.missed
-    status.outside+=shaped.outside
-    surface=shaped.surface()
-    guide:SurfaceGuide | None=None
-    if surface is not None:
-        status.projection_started=shaped.started
-        normal=Vector(shaped.normal)
-        def acquire() -> tuple[BVHTree, batch_surface.Fallback, float]:
-            source=data.source
-            return batch_surface.capture(source.positions,source.face_offsets,source.corner_vertices,
-                source.flags['.hide_vert'],source.flags['.hide_poly'],
-                np.array(sorted(outline.faces),dtype=np.int32),
-                [Vector(p) for p in shaped.boundary()],FULL_REACH,normal,False)
-        guide=SurfaceGuide.from_owned(surface,normal,acquire)
-    return Shape(None, None, guide, len(outline.corners), shaped)
+    axes = () if constraints is None else tuple(axis for axis, _ in constraints.maps)
+    def take(polygoned: NativePolygoned) -> None:
+        owner = polygoned.outline
+        retained = selection.polygon
+        if owner is not None and (retained is None or retained.native is not owner):
+            selection.polygon = batch_regions.PolygonOutline(tuple(owner.corners()), axes,
+                                                             None, None, owner)
+        error = polygoned.failure
+        if error is not None:
+            details = failure_details(error)
+            progress = details.projection_status
+            if progress is not None:
+                status.missed += progress[0]
+                status.outside += progress[1]
+                status.projection_started = details.projection_started
+            if isinstance(error, TimeoutError):
+                raise CalculationLimit(polygoned.stage) from error
+            if isinstance(error, ValueError):
+                if details.repair is not None:
+                    refuse_source_repair(data, details.repair, 'polygon')
+                if constraints is not None:
+                    constraints.refused(error)
+                if isinstance(error, engine.SolveError):
+                    raise native_refusal(error) from error
+            raise error
+        shaped = polygoned.shape
+        assert shaped is not None
+        status.missed += shaped.missed
+        status.outside += shaped.outside
+        if goal == 'ORIGINAL':
+            status.projection_started = shaped.started
+    retained = selection.polygon
+    return batch_rebuild.PolygonFill(polygon_request(
+        angles, equal_sides, goal, constraints is not None,
+        retained if retained is not None and retained.native is not None else None), take)
 
 
 def shape(data: MeshData, angles: float, equal_sides: float, status: ProjectionStatus,
           deadline: float | None = None, *, goal_shape: GoalShape = 'ORIGINAL',
           constraints: Constraints | None = None,
           selection: batch_regions.Selection | None = None) -> Shape:
-    """Complete corner fitting, side routing, projection and exterior repair from owned rows."""
+    """Complete corner fitting, side routing, projection and exterior repair from owned rows.
+
+    Python Code Only; the Rust helper makes the same decisions in the Polygon's one call
+    (`polygon_fill`).
+    """
     check_deadline(deadline, 'preparing polygon corners')
     if selection is not None and selection.data is not data:
         raise ValueError('Polygon selection does not belong to this input phase')
     if constraints is not None and constraints.data is not data:
         raise ValueError('Polygon symmetry does not belong to this input phase')
-    native=data.native_regions(deadline)
-    if native is not None:
-        return native_shape(data,native,angles,equal_sides,status,deadline,goal_shape,
-                            constraints,selection)
     corners, center, u, v_axis = ordered_corners(data,
         integer_list(np.flatnonzero(
             data.source.flags['.select_vert'] & ~data.source.flags['.hide_vert']).astype(np.int32)))
@@ -185,7 +158,9 @@ def shape(data: MeshData, angles: float, equal_sides: float, status: ProjectionS
     axes = () if constraints is None else tuple(axis for axis, _ in constraints.maps)
     indices = tuple(corners)
     outline = None if selection is None else selection.polygon
-    if outline is None or outline.corners != indices or outline.axes != axes:
+    # An outline the Rust helper routed keeps its sides and faces there.
+    if (outline is None or outline.native is not None or outline.corners != indices
+            or outline.axes != axes):
         def orbit(vertex: int) -> dict[int, int]:
             assert constraints is not None
             return dict((mask, other) for other, mask in constraints.orbit(vertex))
@@ -225,8 +200,7 @@ def shape(data: MeshData, angles: float, equal_sides: float, status: ProjectionS
             if i < len(lengths):
                 travelled += lengths[i]
     guide = (SurfaceGuide.from_source(data.source, tuple(sorted(outline.faces)),
-                                      list(targets.values()), FULL_REACH, normal=normal,
-                                      deadline=deadline, native_mesh=data.native_input())
+                                      list(targets.values()), FULL_REACH, normal=normal)
              if goal_shape == 'ORIGINAL' else None)
     if guide is not None:
         maps = constraints.invariants(ring, set()) if constraints is not None else ()
@@ -263,22 +237,35 @@ def rebuild_polygon(
     if data is None:
         data = MeshData(mesh_snapshot.capture_prepared(bm, 0))
     selected = selection or batch_regions.Selection(data)
-    shaped = shape(data, angles, equal_sides, status, deadline, goal_shape=goal_shape,
-                   constraints=constraints,
-                   selection=selected)
+    def corners() -> int:
+        outline = selected.polygon
+        assert outline is not None
+        return len(outline.corners)
     counted: Callable[[BasePatch], None] | None = None
     if capture_base is not None:
         def with_count(base: BasePatch) -> None:
-            capture_base(replace(base, count=shaped.count))
+            capture_base(replace(base, count=corners()))
         counted = with_count
-    retained=shaped.retained
-    preparation=(batch_data.Preparation.retained(retained, data.source.flags)
-        if retained is not None and using_native() else
-        batch_data.Preparation.capture(shaped.positions,shaped.faces,original=data.source.flags))
+    if using_native():
+        # One Rust helper call shapes the polygon and fills it (`region_polygon.rs`).
+        token = batch_rebuild.polygon_fill.set(polygon_fill(
+            data, angles, equal_sides, status, goal_shape, constraints, selected))
+        try:
+            plan, _ = patch_plan.rebuild(bm, mode, deadline, status=status,
+                goal_shape=goal_shape, constraints=constraints, allow_tris=allow_tris,
+                surrounding_layers=surrounding_layers, relax_interior=relax_interior,
+                donor_source=donor_source, selection=selected, capture_base=counted)
+        finally:
+            batch_rebuild.polygon_fill.reset(token)
+        return plan, corners()
+    shaped = shape(data, angles, equal_sides, status, deadline, goal_shape=goal_shape,
+                   constraints=constraints,
+                   selection=selected)
     plan, _ = patch_plan.rebuild(bm, mode, deadline, status=status,
         goal_shape=goal_shape, constraints=constraints, allow_tris=allow_tris,
         surrounding_layers=surrounding_layers, source_guide=shaped.guide,
         relax_interior=relax_interior, donor_source=donor_source,
-        preparation=preparation,
+        preparation=batch_data.Preparation.capture(shaped.positions, shaped.faces,
+                                                   original=data.source.flags),
         selection=selected, capture_base=counted)
     return plan, shaped.count

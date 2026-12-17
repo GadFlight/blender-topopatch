@@ -9,6 +9,14 @@ pub(crate) fn manifold(
     vertices: BTreeSet<usize>,
     budget: &Budget,
 ) -> Result<bool, Problem> {
+    Ok(broken_fan(ctx, vertices, budget)?.is_none())
+}
+
+fn broken_fan(
+    ctx: &RegionContext,
+    vertices: BTreeSet<usize>,
+    budget: &Budget,
+) -> Result<Option<usize>, Problem> {
     ctx.prepare(budget)?;
     for v in vertices {
         budget.check()?;
@@ -19,7 +27,7 @@ pub(crate) fn manifold(
             .collect();
         let boundary = counts.iter().filter(|&&n| n == 1).count();
         if counts.iter().any(|&n| !(1..=2).contains(&n)) || boundary != 0 && boundary != 2 {
-            return Ok(false);
+            return Ok(Some(v));
         }
         let mut faces: BTreeSet<_> = ctx
             .mesh
@@ -28,7 +36,7 @@ pub(crate) fn manifold(
             .map(|&f| f as usize)
             .collect();
         let Some(seed) = faces.pop_first() else {
-            return Ok(false);
+            return Ok(Some(v));
         };
         let mut neighbors: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &e in edges {
@@ -49,16 +57,17 @@ pub(crate) fn manifold(
             }
         }
         if !faces.is_empty() {
-            return Ok(false);
+            return Ok(Some(v));
         }
     }
-    Ok(true)
+    Ok(None)
 }
 fn between(
     ctx: &RegionContext,
     barriers: BTreeSet<usize>,
     budget: &Budget,
-) -> Result<BTreeSet<usize>, Problem> {
+    multiple: bool,
+) -> Result<(BTreeSet<usize>, usize), Problem> {
     let mut neighbors = BTreeMap::new();
     for &e in &barriers {
         for v in ctx.ends(e) {
@@ -66,10 +75,11 @@ fn between(
         }
     }
     if neighbors.is_empty() || neighbors.values().any(|&n| n != 2) {
-        return Ok(BTreeSet::new());
+        return Ok((BTreeSet::new(), 0));
     }
-    if selection::edge_components(ctx, barriers.clone(), budget)?.len() != 2 {
-        return Ok(BTreeSet::new());
+    let count = selection::edge_components(ctx, barriers.clone(), budget)?.len();
+    if count < 2 || (!multiple && count != 2) {
+        return Ok((BTreeSet::new(), 0));
     }
     ctx.require_visible(neighbors.keys().copied(), budget)?;
     let seed = *barriers.first().unwrap();
@@ -102,12 +112,12 @@ fn between(
             if queue.is_empty() {
                 let boundary = ctx.facts(faces, budget)?.boundary;
                 if boundary == barriers {
-                    return Ok(faces.clone());
+                    return Ok((faces.clone(), count));
                 }
             }
         }
     }
-    Ok(BTreeSet::new())
+    Ok((BTreeSet::new(), count))
 }
 
 pub(super) fn reflected(
@@ -145,11 +155,15 @@ pub(super) fn reflected(
             .all(|&e| ctx.linked(e).len() <= 1)
             .then(Vec::new));
     }
-    let faces = between(ctx, barriers, budget)?;
+    let (faces, _) = between(ctx, barriers, budget, rings.len() > 2)?;
     Ok((!faces.is_empty()).then(|| faces.into_iter().collect()))
 }
 
-pub(super) fn selected(ctx: &RegionContext, budget: &Budget) -> Result<Option<Bands>, Problem> {
+pub(super) fn selected(
+    ctx: &RegionContext,
+    budget: &Budget,
+    multiple: bool,
+) -> Result<(Option<Bands>, String), Problem> {
     ctx.prepare(budget)?;
     let mut faces: BTreeSet<_> = (0..ctx.flags.hidden_faces.len())
         .filter(|&f| ctx.flags.selected_faces[f] != 0 && ctx.flags.hidden_faces[f] == 0)
@@ -165,35 +179,109 @@ pub(super) fn selected(ctx: &RegionContext, budget: &Budget) -> Result<Option<Ba
                         .all(|&v| ctx.flags.hidden_vertices[v] == 0)
             })
             .collect();
-        faces = between(ctx, barriers, budget)?;
+        let (between_faces, border_count) = between(ctx, barriers, budget, multiple)?;
+        if between_faces.is_empty() && border_count != 0 {
+            return Ok((
+                None,
+                format!(
+                    "No connected set of visible faces had exactly the {border_count} selected loops as its border."
+                ),
+            ));
+        }
+        faces = between_faces;
     }
     let mut result = Vec::new();
+    let mut disk_sizes = Vec::new();
     for faces in ctx.components(&faces, budget)? {
         let facts = ctx.facts(&faces, budget)?;
-        if facts.vertices.len() as isize - facts.edges.len() as isize + faces.len() as isize != 0
-            || facts.edges.iter().any(|&e| {
-                (ctx.linked(e).len() != 2
-                    && !(facts.boundary.contains(&e) && ctx.linked(e).len() == 1))
-                    || ctx.flags.hidden_edges[e] != 0
-            })
+        let chi = facts.vertices.len() as isize - facts.edges.len() as isize + faces.len() as isize;
+        if multiple && chi == 1 {
+            disk_sizes.push(faces.len());
+            continue;
+        }
+        if chi > 0 || (!multiple && chi != 0) {
+            return Ok((None, String::new()));
+        }
+        if facts.edges.iter().any(|&e| ctx.flags.hidden_edges[e] != 0)
             || facts
                 .vertices
                 .iter()
                 .any(|&v| ctx.flags.hidden_vertices[v] != 0)
         {
-            return Ok(None);
+            return Ok((
+                None,
+                "The selected band contains hidden edges or vertices.".into(),
+            ));
+        }
+        let invalid = facts
+            .edges
+            .iter()
+            .filter(|&&e| {
+                let count = ctx.linked(e).len();
+                count != 2 && !(facts.boundary.contains(&e) && count == 1)
+            })
+            .count();
+        if invalid != 0 {
+            let affected = if invalid == 1 {
+                "One edge has".to_owned()
+            } else {
+                format!("{invalid} edges have")
+            };
+            return Ok((
+                None,
+                format!(
+                    "{affected} unexpected face connections in the selected band. Interior edges need two faces and border edges need one or two."
+                ),
+            ));
         }
         let (rings, branches) = boundary::trace(&ctx.mesh.topology, &facts.boundary);
-        if !branches.is_empty() || rings.len() != 2 {
-            return Ok(None);
+        if !branches.is_empty() {
+            return Ok((
+                None,
+                format!(
+                    "The band border opens or branches at {} vertices. Each border needs a closed loop.",
+                    branches.len()
+                ),
+            ));
+        }
+        if rings.len() as isize != 2 - chi {
+            return Ok((
+                None,
+                format!(
+                    "The selected band has {} closed borders. Its face connections would require {} for a surface without handles.",
+                    rings.len(),
+                    2 - chi
+                ),
+            ));
         }
         ctx.require_visible(facts.vertices.iter().copied(), budget)?;
-        if !manifold(ctx, facts.vertices, budget)? {
-            return Ok(None);
+        if let Some(vertex) = broken_fan(ctx, facts.vertices, budget)? {
+            return Ok((
+                None,
+                format!(
+                    "The faces and edges meeting at vertex {vertex} do not form one continuous surface around that point."
+                ),
+            ));
         }
         result.push((rings, faces.into_iter().collect()));
     }
-    Ok((!result.is_empty()).then_some(result))
+    if !disk_sizes.is_empty() && !result.is_empty() {
+        disk_sizes.extend(
+            result
+                .iter()
+                .map(|(_, fs): &(Vec<Vec<usize>>, Vec<usize>)| fs.len()),
+        );
+        disk_sizes.sort_unstable_by(|a, b| b.cmp(a));
+        let counts = disk_sizes
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Problem::SeparatePatches(format!(
+            "Select one patch at a time. The selection includes separate single-border and multi-border regions ({counts} faces). Select Largest Patch keeps the largest connected selection."
+        )));
+    }
+    Ok(((!result.is_empty()).then_some(result), String::new()))
 }
 
 pub(super) fn open_rims(

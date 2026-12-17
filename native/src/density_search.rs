@@ -3,24 +3,10 @@ use super::DensityPlan;
 use crate::{Point, budget::Budget, errors::Error, work_queue::Expanded};
 use pyo3::{exceptions::PyTimeoutError, prelude::*};
 
-fn measure(candidate: &Expanded) -> Result<(f64, f64, f64, f64, f64), Error> {
-    let points: Vec<_> = candidate.input.1.iter().map(|p| p.map(f64::from)).collect();
-    let faces: Result<Vec<[usize; 4]>, _> = candidate
-        .input
-        .2
-        .iter()
-        .map(|f| f.as_slice().try_into())
-        .collect();
-    crate::density_quality::measure(
-        &points,
-        &faces.map_err(|_| Error::Invalid("Density requires quads"))?,
-        None,
-    )
-    .map_err(Error::Invalid)
-}
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     plan: &DensityPlan,
+    outside: &crate::flow::OutsideContext,
     py: Python<'_>,
     normal: Point,
     masks: Vec<u8>,
@@ -28,10 +14,8 @@ pub(crate) fn run(
     reference: usize,
     factor: f64,
     target: usize,
-    source: Option<Expanded>,
     goal: Option<&crate::goal_projection::GoalProjection>,
-    chart: Option<&crate::surface_coordinates::Chart>,
-    strength: f64,
+    source: Option<&crate::disk_input::RowSource>,
     seconds: Option<f64>,
 ) -> PyResult<(Expanded, bool)> {
     if !crate::budget::valid_seconds(seconds)
@@ -39,9 +23,6 @@ pub(crate) fn run(
         || target == 0
         || !factor.is_finite()
         || factor <= 0.
-        || !strength.is_finite()
-        || strength < 0.
-        || goal.is_some() && chart.is_some()
     {
         return Err(Error::Invalid("Invalid retained density search").into());
     }
@@ -52,27 +33,19 @@ pub(crate) fn run(
             py.detach(|| goal.mapped(candidate, &budget))
                 .map(|result| result.map(|(candidate, _)| candidate))
                 .map_err(Into::into)
-        } else if let Some(chart) = chart {
-            chart.project_expansion(py, candidate, strength as f32, budget.remaining())
         } else {
             Ok(Some(candidate.clone()))
         }
     };
-    let mut best: Option<((f64, usize, usize), Expanded)> = None;
+    let mut best: Option<((f64, f64, usize, usize), Expanded)> = None;
     let mut limited = false;
     'passes: for near in [true, false] {
-        let original = if !near {
-            None
-        } else {
-            source.as_ref().map(|source| source.input.as_ref().clone())
-        };
         let mut queue = match plan.queue(
             normal,
             masks.clone(),
             tolerance,
             budget.remaining(),
             near,
-            original,
             Some((reference, factor)),
         ) {
             Ok(queue) => queue,
@@ -82,25 +55,44 @@ pub(crate) fn run(
             }
             Err(error) => return Err(error),
         };
-        if let Some(((cost, _, _), _)) = &best {
-            queue.limit_error(cost + 1e-12);
+        if let Some(((miss, _, _, _), _)) = &best {
+            queue.limit_error(crate::fill_score::max_error(*miss));
         }
         let outcome = (|| -> PyResult<()> {
-            while let Some((index, candidate)) = queue.take_ready(py)? {
+            while let Some((index, mut candidate)) = queue.take_ready(py)? {
                 let count = candidate.input.2.len();
                 if (factor < 1. && count > reference) || (factor > 1. && count < reference) {
+                    continue;
+                }
+                let error = crate::fill_score::density_miss(count as f64, target as f64);
+                if best
+                    .as_ref()
+                    .is_some_and(|((old, _, _, _), _)| error > *old)
+                {
                     continue;
                 }
                 let Some(physical) = mapped(&candidate)? else {
                     continue;
                 };
-                let (_, size, shape, tail, transition) = py.detach(|| measure(&physical))?;
-                budget.check()?;
-                let cost = 3. * size + shape + tail + 0.5 * transition;
-                let error = (count as f64 / target as f64).ln().abs();
-                let rank = (error + 0.20 * cost / (4. + cost), count, index);
+                let assessed = py.detach(|| {
+                    let (flow, _) =
+                        crate::flow::rank_input(&physical.input, outside, &|| budget.check())?;
+                    crate::disk_input::RowSource::weighted(
+                        source,
+                        &physical,
+                        reference,
+                        &flow,
+                        &budget,
+                        "density grid",
+                        target as f64,
+                        error,
+                        0.,
+                    )
+                })?;
+                let rank = (error, assessed.key()[1], count, index);
+                candidate.candidate = assessed.candidate;
                 if best.as_ref().is_none_or(|(old, _)| rank < *old) {
-                    queue.limit_error(rank.0 + 1e-12);
+                    queue.limit_error(crate::fill_score::max_error(rank.0));
                     best = Some((rank, candidate));
                 }
                 if crate::budget::refinement_finished(1.) {

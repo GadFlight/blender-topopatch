@@ -10,10 +10,12 @@ fn unreachable_area_refuses_before_unbounded_scaling() {
         });
         assert_eq!(
             result,
-            Err(Error::Solve(
-                "The requested area could not be bracketed by scaling this patch.",
-                0
-            ))
+            Err(AreaFitError::Miss {
+                reason: "The circle sizes tested never reached the requested area.",
+                target: 1.,
+                closest: area,
+                last_miss: None,
+            })
         );
         assert_eq!(evaluations, 41);
     }
@@ -32,6 +34,6 @@ fn area_scaling_converges_and_propagates_cancellation() {
     }
     assert_eq!(
         scale(1., true, |_| Err(Error::Timeout)),
-        Err(Error::Timeout)
+        Err(AreaFitError::Calculation(Error::Timeout))
     );
 }

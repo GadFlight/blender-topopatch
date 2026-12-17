@@ -4,11 +4,9 @@ from itertools import combinations
 import numpy as np
 from numpy.typing import NDArray
 from mathutils import Vector
-from .geometry_core import remaining_seconds, native_call
 from .batch_data import Flags, Integers, MeshData, frozen, integer_list
-from .geometry import CircleRetry, PatchProblem, check_deadline
-from .analysis_engine import current_engine
-from .batch_boundary import native_refusal, require_visible
+from .geometry import CircleRetry, PatchProblem, SeparatePatches, check_deadline
+from .batch_boundary import require_visible
 
 
 @dataclass
@@ -196,11 +194,14 @@ def boundary(data: MeshData, selection: Selection, deadline: float | None) -> li
     corners = selected_faces[data.corner_faces]
     vertices = np.unique(source.corner_vertices[corners])
     edges = np.unique(source.corner_edges[corners])
-    if (not np.array_equal(selection.vertices, vertices)
-            or not np.all(np.isin(selection.edges, edges))):
-        raise CircleRetry('The selection mixes filled faces with extra paths or vertices. '
-                          + 'Select one filled patch to smooth its boundary, or select only '
-                          + 'the path you want to reshape.')
+    if not np.array_equal(selection.vertices,vertices) or not np.all(np.isin(selection.edges,edges)):
+        extra_edges = np.setdiff1d(selection.edges,edges,assume_unique=True)
+        extra_vertices = np.setdiff1d(selection.vertices,vertices,assume_unique=True)
+        problem = set(integer_list(extra_vertices)) | set(integer_list(source.edges[extra_edges].reshape(-1)))
+        if problem:
+            raise PatchProblem.from_indices('The selection includes edges or vertices outside the selected faces. '
+                + 'Show Problem Vertices highlights them. Select just the faces or just the path to smooth.',problem)
+        raise CircleRetry('Some corners of the selected faces are deselected. Select the faces again or select a path to smooth.')
     if np.any(source.flags['.hide_vert'][vertices]) or np.any(source.flags['.hide_edge'][edges]):
         raise CircleRetry('Hidden geometry touches this repair area. Topopatch will not change '
                           + 'faces you cannot see. Reveal them with Alt+H if they should be '
@@ -218,7 +219,7 @@ def boundary(data: MeshData, selection: Selection, deadline: float | None) -> li
                      for other in integer_list(data.edge_faces.at(edge)) if other in face_set}
                   for f in face_set}
     if len(components(face_graph, deadline)) != 1:
-        raise CircleRetry('The selected faces form separate patches. This command needs one '
+        raise SeparatePatches('The selected faces form separate patches. This command needs one '
                           + 'connected area or matching copies under the enabled mesh symmetry '
                           + 'axes.')
     uses = np.bincount(source.corner_edges[corners], minlength=len(source.edges))
@@ -231,9 +232,9 @@ def boundary(data: MeshData, selection: Selection, deadline: float | None) -> li
     np.logical_or.at(hidden_edges, source.corner_edges,
                      source.flags['.hide_poly'][data.corner_faces])
     if np.any(hidden_edges[rim]):
-        raise CircleRetry('The patch border touches hidden faces. Repairing that join could alter '
-                          + 'faces you cannot see. Reveal them with Alt+H to include them in the '
-                          + 'repair.')
+        problem = set(integer_list(source.edges[rim[hidden_edges[rim]]].reshape(-1)))
+        raise PatchProblem.from_indices('The selected border touches hidden faces. '
+            + 'Show Problem Vertices highlights the contact. Reveal the neighboring faces with Alt+H.',problem)
     require_visible(data, integer_list(vertices))
     neighbors: dict[int, set[int]] = {}
     endpoints = source.edges[rim]
@@ -254,10 +255,9 @@ def boundary(data: MeshData, selection: Selection, deadline: float | None) -> li
                           + 'loop you want to smooth.')
     if len(vertices) - len(edges) + len(selection.faces) != 1:
         raise PatchProblem.from_indices(
-            'The selection contains an unselected inner region or extra internal '
-            + 'connections, and Topopatch could not isolate a replacement from the surrounding '
-            + 'mesh. Show Problem Vertices selects the patch; inspect it for duplicate faces or '
-            + 'overlapping sheets. No geometry was changed.', set(integer_list(vertices)))
+            'The selected faces have internal connections that prevent smoothing them as one '
+            + 'patch. Select the border edges directly, or inspect the selected faces for a '
+            + 'handle or surfaces joined at a point.', set(integer_list(vertices)))
     return simple_chain(set(neighbors), neighbors, deadline)
 
 
@@ -268,14 +268,6 @@ def path(data: MeshData, deadline: float | None) -> tuple[int, ...]:
 def path_input(data: MeshData, deadline: float | None) -> tuple[tuple[int, ...], bool]:
     """Return the guide and whether it came from the border of selected faces."""
     check_deadline(deadline,'finding selected paths')
-    with native_call('finding selected paths'):
-        native=data.native_regions(deadline)
-    if native is not None:
-        engine=current_engine()
-        assert engine is not None
-        with native_call('finding selected paths', refusal=native_refusal):
-            chain, patch_boundary = native.selected_path(remaining_seconds(deadline))
-            return tuple(chain), patch_boundary
     selection = selected(data, deadline)
     vertices = set(integer_list(selection.vertices))
     neighbors = selection.neighbors
@@ -290,10 +282,13 @@ def path_input(data: MeshData, deadline: float | None) -> tuple[tuple[int, ...],
              f'{len(isolated)} selected vertices are isolated')
             + '. Connect the path or deselect stray vertices. Use Show Problem Vertices '
             + 'and Frame Selected to find them.', isolated)
-    count = len(components(neighbors, deadline))
-    if count > 1:
-        raise CircleRetry(f'The selection contains {count} separate paths or loops. '
-                          + 'Select one path or closed loop; its mirror moves automatically.')
+    paths = components(neighbors,deadline)
+    if len(paths)>1:
+        largest=max(paths,key=lambda path:(len(path),-min(path)))
+        sizes=', '.join(map(str,sorted(map(len,paths),reverse=True)))
+        raise PatchProblem.from_indices(f'The selection contains {len(paths)} separate paths or loops '
+            + f'({sizes} vertices). Select one path or loop. Show Problem Vertices highlights the other paths.',
+            vertices-largest)
     junctions = {v for v, adjacent in neighbors.items() if len(adjacent) > 2}
     chain: list[int] | None = None
     if junctions:
@@ -312,9 +307,9 @@ def path_input(data: MeshData, deadline: float | None) -> tuple[tuple[int, ...],
                     vertices, face_neighbors(data, selection.vertices), deadline))
             except CircleRetry as error:
                 raise PatchProblem.from_indices(
-                    'The selection branches at junction vertices (Show Problem Vertices selects '
-                    + 'them), and Topopatch could not resolve one path through them. Keep only '
-                    + 'the branch you want to reshape selected.', junctions) from error
+                    'The selection branches, and Topopatch could not find one path through it. '
+                    + 'Show Problem Vertices highlights the junctions. Select only the path you want to smooth.',
+                    junctions) from error
     else:
         chain = simple_chain(vertices, neighbors, deadline)
     routed = False
@@ -332,9 +327,11 @@ def path_input(data: MeshData, deadline: float | None) -> tuple[tuple[int, ...],
     touched = np.zeros(len(data.source.positions), dtype=np.bool_)
     touched[checked] = True
     hidden_corners = data.source.flags['.hide_poly'][data.face_rows()]
-    if np.any(np.logical_and(touched[data.source.corner_vertices], hidden_corners)):
-        raise CircleRetry('Moving this path would also affect hidden faces. Reveal them with '
-                          + 'Alt+H if you want them reshaped; their hidden state was preserved.')
+    hidden_contact = data.source.corner_vertices[np.logical_and(touched[data.source.corner_vertices],hidden_corners)]
+    if len(hidden_contact):
+        raise PatchProblem.from_indices('Moving this path would also move corners of hidden faces. '
+            + 'Show Problem Vertices highlights the contact. Reveal the neighboring faces with Alt+H.',
+            set(integer_list(hidden_contact)))
     require_visible(data, checked)
     counts = np.bincount(data.source.corner_edges, minlength=len(data.source.edges))
     bad_edges = np.flatnonzero(np.greater(counts, 2)).astype(np.int32)
@@ -343,9 +340,8 @@ def path_input(data: MeshData, deadline: float | None) -> tuple[tuple[int, ...],
     bad_vertices = np.unique(data.source.edges[bad_edges[incident]])
     if len(bad_vertices):
         raise PatchProblem.from_indices(
-            'More than two faces meet along edges of this path; Show Problem '
-            + 'Vertices selects their ends. Smoothing preserves their connections and cannot '
-            + 'separate overlapping sheets. Use Topopatch on the surrounding faces to replace '
-            + 'that damaged area.', set(integer_list(bad_vertices)))
+            'More than two faces share an edge next to the path. Show Problem Vertices highlights '
+            + 'the ends of those edges. Inspect them for stray or overlapping faces before smoothing.',
+            set(integer_list(bad_vertices)))
     check_deadline(deadline, 'finding selected paths')
     return tuple(chain), False

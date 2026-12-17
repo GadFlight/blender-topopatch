@@ -31,8 +31,6 @@ fn symmetry_prefilter_preserves_batches() {
                         vec![false; n],
                         vec![],
                         None,
-                        1.,
-                        None,
                         true,
                     )
                     .unwrap()

@@ -5,7 +5,7 @@ import numpy as np
 from .adaptive_topology import Patch
 from .batch_arrays import Integers, Floats, Flags, frozen, integer_list
 from .batch_data import MeshData
-from .analysis_engine import Engine, NativeComposition, NativeEdit, current_engine, using_native
+from .analysis_engine import Engine, NativeComposition
 
 
 @dataclass(frozen=True)
@@ -64,20 +64,6 @@ def compose(data: MeshData, edits: tuple[Edit, ...],
     on BMesh's free-slot reuse. No attributes are interpolated during composition.
     """
     source = data.source
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        native = data.native_input()
-        if native is not None:
-            specifications: list[NativeEdit] = [
-                (edit.ring, edit.faces, edit.edges, edit.vertices,
-                 edit.layout.owner if edit.layout.owner is not None else
-                 (edit.layout.boundary,edit.layout.points,edit.layout.faces), edit.selected)
-                for edit in edits]
-            context = data.native_regions()
-            assert context is not None
-            result = context.compose_owned(
-                specifications,list((coordinates or {}).items()))
-            return bind_native(data,result,engine)
     keep_vertices = np.ones(len(source.positions), dtype=np.bool_)
     keep_edges = np.ones(len(source.edges), dtype=np.bool_)
     keep_faces = np.ones(len(source.face_offsets)-1, dtype=np.bool_)
@@ -100,6 +86,8 @@ def compose(data: MeshData, edits: tuple[Edit, ...],
     positions: Floats = source.positions[keep_vertices].copy()
     if coordinates:
         roots = np.array(list(coordinates), dtype=np.int32)
+        if roots.min() < 0 or roots.max() >= len(source.positions):
+            raise ValueError('Composition coordinates name a vertex outside the phase')
         retained = vertex_rows[roots] >= 0
         positions[vertex_rows[roots[retained]]] = np.array(list(coordinates.values()),
                                                            dtype=np.float32)[retained]

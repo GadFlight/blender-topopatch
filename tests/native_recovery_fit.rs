@@ -1,9 +1,5 @@
 use super::*;
 
-thread_local! {
-    pub(super) static FAIL_WORKER: std::cell::Cell<Option<Family>> = const { std::cell::Cell::new(None) };
-}
-
 /// A nonplanar selected quad and a small vertical retained face above its center.
 /// The quad split on diagonal 0-2 passes below that face; split on 1-3 it passes through.
 fn crossing_fixture() -> (RegionContext, Vec<Point>) {
@@ -58,9 +54,11 @@ fn density_options(factor: f64) -> Options {
         density: Some((factor, 0)),
         trial_factor: factor,
         density_footprint: None,
+        walk: None,
         relax_winner: false,
         inset: false,
         allow_tris: false,
+        inset_grid_fallback: false,
     }
 }
 
@@ -78,7 +76,7 @@ fn automatic_search_ceiling_does_not_reduce_surface_row_density() {
 // requested count; with equal layout costs the family order breaks a tie. With two workers,
 // Developed starts before Plane, but Plane must be ranked before Developed.
 #[test]
-fn coordinator_publishes_the_nearest_count_among_fitted_families() {
+fn original_surface_publishes_fitted_rows() {
     Python::initialize();
     let side = 5;
     let points: Vec<Point> = (0..side * side)
@@ -116,14 +114,13 @@ fn coordinator_publishes_the_nearest_count_among_fitted_families() {
         false,
         Some(members.iter().copied().collect()),
         None,
-        Some(false),
+        true,
         &[],
         None,
         false,
         None,
         // As `RecoverySearch.solve` prepares a contested disk: rows belong to the families.
         true,
-        None,
     )
     .unwrap_or_else(|problem| {
         let message = Python::attach(|py| problem.exception(py).value(py).to_string());
@@ -142,10 +139,11 @@ fn coordinator_publishes_the_nearest_count_among_fitted_families() {
         mean_winding: 0.,
         worst_winding: 0.,
         path_cost: 0.,
+        shape_cost: 0.,
     };
-    let mut scored = 0;
-    let mut score = |_: &Finished| {
-        scored += 1;
+    let scored = std::sync::atomic::AtomicUsize::new(0);
+    let score = |_: Python<'_>, _: &Finished| {
+        scored.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(quality)
     };
     let mut tried = Vec::new();
@@ -163,7 +161,7 @@ fn coordinator_publishes_the_nearest_count_among_fitted_families() {
                     &Default::default(),
                     &options,
                     None,
-                    &mut score,
+                    &score,
                     &mut tried,
                     &budget,
                 )
@@ -171,111 +169,11 @@ fn coordinator_publishes_the_nearest_count_among_fitted_families() {
             })
         })
         .unwrap_or_else(|message| panic!("a Density fill: {message}; tried {tried:?}"));
-    assert!(
-        matches!(
-            tried.as_slice(),
-            [
-                (Family::Rows, _),
-                (Family::Plane, _),
-                (Family::Developed, _),
-                ..
-            ]
-        ),
-        "{tried:?}"
-    );
-    let fitted: Vec<_> = tried
-        .iter()
-        .filter_map(|&(f, count)| count.map(|c| (f, c)))
-        .collect();
-    // At least two fitted families, so the ranking below has a choice to make.
-    assert!(fitted.len() >= 2, "{tried:?}");
-    assert_eq!(scored, fitted.len(), "{tried:?}");
-    let order = |f: Family| {
-        [
-            Family::Rows,
-            Family::Plane,
-            Family::Developed,
-            Family::Planned,
-        ]
-        .iter()
-        .position(|&g| g == f)
-        .unwrap()
-    };
-    let error = |count: usize| (count as f64 - 32.).abs();
-    let expected = fitted
-        .iter()
-        .min_by(|a, b| {
-            error(a.1)
-                .total_cmp(&error(b.1))
-                .then(order(a.0).cmp(&order(b.0)))
-        })
-        .unwrap();
-    assert_eq!(family, expected.0, "{tried:?}");
-    assert_eq!(finished.records[0].5.input.2.len(), expected.1, "{tried:?}");
-
-    let mut first_layout = None;
-    let mut score_calls = 0;
-    let mut fail_second_score = |fit: &Finished| {
-        score_calls += 1;
-        if score_calls == 2 {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "injected scoring error",
-            ));
-        }
-        first_layout = Some(fit.records[0].5.input.clone());
-        Ok(quality)
-    };
-    let mut tried_on_error = Vec::new();
-    let (retained, retained_family) = pool
-        .install(|| {
-            Python::attach(|py| {
-                contest(
-                    &disk,
-                    py,
-                    &images,
-                    &Default::default(),
-                    &options,
-                    None,
-                    &mut fail_second_score,
-                    &mut tried_on_error,
-                    &budget,
-                )
-                .map_err(|failure| failure.exception(py).value(py).to_string())
-            })
-        })
-        .expect("an earlier checked fill survives a later scoring error");
-    assert_eq!(score_calls, 2);
-    assert!(retained.status.limited);
-    assert_eq!(retained_family, tried_on_error[0].0);
-    assert_eq!(retained.records[0].5.input, first_layout.unwrap());
-
-    let mut tried_on_worker_error = Vec::new();
-    let (retained, retained_family) = pool
-        .install(|| {
-            FAIL_WORKER.set(Some(Family::Developed));
-            let result = Python::attach(|py| {
-                contest(
-                    &disk,
-                    py,
-                    &images,
-                    &Default::default(),
-                    &options,
-                    None,
-                    &mut |_| Ok(quality),
-                    &mut tried_on_worker_error,
-                    &budget,
-                )
-                .map_err(|failure| failure.exception(py).value(py).to_string())
-            });
-            FAIL_WORKER.set(None);
-            result
-        })
-        .expect("an earlier checked fill survives a later worker error");
-    assert!(retained.status.limited);
-    assert!(matches!(retained_family, Family::Rows | Family::Plane));
+    assert_eq!(family, Family::Rows);
+    assert_eq!(scored.into_inner(), 1);
     assert_eq!(
-        retained.phase.origin.as_ref().unwrap().created[0].len(),
-        retained.records[0].5.input.2.len()
+        tried,
+        vec![(Family::Rows, Some(finished.records[0].5.input.2.len()))]
     );
 }
 
@@ -356,13 +254,12 @@ fn physical_candidate_finishes_and_refuses_on_a_rust_thread() {
             false,
             None,
             None,
-            None,
+            false,
             &[],
             None,
             false,
             None,
             false,
-            None,
         )
         .ok()
         .unwrap();
@@ -384,9 +281,11 @@ fn physical_candidate_finishes_and_refuses_on_a_rust_thread() {
             density: None,
             trial_factor: 1.,
             density_footprint: None,
+            walk: None,
             relax_winner: false,
             inset: true,
             allow_tris: false,
+            inset_grid_fallback: false,
         };
         options.axes.push(0);
         let target = disk

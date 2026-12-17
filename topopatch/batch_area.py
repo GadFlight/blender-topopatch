@@ -3,13 +3,12 @@ from collections.abc import Callable
 from math import fsum, isfinite, sqrt
 import numpy as np
 from mathutils import Vector
-from .geometry_core import remaining_seconds
-from .analysis_engine import failure_details, NativeArea, Engine, current_engine, using_native
 from .batch_data import MeshData, integer_list
 from .batch_arrays import Floats, FloatVector, Integers
-from .surface import SurfaceGuide, ProjectionStatus
-from .symmetry import SymmetryError
 from . import geometry
+
+
+NO_FACE_AREA = 'The selected patch has no measurable surface area.'
 
 
 class Area:
@@ -21,8 +20,6 @@ class Area:
     width: int  # Zero denotes mixed polygon widths in the packed table.
     owners: Integers
     next: Integers
-    native: NativeArea | None
-    engine: Engine | None
 
     def __init__(self, positions: Floats, offsets: Integers, corners: Integers) -> None:
         self.positions = positions.copy()
@@ -36,8 +33,6 @@ class Area:
         following = np.arange(len(corners), dtype=np.int32)+1
         following[offsets[1:]-1] = offsets[:-1]
         self.next = self.corners[following]
-        self.native = None
-        self.engine = None
 
     def evaluate(self, proposal: dict[int, Vector]) -> float:
         points = self.positions.copy()
@@ -46,7 +41,7 @@ class Area:
         return self.measure(points)
 
     def face_areas(self, points: Floats) -> FloatVector:
-        # Exact Circle promises Blender's displayed area. BM_face_calc_area accumulates
+        # TopoCircle promises Blender's displayed area. BM_face_calc_area accumulates
         # float32 Newell terms without a local origin, even far from the origin where
         # a translation-stable formula differs noticeably. Keep its ordered rounding.
         # This mirrors an internal Blender implementation, not a stable API; native
@@ -72,23 +67,10 @@ class Area:
         indices = np.searchsorted(covered,[.5*total,(.05 if fine_end else .95)*total])
         return float(sizes.item(indices.item(0))),float(sizes.item(indices.item(1)))
 
-    def native_for(self) -> NativeArea | None:
-        engine = current_engine() if using_native() else None
-        if engine is None:
-            return None
-        if self.native is None or self.engine is not engine:
-            self.native = engine.PolygonArea(len(self.positions),self.offsets,self.corners)
-            self.engine = engine
-        return self.native
-
     def measure(self, points: Floats) -> float:
-        native = self.native_for()
-        if native is not None:
-            total = native.measure(np.ascontiguousarray(points))
-        else:
-            total = fsum(self.face_areas(points).tolist())
+        total = fsum(self.face_areas(points).tolist())
         if not isfinite(total) or total <= 0:
-            raise geometry.CircleRetry('The selected patch has no measurable face area.')
+            raise geometry.CircleRetry(NO_FACE_AREA)
         return total
 
 
@@ -102,7 +84,7 @@ class Region:
         source = data.source
         rows = np.array(sorted(set(faces)), dtype=np.int32)
         if len(rows) == 0:
-            raise geometry.CircleRetry('The selected patch has no measurable face area.')
+            raise geometry.CircleRetry(NO_FACE_AREA)
         if np.any(rows < 0) or np.any(rows >= len(source.face_offsets)-1):
             raise ValueError('Area input names a face outside the captured mesh')
         corners = np.concatenate([data.corners(f) for f in integer_list(rows)])
@@ -133,51 +115,9 @@ class Region:
         return self.area.evaluate(self.local(proposal))
 
 
-def fit_surface(area: Area, targets: dict[int,Vector], center: Vector, normal: Vector,
-                target: float, deadline: float | None, guide: SurfaceGuide, strength: float,
-                maps: tuple[tuple[int,dict[int,int]],...],
-                order: dict[int,tuple[float,float,float,int]], status: ProjectionStatus | None,
-                project: Callable[[dict[int,Vector]],dict[int,Vector]]) -> dict[int,Vector]:
-    native = area.native_for() if guide.native is not None else None
-    if native is None:
-        return fit(area,targets,center,normal,target,deadline,project)
-    if any(v not in mapping or mapping[v] not in targets for _,mapping in maps for v in targets):
-        raise SymmetryError('Surface projection would mix fixed and movable mirrored vertices.')
-    engine = area.engine
-    assert engine is not None and guide.native is not None
-    def update(missed: int, outside: int) -> None:
-        if status is not None:
-            status.missed,status.outside = missed,outside
-            status.projection_started |= strength!=0 and guide.distance>0
-    try:
-        fitted,missed,outside = native.fit_projected(area.positions,
-            [(v,(p.x,p.y,p.z)) for v,p in targets.items()],
-            (center.x,center.y,center.z),(normal.x,normal.y,normal.z),target,guide.native,
-            strength,maps,[(v,(p[0],p[1],p[2]),p[3]) for v,p in order.items()],
-            remaining_seconds(deadline))
-    except (TimeoutError,engine.SolveError) as error:
-        previous = failure_details(error).projection_status
-        if previous is not None:
-            update(*previous)
-        if isinstance(error,TimeoutError):
-            raise geometry.CalculationLimit('fitting the exact circle area') from error
-        raise geometry.CircleRetry(str(error)) from error
-    update(missed,outside)
-    return {v:Vector(p) for v,p in fitted}
-
-
 def fit(area: Area, targets: dict[int, Vector], center: Vector, normal: Vector, target: float,
         deadline: float | None,
         project: Callable[[dict[int, Vector]], dict[int, Vector]] | None) -> dict[int, Vector]:
-    native = area.native_for() if project is None else None
-    if native is not None:
-        engine = area.engine
-        assert engine is not None
-        with geometry.native_call('fitting the exact circle area', retry=True):
-            fitted = native.fit(area.positions,[(v,(p.x,p.y,p.z)) for v,p in targets.items()],
-                (center.x,center.y,center.z),(normal.x,normal.y,normal.z),target,
-                remaining_seconds(deadline))
-        return {v:Vector(p) for v,p in fitted}
     radial: dict[int, Vector] = {}
     axial: dict[int, Vector] = {}
     for vertex, co in targets.items():
@@ -190,9 +130,10 @@ def fit(area: Area, targets: dict[int, Vector], center: Vector, normal: Vector, 
     center_row = np.array(tuple(center), dtype=np.float32)
     trial = area.positions.copy()
     positions: dict[int, Vector] = {}
+    closest = float('inf')
     def evaluate(scale: float) -> float:
-        nonlocal positions
-        geometry.check_deadline(deadline, 'fitting the exact circle area')
+        nonlocal positions,closest
+        geometry.check_deadline(deadline, 'matching the selected area in TopoCircle')
         proposed = center_row+radial_rows*np.float32(scale)+axial_rows
         if project is not None:
             positions = project({v: Vector((proposed.item(i, 0), proposed.item(i, 1),
@@ -203,8 +144,14 @@ def fit(area: Area, targets: dict[int, Vector], center: Vector, normal: Vector, 
         else:
             trial[rows] = proposed
         total = area.measure(trial)
-        geometry.check_deadline(deadline, 'fitting the exact circle area')
+        if abs(total-target)<abs(closest-target):
+            closest=total
+        geometry.check_deadline(deadline, 'matching the selected area in TopoCircle')
         return total
+    def miss(reason: str) -> geometry.CircleRetry:
+        return geometry.CircleRetry(reason,
+            f'Requested area {target:.6e}. Closest tested area {closest:.6e}. '
+            + 'Areas are in squared mesh units. The accepted relative error is at most 0.0001%.')
     def accepted(total: float) -> bool:
         return abs(total/target-1) <= 1e-6
     def result() -> dict[int, Vector]:
@@ -233,8 +180,7 @@ def fit(area: Area, targets: dict[int, Vector], center: Vector, normal: Vector, 
         if accepted(low_total):
             return result()
     if high_total < target or low_total > target:
-        raise geometry.CircleRetry(
-            'The requested area could not be bracketed by scaling this patch.')
+        raise miss('The circle sizes tested never reached the requested area.')
     # Radial area grows about quadratically with the scale, so the root of sqrt(area) is
     # nearly linear: the Illinois secant converges in a few evaluations where bisection
     # took about twenty, each a full projection with Original Surface. The bracket is
@@ -263,23 +209,15 @@ def fit(area: Area, targets: dict[int, Vector], center: Vector, normal: Vector, 
                 low_gap /= 2
             side = 1
     if project is not None:
-        raise geometry.CircleRetry(
-            'The requested area could not be matched on the original surface: '
-                          + 'changing the circle size made points jump between surface '
-                          + 'layers. Flat or Dome avoids those jumps, but changes the '
-                          + 'requested shape.')
-    raise geometry.CircleRetry(
-        'Blender cannot store vertex positions precisely enough to preserve this '
-                      + 'area at the mesh current size and distance from its origin. The '
-                      + 'result was kept unchanged rather than silently changing its area.')
+        raise miss(
+            'None of the tested circle sizes reached the requested area after fitting to the '
+            + 'original surface. Choose Flat or Dome if either shape works for this patch.')
+    raise miss(
+        'None of the tested circle sizes matched the requested area closely enough.')
 
 
 def density_sizes(data: MeshData, faces: tuple[int, ...], proposal: dict[int, Vector],
                   fine_end: bool) -> tuple[float, float]:
     if not faces:
-        raise geometry.CircleRetry('The selected patch has no measurable face area.')
-    native = data.native_regions()
-    if native is None:
-        return Region(data, faces, []).size_percentiles(proposal, fine_end)
-    return native.density_sizes(sorted(set(faces)), [(row, (co.x, co.y, co.z))
-                                             for row, co in proposal.items()], fine_end)
+        raise geometry.CircleRetry(NO_FACE_AREA)
+    return Region(data, faces, []).size_percentiles(proposal, fine_end)

@@ -7,7 +7,7 @@ use crate::{
     vector::{cross, mathutils_dot, mean, sub},
 };
 use pyo3::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 #[path = "region_adapt.rs"]
 pub(crate) mod adapt;
@@ -15,20 +15,32 @@ pub(crate) mod adapt;
 pub(crate) mod bands;
 #[path = "region_boundary.rs"]
 pub(crate) mod boundary;
+#[path = "region_circle.rs"]
+pub(crate) mod circle;
+#[path = "region_fill.rs"]
+pub(crate) mod fill;
+#[path = "region_finish.rs"]
+pub(crate) mod finished;
 #[path = "region_images.rs"]
 pub(crate) mod images;
 #[path = "path_selection.rs"]
 mod paths;
 #[path = "polygon_route.rs"]
 pub(crate) mod polygon;
+#[path = "region_polygon.rs"]
+pub(crate) mod polygon_fill;
 #[path = "region_quality.rs"]
 pub(crate) mod quality;
 #[path = "region_recovery.rs"]
 pub(crate) mod recovery;
+#[path = "region_route.rs"]
+pub(crate) mod route;
 #[path = "region_selection.rs"]
 mod selection;
 #[path = "selection_mirror.rs"]
 mod selection_mirror;
+#[path = "region_path.rs"]
+pub(crate) mod smoothed;
 #[cfg(test)]
 #[path = "../../tests/native_source_context.rs"]
 mod tests;
@@ -38,15 +50,16 @@ pub(crate) mod untangle;
 #[derive(Clone)]
 pub(crate) enum Problem {
     Calculation(Error),
-    Refused(String, Option<Vec<usize>>),
+    Refused(String, Option<Vec<usize>>, Option<String>),
     Symmetry(&'static str),
+    SymmetryEvidence(String, Vec<usize>),
+    SeparatePatches(String),
     SymmetryMismatch(&'static str),
     Projection(crate::orbits::Failure),
     PathFit(String, Vec<usize>),
     /// The spline solve itself failed; Python raises its typed spline refusal.
     SplineFit(&'static str),
     SourceReflection(usize),
-    ConformFace((Vec<usize>, Vec<Point>, Point, f64)),
 }
 impl From<Error> for Problem {
     fn from(error: Error) -> Self {
@@ -55,14 +68,81 @@ impl From<Error> for Problem {
 }
 impl Problem {
     pub(crate) fn message(message: &str) -> Self {
-        Self::Refused(message.into(), None)
+        Self::Refused(message.into(), None, None)
     }
     pub(crate) fn vertices(message: &str, vertices: impl IntoIterator<Item = usize>) -> Self {
-        Self::Refused(message.into(), Some(vertices.into_iter().collect()))
+        Self::Refused(message.into(), Some(vertices.into_iter().collect()), None)
     }
 }
 pub(crate) fn report<T>(py: Python<'_>, result: Result<T, Problem>) -> PyResult<T> {
     result.map_err(|error| error.exception(py))
+}
+
+/// A band and each of its distinct mirrored copies: mask, rims and faces.
+type BandCopies = [(u8, Vec<Vec<usize>>, Vec<usize>)];
+
+/// A band fill's style from the operator's mode, explicit loop count and the mesh's face
+/// slots when the fill keeps material borders. Bands whose faces carry several slots join
+/// their material domains, after their reflected images are checked to match
+/// (`material_source::check_images`); the style then holds one slot per band face.
+fn band_style(
+    ctx: &RegionContext,
+    (mode, loops, slots): (String, Option<usize>, Option<Vec<i32>>),
+    band: &(Vec<Vec<usize>>, Vec<usize>),
+    copies: &BandCopies,
+    maps: &[(usize, Vec<i32>)],
+    budget: &Budget,
+) -> Result<crate::disk_input::recovery::BandStyle, Problem> {
+    let face_count = ctx.flags.hidden_faces.len();
+    if slots
+        .as_ref()
+        .is_some_and(|slots| slots.len() != face_count)
+        || std::iter::once(&band.1)
+            .chain(copies.iter().map(|copy| &copy.2))
+            .flatten()
+            .any(|&f| f >= face_count)
+    {
+        return Err(Error::Invalid("Invalid band material slots").into());
+    }
+    let mixed = |faces: &[usize]| {
+        slots.as_ref().is_some_and(|slots| {
+            faces
+                .first()
+                .is_some_and(|&first| faces.iter().any(|&f| slots[f] != slots[first]))
+        })
+    };
+    let slots = match slots {
+        Some(slots) if mixed(&band.1) || copies.iter().any(|copy| mixed(&copy.2)) => slots,
+        _ => {
+            return Ok(crate::disk_input::recovery::BandStyle {
+                mode,
+                loops,
+                slots: None,
+            });
+        }
+    };
+    let rim: Vec<usize> = band.0.iter().flatten().copied().collect();
+    let own: BTreeSet<usize> = rim.iter().copied().collect();
+    let mut images = vec![(band.1.as_slice(), 0)];
+    for (mask, pairs) in route::reflections(&rim, maps, budget)? {
+        let target: BTreeSet<usize> = pairs.iter().map(|&(_, other)| other).collect();
+        let faces = if target == own {
+            &band.1
+        } else {
+            &copies
+                .iter()
+                .find(|copy| copy.1.iter().flatten().copied().collect::<BTreeSet<_>>() == target)
+                .ok_or(Error::Invalid("A reflected band has no copy"))?
+                .2
+        };
+        images.push((faces.as_slice(), mask));
+    }
+    crate::material_source::check_images(ctx, &images, &slots, maps, budget)?;
+    Ok(crate::disk_input::recovery::BandStyle {
+        mode,
+        loops,
+        slots: Some(band.1.iter().map(|&f| slots[f]).collect()),
+    })
 }
 impl Problem {
     pub(crate) fn is_solve(&self) -> bool {
@@ -75,7 +155,7 @@ impl Problem {
     pub(crate) fn exception(self, py: Python<'_>) -> PyErr {
         match self {
             Problem::Calculation(error) => error.into(),
-            Problem::Refused(message, vertices) => {
+            Problem::Refused(message, vertices, diagnostic) => {
                 let error = SolveError::new_err(message);
                 if let Some(vertices) = vertices {
                     crate::errors::failure(py, &error)
@@ -83,13 +163,32 @@ impl Problem {
                         .vertices(py, vertices)
                         .expect("exception attributes");
                 }
+                if diagnostic.is_some() {
+                    crate::errors::failure(py, &error)
+                        .expect("exception attributes")
+                        .diagnostic = diagnostic;
+                }
                 error
             }
+            Problem::SeparatePatches(message) => crate::errors::tagged(
+                py,
+                SolveError::new_err(message),
+                crate::errors::reason::SEPARATE_PATCHES,
+            ),
             Problem::Symmetry(message) => {
                 let error = SolveError::new_err(message);
                 crate::errors::failure(py, &error)
                     .expect("exception attributes")
                     .symmetry = true;
+                error
+            }
+            Problem::SymmetryEvidence(message, vertices) => {
+                let error = SolveError::new_err(message);
+                let mut failure = crate::errors::failure(py, &error).expect("exception attributes");
+                failure.symmetry = true;
+                failure
+                    .vertices(py, vertices)
+                    .expect("exception attributes");
                 error
             }
             Problem::Projection(failure) => crate::circle_finish::projection(py, failure),
@@ -116,15 +215,6 @@ impl Problem {
                 crate::errors::failure(py, &error)
                     .expect("exception attributes")
                     .spline_fit = true;
-                error
-            }
-            Problem::ConformFace(face) => {
-                let error =
-                    SolveError::new_err("Exact mirrored-rim placement damages a neighboring face");
-                crate::errors::failure(py, &error)
-                    .expect("exception attributes")
-                    .conform_face(py, face)
-                    .expect("exception attributes");
                 error
             }
             Problem::SourceReflection(vertex) => {
@@ -187,6 +277,7 @@ pub(crate) struct RegionContext {
     /// Surface-row preparation, shared while the coordinates are unchanged.
     pub(crate) row_cache: Arc<crate::disk_input::RowCache>,
     contact_blocks: Arc<std::sync::OnceLock<untangle::ContactBlocks>>,
+    contact_replacements: Option<Arc<BTreeSet<usize>>>,
 }
 struct OutwardMembership {
     maps: crate::source_constraints::Maps,
@@ -216,6 +307,24 @@ pub(crate) type Prepared = (
     Vec<crate::mesh_input::MeshBuffer>,
 );
 impl RegionContext {
+    /// `band_style` with the mesh's face slots read from Python.
+    fn read_style(
+        &self,
+        py: Python<'_>,
+        (mode, loops, slots): (String, Option<usize>, Option<pyo3::buffer::PyBuffer<i32>>),
+        band: &(Vec<Vec<usize>>, Vec<usize>),
+        copies: &BandCopies,
+        maps: &[(usize, Vec<i32>)],
+        budget: &Budget,
+    ) -> PyResult<crate::disk_input::recovery::BandStyle> {
+        let slots = slots
+            .map(|buffer| crate::mesh_input::read(py, buffer, 1))
+            .transpose()?;
+        report(
+            py,
+            py.detach(|| band_style(self, (mode, loops, slots), band, copies, maps, budget)),
+        )
+    }
     pub(crate) fn prepared_owned(
         &self,
         updates: &[(usize, Point)],
@@ -299,7 +408,8 @@ impl RegionContext {
             return Ok(cached.clone());
         }
         let mut rim = BTreeSet::new();
-        let regions = match bands::selected(self, budget)? {
+        let (bands, _) = bands::selected(self, budget, true)?;
+        let regions = match bands {
             Some(bands) => bands
                 .into_iter()
                 .map(|(rings, faces)| {
@@ -308,7 +418,7 @@ impl RegionContext {
                     (first, faces)
                 })
                 .collect(),
-            None => selection::selected(self, true, false, budget)?,
+            None => selection::selected(self, true, false, false, budget)?,
         };
         if rim.is_empty() {
             rim.extend(regions.iter().flat_map(|(ring, _)| ring.iter().copied()));
@@ -325,7 +435,7 @@ impl RegionContext {
         }
         if maps.is_empty() {
             if regions.len() > 1 {
-                return Err(Problem::Symmetry(images::COPIES));
+                return Err(images::separate_patches(&regions));
             }
         } else {
             images::resolve(self, regions, maps, budget)?;
@@ -463,6 +573,7 @@ impl RegionContext {
             } else {
                 Arc::default()
             },
+            contact_replacements: self.contact_replacements.clone(),
         })
     }
     pub(crate) fn shared(&self) -> Self {
@@ -477,7 +588,13 @@ impl RegionContext {
             outward_cache: self.outward_cache.clone(),
             row_cache: self.row_cache.clone(),
             contact_blocks: self.contact_blocks.clone(),
+            contact_replacements: self.contact_replacements.clone(),
         }
+    }
+    pub(crate) fn replacing_together(&self, faces: &BTreeSet<usize>) -> Self {
+        let mut scoped = self.shared();
+        scoped.contact_replacements = Some(Arc::new(faces.clone()));
+        scoped
     }
     pub(crate) fn new(
         mesh: &MeshInput,
@@ -530,6 +647,7 @@ impl RegionContext {
             outward_cache: Arc::default(),
             row_cache: Arc::default(),
             contact_blocks: Arc::default(),
+            contact_replacements: None,
         })
     }
     pub(crate) fn point(&self, v: usize) -> Point {
@@ -578,8 +696,78 @@ impl RegionContext {
     pub(crate) fn ends(&self, e: usize) -> [usize; 2] {
         self.mesh.topology.ends(e)
     }
+
+    /// Diagnostics can select a face only when every corner still has a source row.
+    pub(crate) fn source_face_corners(&self, face: usize) -> Vec<usize> {
+        self.corners(face)
+            .iter()
+            .map(|&row| {
+                let row = row as usize;
+                match &self.origin {
+                    Some(origin) => usize::try_from(origin.originals[row]).ok(),
+                    None => Some(row),
+                }
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    }
     pub(crate) fn linked(&self, e: usize) -> &[i32] {
         self.mesh.topology.edge_faces().at(e)
+    }
+    /// The area of `faces` and the reference face area of the first two visible rings of
+    /// faces around them (`density_policy.reference`).
+    pub(crate) fn surrounding_density(
+        &self,
+        faces: BTreeSet<usize>,
+        budget: &Budget,
+    ) -> Result<Option<(f64, f64)>, Error> {
+        self.mesh.topology.prepare_edge_faces(&|| budget.check())?;
+        let area = |f| {
+            f64::from(crate::mesh_input::displayed_area_by(self.corners(f), |v| {
+                self.point(v)
+            }))
+        };
+        let mut source = 0.;
+        for &f in &faces {
+            budget.check()?;
+            source += area(f);
+        }
+        let mut seen = faces.clone();
+        let mut frontier = faces;
+        let (mut total, mut weight) = (0., 0.);
+        for ring_weight in [2., 1.] {
+            let mut next = BTreeSet::new();
+            for f in frontier {
+                budget.check()?;
+                for &edge in self.face_edges(f) {
+                    if self.flags.hidden_edges[edge as usize] != 0 {
+                        continue;
+                    }
+                    for &neighbor in self.linked(edge as usize) {
+                        let neighbor = neighbor as usize;
+                        if self.flags.hidden_faces[neighbor] == 0 && seen.insert(neighbor) {
+                            next.insert(neighbor);
+                        }
+                    }
+                }
+            }
+            let (mut area_sum, mut log_sum) = (0., 0.);
+            for &f in &next {
+                budget.check()?;
+                let a = area(f);
+                if a > 0. && a.is_finite() {
+                    area_sum += a;
+                    log_sum += a * a.ln();
+                }
+            }
+            if area_sum > 0. {
+                total += ring_weight * log_sum / area_sum;
+                weight += ring_weight;
+            }
+            frontier = next;
+        }
+        Ok((source > 0. && source.is_finite() && weight > 0.)
+            .then(|| (source, (total / weight).exp())))
     }
     pub(crate) fn facts(&self, faces: &BTreeSet<usize>, budget: &Budget) -> Result<Facts, Problem> {
         let mut counts = BTreeMap::new();
@@ -672,91 +860,9 @@ impl RegionContext {
             self.flags.hidden_vertices.len(),
             &budget,
         )?;
-        crate::source_constraints::SourceConstraints::from_owned(self, maps, &budget)
+        py.detach(|| crate::source_constraints::SourceConstraints::from_owned(self, maps, &budget))
             .map_err(Into::into)
     }
-    fn density_reference(
-        &self,
-        py: Python<'_>,
-        faces: BTreeSet<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<(f64, f64)>> {
-        if faces.iter().any(|&f| f >= self.flags.hidden_faces.len()) {
-            return Err(Error::Invalid("Invalid face row for Density").into());
-        }
-        let budget = Budget::checked(seconds)?;
-        py.detach(|| {
-            self.mesh.topology.prepare_edge_faces(&|| budget.check())?;
-            let area = |f| {
-                f64::from(crate::mesh_input::displayed_area_by(self.corners(f), |v| {
-                    self.point(v)
-                }))
-            };
-            let mut source = 0.;
-            for &f in &faces {
-                budget.check()?;
-                source += area(f);
-            }
-            let mut seen = faces.clone();
-            let mut frontier = faces;
-            let (mut total, mut weight) = (0., 0.);
-            for ring_weight in [2., 1.] {
-                let mut next = BTreeSet::new();
-                for f in frontier {
-                    budget.check()?;
-                    for &edge in self.face_edges(f) {
-                        if self.flags.hidden_edges[edge as usize] != 0 {
-                            continue;
-                        }
-                        for &neighbor in self.linked(edge as usize) {
-                            let neighbor = neighbor as usize;
-                            if self.flags.hidden_faces[neighbor] == 0 && seen.insert(neighbor) {
-                                next.insert(neighbor);
-                            }
-                        }
-                    }
-                }
-                let (mut area_sum, mut log_sum) = (0., 0.);
-                for &f in &next {
-                    budget.check()?;
-                    let a = area(f);
-                    if a > 0. && a.is_finite() {
-                        area_sum += a;
-                        log_sum += a * a.ln();
-                    }
-                }
-                if area_sum > 0. {
-                    total += ring_weight * log_sum / area_sum;
-                    weight += ring_weight;
-                }
-                frontier = next;
-            }
-            Ok((source > 0. && source.is_finite() && weight > 0.)
-                .then(|| (source, (total / weight).exp())))
-        })
-        .map_err(|e: Error| e.into())
-    }
-
-    #[pyo3(signature=(faces,target_area,seconds=None))]
-    fn density_fit_error(
-        &self,
-        py: Python<'_>,
-        faces: BTreeSet<usize>,
-        target_area: f64,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<(f64, f64)>> {
-        let budget = Budget::checked(seconds)?;
-        if target_area <= 0.
-            || !target_area.is_finite()
-            || faces.iter().any(|&f| f >= self.flags.hidden_faces.len())
-        {
-            return Err(Error::Invalid("Invalid face row or area for Density").into());
-        }
-        Ok(py.detach(|| {
-            crate::density_inset::physical_fit(self, faces, target_area, |v| self.point(v), &budget)
-        })?)
-    }
-
     fn largest_patch(&self, py: Python<'_>, domain: usize) -> PyResult<Vec<usize>> {
         let Some((hidden, selected)) = self
             .flags
@@ -824,7 +930,7 @@ impl RegionContext {
         mode: [bool; 3],
     ) -> PyResult<selection_mirror::Plan> {
         let budget = Budget::start(None);
-        self.prepare(&budget)?;
+        py.detach(|| self.prepare(&budget))?;
         let maps = crate::source_constraints::read_maps(
             py,
             maps,
@@ -838,41 +944,18 @@ impl RegionContext {
         )
     }
 
-    fn density_sizes(
+    /// A Patch to Material request in one call (`selection_mirror::material_patch`): the
+    /// faces to assign and, given the mesh's face slots, the slot at the patch border.
+    #[pyo3(signature = (maps, slots, slot_count, seconds))]
+    fn material_patch(
         &self,
         py: Python<'_>,
-        faces: Vec<usize>,
-        points: Vec<(usize, Point)>,
-        fine_end: bool,
-    ) -> PyResult<(f64, f64)> {
-        py.detach(|| {
-            crate::density_inset::region_sizes(
-                self,
-                &faces,
-                &points.into_iter().collect(),
-                fine_end,
-            )
-        })
-        .map_err(Into::into)
-    }
-
-    fn grid_quality(
-        &self,
-        py: Python<'_>,
-        components: Vec<(Vec<usize>, Vec<usize>)>,
-    ) -> PyResult<f64> {
-        py.detach(|| quality::grid_quality(self, components))
-            .map_err(Into::into)
-    }
-
-    fn material_images(
-        &self,
-        py: Python<'_>,
-        faces: Vec<usize>,
         maps: &Bound<'_, PyAny>,
-    ) -> PyResult<(Vec<usize>, Vec<usize>)> {
-        let budget = Budget::start(None);
-        self.prepare(&budget)?;
+        slots: Option<pyo3::buffer::PyBuffer<i32>>,
+        slot_count: usize,
+        seconds: Option<f64>,
+    ) -> PyResult<selection_mirror::MaterialPatch> {
+        let budget = Budget::checked(seconds)?;
         let maps = crate::source_constraints::read_maps(
             py,
             maps,
@@ -880,276 +963,275 @@ impl RegionContext {
             self.flags.hidden_vertices.len(),
             &budget,
         )?;
-        report(
-            py,
-            py.detach(|| selection_mirror::materials(self, faces, &maps, &budget)),
-        )
-    }
-
-    fn material_border_faces(
-        &self,
-        py: Python<'_>,
-        faces: BTreeSet<usize>,
-    ) -> PyResult<Vec<usize>> {
-        let budget = Budget::start(None);
-        self.prepare(&budget)?;
-        if faces
-            .iter()
-            .any(|&face| face >= self.flags.hidden_faces.len())
+        let slots = slots
+            .map(|buffer| crate::mesh_input::read(py, buffer, 1))
+            .transpose()?;
+        if slots
+            .as_ref()
+            .is_some_and(|slots| slots.len() != self.flags.hidden_faces.len())
         {
-            return Err(Error::Invalid("Invalid material face row").into());
+            return Err(Error::Invalid("Invalid material face slots").into());
         }
-        report(
-            py,
-            py.detach(|| {
-                let facts = self.facts(&faces, &budget)?;
-                let border: BTreeSet<_> = facts
-                    .boundary
-                    .into_iter()
-                    .flat_map(|edge| self.linked(edge).iter().map(|&face| face as usize))
-                    .filter(|face| faces.contains(face))
-                    .collect();
-                Ok(border.into_iter().collect())
-            }),
-        )
-    }
-
-    /// The exterior fan around a replaced disk, in the form `material_layout` ranks against.
-    fn material_outside(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        faces: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::flow::OutsideInput> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid material exterior budget").into());
-        }
-        let budget = Budget::start(seconds);
-        self.prepare(&budget)?;
-        py.detach(|| crate::material_source::outside(self, &ring, &faces, &budget))
-            .map_err(Into::into)
-    }
-
-    /// Material correspondence of `region` with its `image` under `mask`: a kind (0 matched,
-    /// 1 unmapped corner, 2 no reflected face, 3 differing slots), the vertices to show, the
-    /// two slots of kind 3, and for kind 0 the reflected faces needing a surface check.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn material_mirror(
-        &self,
-        py: Python<'_>,
-        region: Vec<usize>,
-        image: Vec<usize>,
-        slots: pyo3::buffer::PyBuffer<i32>,
-        maps: &Bound<'_, PyAny>,
-        mask: u8,
-        seconds: Option<f64>,
-    ) -> PyResult<(
-        u8,
-        Vec<usize>,
-        i32,
-        i32,
-        Vec<(Vec<usize>, i32)>,
-        Vec<Vec<usize>>,
-    )> {
-        use crate::material_source::Mismatch;
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid material mirror budget").into());
-        }
-        let budget = Budget::start(seconds);
-        let slots = crate::mesh_input::read(py, slots, 1)?;
-        let maps = crate::source_constraints::read_maps(
-            py,
-            maps,
-            &self.mesh.topology,
-            self.flags.hidden_vertices.len(),
-            &budget,
-        )?;
         let found = py.detach(|| {
-            crate::material_source::mirror(self, &region, &image, &slots, &maps, mask, &budget)
-        })?;
+            selection_mirror::material_patch(
+                self,
+                &maps,
+                slots.as_deref().map(|slots| (slots, slot_count)),
+                &budget,
+            )
+        });
         Ok(match found {
-            Ok((missing, shown)) => (0, Vec::new(), 0, 0, missing, shown),
-            Err(Mismatch::Unmapped(vertices)) => (1, vertices, 0, 0, Vec::new(), Vec::new()),
-            Err(Mismatch::NoFace(vertices)) => (2, vertices, 0, 0, Vec::new(), Vec::new()),
-            Err(Mismatch::Slots(vertices, own, other)) => {
-                (3, vertices, own, other, Vec::new(), Vec::new())
-            }
+            Ok(patch) => patch,
+            Err(problem) => selection_mirror::MaterialPatch {
+                failure: Some(problem.exception(py).into_value(py).into_any()),
+                ..selection_mirror::MaterialPatch::default()
+            },
         })
     }
 
-    fn selected_path(&self, py: Python<'_>, seconds: Option<f64>) -> PyResult<(Vec<usize>, bool)> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid selected path budget").into());
-        }
-        report(py, py.detach(|| paths::path(self, &Budget::start(seconds))))
-    }
-    fn prepare_polygon(
-        &self,
-        py: Python<'_>,
-        maps: &Bound<'_, PyAny>,
-        seconds: Option<f64>,
-    ) -> PyResult<polygon::PolygonInput> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid Polygon preparation budget").into());
-        }
-        let budget = Budget::start(seconds);
-        let constrained = !maps.is_none();
-        let maps = if constrained {
-            crate::source_constraints::read_maps(
-                py,
-                maps,
-                &self.mesh.topology,
-                self.flags.hidden_vertices.len(),
-                &budget,
-            )?
-        } else {
-            Default::default()
-        };
-        report(
-            py,
-            py.detach(|| polygon::PolygonInput::new(self, maps, constrained, &budget)),
-        )
-    }
-    fn prepare_path(
-        &self,
-        py: Python<'_>,
-        chain: Vec<usize>,
-        controls: usize,
-        even: bool,
-        maps: &Bound<'_, PyAny>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::path_spline::PathShape> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid fitted path budget").into());
-        }
-        let budget = Budget::start(seconds);
-        let mut reflection = if maps.is_none() {
-            None
-        } else {
-            let maps = crate::source_constraints::read_maps(
-                py,
-                maps,
-                &self.mesh.topology,
-                self.flags.hidden_vertices.len(),
-                &budget,
-            )?;
-            let eligibility = self.eligibility(&budget)?;
-            Some(crate::source_reflection::SourceReflection::from_validated(
-                maps,
-                eligibility.hidden,
-                eligibility.open_rim,
-                crate::reflection::MIRROR_DISTANCE,
-            ))
-        };
-        let result = report(
-            py,
-            py.detach(|| {
-                crate::path_spline::PathShape::prepare(
-                    self,
-                    chain,
-                    controls,
-                    even,
-                    reflection.as_mut(),
-                    &budget,
-                )
-            }),
-        );
-        result.inspect_err(|error| {
-            if let Some(v) = reflection.as_ref().and_then(|state| state.failed) {
-                crate::errors::failure(py, error)
-                    .expect("exception attributes")
-                    .source_reflection_vertex = Some(v);
-            }
-        })
-    }
+    /// A Smooth Path request in one call (`region_path.rs`): the selected path unless
+    /// `guide` retains it, the Control Points it starts from or is clamped to, and the
+    /// fitted, repaired path.
     #[allow(clippy::too_many_arguments)]
-    fn fit_path(
+    fn smooth_path(
         &self,
         py: Python<'_>,
-        chain: Vec<usize>,
-        controls: usize,
+        guide: Option<(Vec<usize>, bool)>,
+        controls: Option<usize>,
         even: bool,
         maps: &Bound<'_, PyAny>,
         surrounding: usize,
         seconds: Option<f64>,
-    ) -> PyResult<(crate::path_finish::PathFinished, Option<usize>)> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid fitted path budget").into());
-        }
-        let budget = Budget::start(seconds);
-        let fit = |count| {
-            let shape =
-                self.prepare_path(py, chain.clone(), count, even, maps, budget.remaining())?;
-            crate::path_finish::complete(&shape, py, surrounding, budget.remaining())
-        };
-        let original = match fit(controls) {
-            Ok(path) => return Ok((path, None)),
-            Err(error) if error.is_instance_of::<SolveError>(py) => error,
-            Err(error) => return Err(error),
-        };
-        let details = crate::errors::failure(py, &original)?;
-        let closed = chain.first() == chain.last();
-        let maximum = chain.len().saturating_sub(if closed { 1 } else { 2 });
-        let (retries, exhausted) = if details.spline_fit {
-            let minimum = std::cmp::max(controls.saturating_sub(3), if closed { 3 } else { 1 });
-            ((minimum..controls).rev().collect::<Vec<_>>(), false)
-        } else if details.path_fit && controls != 0 {
-            (
-                (controls.saturating_add(1)..=maximum.min(controls.saturating_add(3))).collect(),
-                controls >= maximum,
-            )
-        } else {
-            return Err(original);
-        };
-        drop(details);
-        for &count in &retries {
-            match fit(count) {
-                Ok(path) => return Ok((path, Some(count))),
-                Err(error)
-                    if error.is_instance_of::<SolveError>(py)
-                        || error.is_instance_of::<crate::errors::ReflectionError>(py) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if !retries.is_empty() || exhausted {
-            let value = original.value(py);
-            let message = value.str()?.to_string();
-            let extra = if exhausted {
-                format!("This path already uses its maximum of {maximum} Control Points.")
-            } else {
-                let tried = retries
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("Also tried Control Points {tried}.")
-            };
-            value.setattr("args", (format!("{message} {extra}"),))?;
-        }
-        Err(original)
+    ) -> PyResult<smoothed::SmoothedPath> {
+        smoothed::smooth_path(self, py, guide, controls, even, maps, surrounding, seconds)
     }
-    fn circle_regions(
+
+    #[allow(clippy::too_many_arguments)]
+    fn refinish_fill(
         &self,
         py: Python<'_>,
+        source: &RegionContext,
+        layers: usize,
+        move_boundary: bool,
+        maps: &Bound<'_, PyAny>,
+        tangent: bool,
+        original_surface: bool,
+        refresh: bool,
+        settle: bool,
         seconds: Option<f64>,
-    ) -> PyResult<Vec<(Vec<usize>, Vec<usize>)>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid circle routing budget").into());
-        }
+        retained: Option<finished::Retained>,
+    ) -> PyResult<
+        Option<(
+            crate::local_relaxation::border::Refinished,
+            Option<finished::Finish>,
+        )>,
+    > {
+        let budget = Budget::checked(seconds)?;
+        let maps = crate::source_constraints::read_maps(
+            py,
+            maps,
+            &source.mesh.topology,
+            source.flags.hidden_vertices.len(),
+            &budget,
+        )?;
         report(
             py,
-            py.detach(|| paths::circles(self, &Budget::start(seconds))),
+            py.detach(|| {
+                let Some((mut moved, refreshed)) = crate::local_relaxation::border::refinish(
+                    self,
+                    source,
+                    layers,
+                    move_boundary,
+                    maps,
+                    tangent,
+                    original_surface,
+                    refresh,
+                    settle,
+                    retained.as_ref().map(|r| r.donors.as_slice()),
+                    &budget,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let finish = if let Some(mut retained) = retained {
+                    // The previous measurement describes a different placement. A
+                    // successful sweep was checked above. With no accepted movement,
+                    // measure the fixed rim itself, which can also miss the target.
+                    let checked = move_boundary && original_surface;
+                    if checked {
+                        let miss = if moved.is_empty() || refreshed.is_some() {
+                            crate::local_relaxation::border::boundary_miss(
+                                self,
+                                source,
+                                &retained.donors,
+                                &moved,
+                                &budget,
+                            )?
+                        } else {
+                            None
+                        };
+                        retained.surface = (miss, false);
+                    }
+                    let surface = retained.surface;
+                    let mut result = retained.finish(source, self, moved.clone(), &budget)?;
+                    if checked && !result.surface_measured {
+                        result.surface_measured = true;
+                        result.surface_gap = surface.0;
+                    }
+                    Some(result)
+                } else {
+                    None
+                };
+                if let Some(finish) = &finish {
+                    moved.extend(finish.moved.iter().copied());
+                }
+                Ok(Some(((moved, refreshed), finish)))
+            }),
         )
     }
-    fn stepped_regions(
+
+    /// Finish a retained fill whose surroundings stay as published: this phase holds
+    /// its final positions (Relax Interior turned on for Adjust Last Operation).
+    fn finish_fill(
         &self,
         py: Python<'_>,
+        source: &RegionContext,
+        retained: finished::Retained,
+        seconds: Option<f64>,
+    ) -> PyResult<finished::Finish> {
+        let budget = Budget::checked(seconds)?;
+        report(
+            py,
+            py.detach(|| retained.finish(source, self, Vec::new(), &budget)),
+        )
+    }
+
+    /// A Circle request in one call (`region_circle.rs`): its patch, then its coordinate
+    /// shape, Concentric replacement, or Smooth preparation and fill.
+    #[allow(clippy::too_many_arguments)]
+    fn circle(
+        &self,
+        py: Python<'_>,
+        request: circle::CircleRequest,
+        select_mode: (bool, bool, bool),
+        maps: &Bound<'_, PyAny>,
+        material_slots: Option<Bound<'_, PyAny>>,
+        browser: Option<PyRefMut<'_, crate::density_inset::DensityBrowser>>,
+        seconds: Option<f64>,
+    ) -> PyResult<circle::Circled> {
+        circle::circle(
+            self,
+            py,
+            request,
+            select_mode,
+            maps,
+            material_slots,
+            browser,
+            seconds,
+        )
+    }
+
+    /// A Polygon request in one call (`region_polygon.rs`): its outline, shape and fill.
+    #[allow(clippy::too_many_arguments)]
+    fn polygon(
+        &self,
+        py: Python<'_>,
+        request: polygon_fill::PolygonRequest,
+        select_mode: (bool, bool, bool),
+        maps: &Bound<'_, PyAny>,
+        material_slots: Option<Bound<'_, PyAny>>,
+        browser: Option<PyRefMut<'_, crate::density_inset::DensityBrowser>>,
+        seconds: Option<f64>,
+    ) -> PyResult<polygon_fill::Polygoned> {
+        polygon_fill::polygon(
+            self,
+            py,
+            request,
+            select_mode,
+            maps,
+            material_slots,
+            browser,
+            seconds,
+        )
+    }
+
+    fn repositioned(&self, mesh: &MeshInput) -> PyResult<Self> {
+        self.with_mesh(mesh).map_err(Into::into)
+    }
+    fn geometric_constraints(
+        &self,
+        py: Python<'_>,
+        axes: Vec<usize>,
+        tolerance: f64,
+        seconds: Option<f64>,
+    ) -> PyResult<crate::source_constraints::SourceConstraints> {
+        if !crate::budget::valid_seconds(seconds) {
+            return Err(Error::Invalid("Invalid correspondence budget").into());
+        }
+        let budget = Budget::start(seconds);
+        py.detach(|| {
+            if axes
+                .iter()
+                .enumerate()
+                .any(|(i, axis)| axes[..i].contains(axis))
+            {
+                return Err(Error::Invalid("Invalid source correspondence columns"));
+            }
+            let rows = crate::geometric::maps(&self.mesh, &axes, tolerance, budget.remaining())?;
+            let maps = std::sync::Arc::new(axes.into_iter().zip(rows).collect());
+            crate::source_constraints::SourceConstraints::from_owned(self, maps, &budget)
+        })
+        .map_err(Into::into)
+    }
+    fn prepared(
+        &self,
+        py: Python<'_>,
+        updates: Vec<(usize, Point)>,
+        faces: pyo3::buffer::PyBuffer<i32>,
+        vertex_mode: bool,
+        edge_mode: bool,
+    ) -> PyResult<Prepared> {
+        let faces = crate::mesh_input::read(py, faces, 1)?;
+        py.detach(|| self.prepared_owned(&updates, &faces, vertex_mode, edge_mode))
+            .map_err(Into::into)
+    }
+    /// A fill request in one call: its route, then the band fill or Density step, the
+    /// band or region relaxation, or the disk fill it resolves to (`fill::fill`).
+    #[allow(clippy::too_many_arguments)]
+    fn fill(
+        &self,
+        py: Python<'_>,
+        request: fill::FillRequest,
+        select_mode: (bool, bool, bool),
+        maps: &Bound<'_, PyAny>,
+        material_slots: Option<Bound<'_, PyAny>>,
+        browser: Option<PyRefMut<'_, crate::density_inset::DensityBrowser>>,
+        seconds: Option<f64>,
+    ) -> PyResult<fill::Filled> {
+        fill::fill(
+            self,
+            py,
+            request,
+            select_mode,
+            maps,
+            material_slots,
+            browser,
+            seconds,
+        )
+    }
+    fn relax_outward(
+        &self,
+        py: Python<'_>,
+        layers: usize,
+        move_boundary: bool,
         maps: &Bound<'_, PyAny>,
         seconds: Option<f64>,
-    ) -> PyResult<Vec<(Vec<usize>, Vec<usize>)>> {
+    ) -> PyResult<(
+        crate::mesh_input::IndexBuffer,
+        crate::mesh_input::MeshBuffer,
+    )> {
         if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid face step budget").into());
+            return Err(Error::Invalid("Invalid outward relaxation budget").into());
         }
         let budget = Budget::start(seconds);
         let maps = crate::source_constraints::read_maps(
@@ -1159,181 +1241,47 @@ impl RegionContext {
             self.flags.hidden_vertices.len(),
             &budget,
         )?;
-        report(
-            py,
-            py.detach(|| paths::stepped_regions(self, &maps, &budget)),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(ring, faces, positions, masks, goal, direct, selected, seconds,
-                      concave_chart=true, seam_axes=Vec::new(), rows=None, material_parent=false, inset=None, defer_rows=false, charted=None))]
-    fn prepare_disk(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        faces: HashSet<usize>,
-        positions: Vec<(usize, Point)>,
-        masks: Vec<u8>,
-        goal: &str,
-        direct: bool,
-        selected: Option<HashSet<usize>>,
-        seconds: Option<f64>,
-        concave_chart: bool,
-        seam_axes: Vec<usize>,
-        rows: Option<(Vec<i32>, Option<f64>, usize, bool)>,
-        material_parent: bool,
-        inset: Option<(bool, Option<usize>, bool, bool)>,
-        defer_rows: bool,
-        charted: Option<bool>,
-    ) -> PyResult<crate::disk_input::DiskInput> {
-        report(
-            py,
-            py.detach(|| {
-                crate::disk_input::prepare_owned(
-                    self,
-                    ring,
-                    faces,
-                    positions,
-                    masks,
-                    goal,
-                    direct,
-                    selected,
-                    seconds,
-                    Some(concave_chart),
-                    &seam_axes,
-                    rows,
-                    material_parent,
-                    inset,
-                    defer_rows,
-                    charted,
-                )
-            }),
-        )
-    }
-
-    fn path_stepped(
-        &self,
-        py: Python<'_>,
-        guide: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<bool> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid path budget").into());
-        }
-        py.detach(|| crate::path_route::stepped(self, &guide, &Budget::start(seconds)))
-            .map_err(Into::into)
-    }
-
-    fn path_context(
-        &self,
-        py: Python<'_>,
-        guide: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::path_route::PathContext> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid path budget").into());
-        }
-        report(
-            py,
-            py.detach(|| crate::path_route::PathContext::new(self, guide, &Budget::start(seconds))),
-        )
-    }
-
-    fn region_graph(
-        &self,
-        py: Python<'_>,
-        mut ring: Vec<usize>,
-        mut faces: Vec<usize>,
-        positions: HashMap<usize, Point>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::graph_context::GraphContext> {
-        if !crate::budget::valid_seconds(seconds)
-            || ring.iter().any(|&v| v >= self.flags.hidden_vertices.len())
-            || faces.iter().any(|&f| f >= self.flags.hidden_faces.len())
-            || positions.iter().any(|(&v, p)| {
-                v >= self.flags.hidden_vertices.len() || p.iter().any(|x| !x.is_finite())
-            })
+        let membership = report(py, py.detach(|| self.outward_membership(&maps, &budget)))?;
+        if move_boundary
+            && !report(
+                py,
+                py.detach(|| {
+                    bands::manifold(self, membership.rim.iter().copied().collect(), &budget)
+                }),
+            )?
         {
-            return Err(Error::Invalid("Invalid source region graph").into());
+            return Err(SolveError::new_err(
+                "The boundary touches nonmanifold geometry. Keep Relax Boundary off, or repair those connections first.",
+            ));
         }
-        py.detach(|| {
-            let budget = Budget::start(seconds);
-            budget.check()?;
-            faces.sort_unstable();
-            faces.dedup();
-            let mut seen: HashSet<_> = ring.iter().copied().collect();
-            if seen.len() != ring.len() {
-                return Err(Error::Invalid("Repeated region graph boundary"));
-            }
-            for f in faces {
-                budget.check()?;
-                for &v in self.corners(f) {
-                    if seen.insert(v as usize) {
-                        ring.push(v as usize);
-                    }
-                }
-            }
-            let rows = crate::neighborhood::build(
+        let moved = py.detach(|| {
+            let context = self.eligibility(&budget)?;
+            crate::local_relaxation::outward::plan(
                 &self.mesh,
-                &ring,
-                &self.flags.hidden_faces,
+                &context,
+                &membership.rim,
+                &membership.interior,
+                layers,
+                move_boundary,
+                maps,
                 budget.remaining(),
-            )?;
-            let graph = crate::graph_context::GraphContext::captured(rows);
-            let mut graph =
-                std::sync::Arc::try_unwrap(graph.graph).expect("fresh graph has one owner");
-            for (p, &v) in graph.points.iter_mut().zip(&graph.vertex_keys) {
-                if v >= 0
-                    && let Some(point) = positions.get(&(v as usize))
-                {
-                    *p = (
-                        f64::from(point[0]),
-                        f64::from(point[1]),
-                        f64::from(point[2]),
-                    );
-                }
-            }
-            Ok(crate::graph_context::GraphContext {
-                graph: std::sync::Arc::new(graph),
-            })
-        })
-        .map_err(Into::into)
+            )
+        })?;
+        let rows = crate::mesh_input::IndexBuffer::owned(
+            moved.iter().map(|(row, _)| *row as i32).collect(),
+        );
+        let points = crate::mesh_input::MeshBuffer::positions(std::sync::Arc::new(
+            moved.into_iter().flat_map(|(_, point)| point).collect(),
+        ));
+        Ok((rows, points))
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_band(
-        &self,
-        py: Python<'_>,
-        rings: Vec<Vec<usize>>,
-        faces: Vec<usize>,
-        initial: Vec<(usize, Point)>,
-        masks: Vec<u8>,
-        density: f64,
-        allow_tris: bool,
-        count_target: bool,
-        scan: i32,
-        copy: Option<(u8, crate::adaptive::Input)>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::band_build::BandPlan> {
-        crate::band_build::prepare(
-            self,
-            py,
-            rings,
-            faces,
-            initial,
-            masks,
-            density,
-            allow_tris,
-            count_target,
-            scan,
-            copy,
-            seconds,
-        )
-    }
+/// The fill stages `region_fill` dispatches to after its route (`region_fill::fill`).
+impl RegionContext {
     /// Fill a two-rim strip and its mirrored copies as one finished result.
-    #[expect(clippy::too_many_arguments, reason = "Python operator boundary")]
-    fn fill_band(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fill_band(
         &self,
         py: Python<'_>,
         band: (Vec<Vec<usize>>, Vec<usize>),
@@ -1341,14 +1289,18 @@ impl RegionContext {
         initial: Vec<(usize, Point)>,
         masks: Vec<u8>,
         density: f64,
+        goal: &str,
+        axes: Vec<usize>,
         allow_tris: bool,
         count_target: bool,
         scan: i32,
         relax: bool,
         layers: usize,
+        move_boundary: bool,
         tangent: bool,
         maps: &Bound<'_, PyAny>,
         measure: Option<(bool, f64)>,
+        style: (String, Option<usize>, Option<pyo3::buffer::PyBuffer<i32>>),
         seconds: Option<f64>,
     ) -> PyResult<crate::disk_input::recovery::BandFill> {
         if !crate::budget::valid_seconds(seconds) {
@@ -1362,6 +1314,7 @@ impl RegionContext {
             self.flags.hidden_vertices.len(),
             &budget,
         )?;
+        let style = self.read_style(py, style, &band, &copies, &maps, &budget)?;
         crate::disk_input::recovery::fill_band(
             self,
             py,
@@ -1370,20 +1323,24 @@ impl RegionContext {
             initial,
             masks,
             density,
+            goal,
+            axes,
             allow_tris,
             count_target,
             scan,
             relax,
             layers,
+            move_boundary,
             tangent,
             maps,
             measure,
+            &style,
             &budget,
         )
     }
     /// One Denser or Looser step on a two-rim strip, searched wholly in the engine.
-    #[expect(clippy::too_many_arguments, reason = "Python operator boundary")]
-    fn browse_band(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn browse_band(
         &self,
         py: Python<'_>,
         mut browser: PyRefMut<'_, crate::density_inset::DensityBrowser>,
@@ -1391,14 +1348,18 @@ impl RegionContext {
         copies: Vec<(u8, Vec<Vec<usize>>, Vec<usize>)>,
         initial: Vec<(usize, Point)>,
         masks: Vec<u8>,
+        goal: &str,
+        axes: Vec<usize>,
         allow_tris: bool,
         relax: bool,
         layers: usize,
+        move_boundary: bool,
         tangent: bool,
         maps: &Bound<'_, PyAny>,
         walk: (f64, i32, Option<f64>),
         bound: (bool, f64),
         images: Option<(usize, usize)>,
+        style: (String, Option<usize>, Option<pyo3::buffer::PyBuffer<i32>>),
         seconds: Option<f64>,
     ) -> PyResult<recovery::BandBrowsed> {
         if !crate::budget::valid_seconds(seconds)
@@ -1409,13 +1370,15 @@ impl RegionContext {
         {
             return Err(Error::Invalid("Invalid band walk request").into());
         }
+        let budget = Budget::start(seconds);
         let maps = crate::source_constraints::read_maps(
             py,
             maps,
             &self.mesh.topology,
             self.flags.hidden_vertices.len(),
-            &Budget::start(seconds),
+            &budget,
         )?;
+        let style = self.read_style(py, style, &band, &copies, &maps, &budget)?;
         recovery::browse_band(
             self,
             py,
@@ -1424,39 +1387,33 @@ impl RegionContext {
             copies,
             initial,
             masks,
+            goal,
+            axes,
             allow_tris,
             relax,
             layers,
+            move_boundary,
             tangent,
             maps,
             walk,
             bound,
             images,
+            &style,
             seconds,
         )
-    }
-    fn relax_band(
-        &self,
-        py: Python<'_>,
-        bands: Vec<(Vec<Vec<usize>>, Vec<usize>)>,
-        maps: &Bound<'_, PyAny>,
-        initial: Vec<(usize, Point)>,
-        debug: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::band_relax::BandRelaxed> {
-        crate::band_relax::source(self, py, bands, maps, initial, debug, seconds)
     }
     /// Relax a two-rim band between its fixed rims, then its surroundings, as one result.
     ///
     /// The band's own refusal is raised; a refusal of the surroundings comes back beside
     /// the result.
-    #[expect(clippy::too_many_arguments, reason = "Python operator boundary")]
-    fn relax_band_complete(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn relax_band_complete(
         &self,
         py: Python<'_>,
         bands: Vec<(Vec<Vec<usize>>, Vec<usize>)>,
         maps: &Bound<'_, PyAny>,
         initial: Vec<(usize, Point)>,
+        goal: &str,
         debug: bool,
         layers: usize,
         move_boundary: bool,
@@ -1464,7 +1421,8 @@ impl RegionContext {
         seconds: Option<f64>,
     ) -> PyResult<crate::band_relax::Completed> {
         let budget = Budget::start(seconds);
-        let relaxed = crate::band_relax::source(self, py, bands, maps, initial, debug, seconds)?;
+        let relaxed =
+            crate::band_relax::source(self, py, bands, maps, initial, goal, debug, seconds)?;
         let maps = crate::source_constraints::read_maps(
             py,
             maps,
@@ -1497,452 +1455,14 @@ impl RegionContext {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(source,rims,replaced,faces,layers,move_boundary,maps,tangent,replacement,seconds,original_surface=false))]
-    fn finish_surroundings(
-        &self,
-        py: Python<'_>,
-        source: &RegionContext,
-        rims: Vec<usize>,
-        replaced: BTreeSet<usize>,
-        faces: Vec<usize>,
-        layers: usize,
-        move_boundary: bool,
-        maps: &Bound<'_, PyAny>,
-        tangent: bool,
-        replacement: bool,
-        seconds: Option<f64>,
-        original_surface: bool,
-    ) -> PyResult<crate::local_relaxation::border::Finished> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid completed surrounding budget").into());
-        }
-        let budget = Budget::start(seconds);
-        let maps = crate::source_constraints::read_maps(
-            py,
-            maps,
-            &source.mesh.topology,
-            source.flags.hidden_vertices.len(),
-            &budget,
-        )?;
-        crate::local_relaxation::border::finish(
-            self,
-            source,
-            py,
-            rims,
-            replaced,
-            faces,
-            layers,
-            move_boundary,
-            maps,
-            tangent,
-            replacement,
-            original_surface,
-            &budget,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn refinish_fill(
-        &self,
-        py: Python<'_>,
-        source: &RegionContext,
-        layers: usize,
-        move_boundary: bool,
-        maps: &Bound<'_, PyAny>,
-        tangent: bool,
-        original_surface: bool,
-        refresh: bool,
-        settle: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<crate::local_relaxation::border::Refinished>> {
-        let budget = Budget::checked(seconds)?;
-        let maps = crate::source_constraints::read_maps(
-            py,
-            maps,
-            &source.mesh.topology,
-            source.flags.hidden_vertices.len(),
-            &budget,
-        )?;
-        report(
-            py,
-            py.detach(|| {
-                crate::local_relaxation::border::refinish(
-                    self,
-                    source,
-                    layers,
-                    move_boundary,
-                    maps,
-                    tangent,
-                    original_surface,
-                    refresh,
-                    settle,
-                    &budget,
-                )
-            }),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn circle_replace(
-        &self,
-        py: Python<'_>,
-        patch: &crate::circle_patch::CirclePatch,
-        mode: &str,
-        goal: &str,
-        maps: &Bound<'_, PyAny>,
-        constrained: bool,
-        layers: usize,
-        relax: bool,
-        allow_tris: bool,
-        center: Point,
-        target: f64,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::circle_finish::CircleFinished> {
-        crate::circle_replace::plan(
-            self,
-            py,
-            patch,
-            mode,
-            goal,
-            maps,
-            constrained,
-            layers,
-            relax,
-            allow_tris,
-            center,
-            target,
-            seconds,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn circle_coordinates(
-        &self,
-        py: Python<'_>,
-        patch: &crate::circle_patch::CirclePatch,
-        goal: &str,
-        smooth: bool,
-        maps: &Bound<'_, PyAny>,
-        constrained: bool,
-        center: Point,
-        target: f64,
-        relax: bool,
-        surrounding_layers: usize,
-        tangent: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::circle_coordinates::CircleCoordinates> {
-        crate::circle_coordinates::plan(
-            self,
-            py,
-            patch,
-            goal,
-            smooth,
-            maps,
-            constrained,
-            center,
-            target,
-            relax,
-            surrounding_layers,
-            tangent,
-            seconds,
-        )
-    }
-
-    fn repair_context(
-        &self,
-        py: Python<'_>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::repair_topology::RepairContext> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid repair source budget").into());
-        }
-        py.detach(|| self.eligibility(&Budget::start(seconds)))
-            .map_err(Into::into)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn border_ring(
-        &self,
-        py: Python<'_>,
-        context: &crate::repair_topology::RepairContext,
-        ring: BTreeSet<usize>,
-        interior: std::collections::HashSet<usize>,
-        layers: usize,
-        move_boundary: bool,
-        maps: &Bound<'_, PyAny>,
-        originals: Option<pyo3::buffer::PyBuffer<i32>>,
-        nearby: Option<BTreeSet<usize>>,
-        preserved: BTreeSet<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::local_relaxation::border::Captured> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid surrounding path budget").into());
-        }
-        let budget = Budget::start(seconds);
-        let maps =
-            crate::source_constraints::border_maps(py, maps, self, originals.is_some(), &budget)?;
-        let originals = originals
-            .map(|b| crate::source_constraints::originals(py, b, self))
-            .transpose()?;
-        report(
-            py,
-            py.detach(|| {
-                crate::local_relaxation::border::from_ring(
-                    self,
-                    context,
-                    ring,
-                    interior,
-                    layers,
-                    move_boundary,
-                    maps,
-                    originals,
-                    nearby,
-                    preserved,
-                    &budget,
-                )
-            }),
-        )
-    }
-
-    fn developed_layout(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        faces: BTreeSet<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::disk_input::Developed> {
-        let budget = Budget::checked(seconds)?;
-        py.detach(|| crate::disk_input::Developed::new(self, ring, faces, &budget))
-            .map_err(Into::into)
-    }
-    fn single_sheet(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        faces: BTreeSet<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<bool> {
-        let budget = Budget::checked(seconds)?;
-        report(
-            py,
-            py.detach(|| {
-                crate::disk_input::single_sheet(self, ring, faces, &budget).map_err(Problem::from)
-            }),
-        )
-    }
-    fn fit_connectivity(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        members: BTreeSet<usize>,
-        faces: Vec<Vec<usize>>,
-        points: Vec<Point>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::work_queue::Expanded> {
-        let budget = Budget::checked(seconds)?;
-        report(
-            py,
-            py.detach(|| {
-                crate::disk_input::fit_connectivity(self, ring, members, faces, points, &budget)
-                    .map_err(Problem::from)
-            }),
-        )
-    }
-    fn valid_repair(
-        &self,
-        py: Python<'_>,
-        moved: Vec<(usize, Point)>,
-        seconds: Option<f64>,
-    ) -> PyResult<bool> {
-        let budget = Budget::checked(seconds)?;
-        report(py, py.detach(|| untangle::validate(self, &moved, &budget)))
-    }
-    fn exterior_contacts(
-        &self,
-        py: Python<'_>,
-        faces: BTreeSet<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<untangle::Contacts> {
-        let budget = Budget::checked(seconds)?;
-        if faces
-            .last()
-            .is_some_and(|&f| f >= self.flags.hidden_faces.len())
-        {
-            return Err(Error::Invalid("Invalid exterior crossing face").into());
-        }
-        py.detach(|| untangle::exterior_contacts(self, &faces, &[], &budget))
-            .map_err(Into::into)
-    }
-    fn repair_intersections(
-        &self,
-        py: Python<'_>,
-        members: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<(usize, Point)>> {
-        let budget = Budget::checked(seconds)?;
-        report(py, py.detach(|| untangle::smooth(self, &members, &budget)))
-    }
-    fn crossing_vertices(
-        &self,
-        py: Python<'_>,
-        members: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<usize>> {
-        let budget = Budget::checked(seconds)?;
-        report(
-            py,
-            py.detach(|| {
-                let mut vertices = Vec::new();
-                let mut indices = std::collections::HashMap::new();
-                let mut faces = Vec::new();
-                for f in members {
-                    budget.check()?;
-                    if f >= self.flags.hidden_faces.len() {
-                        return Err(Error::Invalid("Invalid intersection face").into());
-                    }
-                    faces.push(
-                        self.corners(f)
-                            .iter()
-                            .map(|&v| {
-                                *indices.entry(v).or_insert_with(|| {
-                                    vertices.push(v as usize);
-                                    vertices.len() - 1
-                                })
-                            })
-                            .collect::<Vec<_>>(),
-                    );
-                }
-                let points = vertices.iter().map(|&v| self.point(v)).collect::<Vec<_>>();
-                let mut found = BTreeSet::new();
-                crate::band_intersection::visit(
-                    &points,
-                    &faces,
-                    &budget,
-                    |_, _| true,
-                    |a, b| {
-                        found.extend(faces[a].iter().chain(&faces[b]).map(|&v| vertices[v]));
-                        true
-                    },
-                )?;
-                Ok(found.into_iter().collect())
-            }),
-        )
-    }
-    fn eligible_source_quads(
-        &self,
-        py: Python<'_>,
-        faces: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<bool> {
-        let budget = Budget::checked(seconds)?;
-        report(
-            py,
-            py.detach(|| quality::eligible_quads(self, faces, true, &budget)),
-        )
-    }
-    fn quality(
-        &self,
-        py: Python<'_>,
-        faces: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::result_quality::QualityRows> {
-        report(
-            py,
-            py.detach(|| quality::measure(self, faces, seconds).map(|q| q.rows())),
-        )
-    }
-    fn compose_owned(
-        &self,
-        py: Python<'_>,
-        edits: Vec<crate::splice::InputEdit>,
-        coordinates: Vec<(usize, Point)>,
-    ) -> PyResult<crate::mesh_input::Composition> {
-        let edits = crate::splice::read_edits(py, edits)?;
-        let result = py.detach(|| {
-            crate::splice::compose_shared(
-                &self.mesh,
-                edits,
-                coordinates,
-                self.flags
-                    .mesh_columns()
-                    .into_iter()
-                    .map(|values| values.as_slice())
-                    .collect(),
-            )
-        })?;
-        crate::mesh_input::composition(result)
-    }
-    fn repositioned(&self, mesh: &MeshInput) -> PyResult<Self> {
-        self.with_mesh(mesh).map_err(Into::into)
-    }
-    fn maps_source(
-        &self,
-        owner: &crate::source_constraints::SourceConstraints,
-        original: bool,
-    ) -> bool {
-        crate::source_constraints::belongs_to(owner, self, original)
-    }
-    fn geometric_constraints(
-        &self,
-        py: Python<'_>,
-        axes: Vec<usize>,
-        tolerance: f64,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::source_constraints::SourceConstraints> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid correspondence budget").into());
-        }
-        let budget = Budget::start(seconds);
-        py.detach(|| {
-            if axes
-                .iter()
-                .enumerate()
-                .any(|(i, axis)| axes[..i].contains(axis))
-            {
-                return Err(Error::Invalid("Invalid source correspondence columns"));
-            }
-            let rows = crate::geometric::maps(&self.mesh, &axes, tolerance, budget.remaining())?;
-            let maps = std::sync::Arc::new(axes.into_iter().zip(rows).collect());
-            crate::source_constraints::SourceConstraints::from_owned(self, maps, &budget)
-        })
-        .map_err(Into::into)
-    }
-    #[pyo3(signature=(regions,seconds,inspect_area=true))]
-    fn goal_facts(
-        &self,
-        py: Python<'_>,
-        regions: Vec<(Vec<usize>, BTreeSet<usize>)>,
-        seconds: Option<f64>,
-        inspect_area: bool,
-    ) -> PyResult<(bool, BTreeSet<usize>, usize, usize)> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid goal budget").into());
-        }
-        py.detach(|| {
-            crate::region_conform::goal_facts(self, &regions, inspect_area, &Budget::start(seconds))
-        })
-        .map_err(Into::into)
-    }
-    fn validate_coordinates(
-        &self,
-        py: Python<'_>,
-        positions: Vec<(usize, Point)>,
-        seconds: Option<f64>,
-    ) -> PyResult<(BTreeSet<usize>, bool)> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid validation budget").into());
-        }
-        py.detach(|| crate::region_conform::validate(self, &positions, &Budget::start(seconds)))
-            .map_err(Into::into)
-    }
     /// Relax regions inside their fixed rims, then their surroundings, as one result.
     ///
     /// Returns the interior relaxation, the surrounding vertices that moved, a projection
     /// failure of the surroundings, and any other refusal of the surroundings. The
-    /// interior's own refusal is raised.
+    /// interior's own refusal is raised. A `routed` (face-stepped) result is also checked
+    /// against the original polygons it reshapes; its refusal is returned as the last.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (regions, initial, maps, goal, surface, layers, move_boundary, tangent, seconds, routed=false))]
-    fn relax_complete(
+    pub(crate) fn relax_complete(
         &self,
         py: Python<'_>,
         regions: Vec<(Vec<usize>, BTreeSet<usize>)>,
@@ -2017,6 +1537,31 @@ impl RegionContext {
             )
         });
         Ok(match finished {
+            Ok((moved, None)) if routed => {
+                // A face-stepped outline keeps its original polygons: refuse a relaxation
+                // that would fold or collapse one, as a refusal of the surroundings.
+                let positions: Vec<_> = coordinates.iter().chain(&moved).copied().collect();
+                let (bad, damaged) =
+                    py.detach(|| crate::region_conform::validate(self, &positions, &budget))?;
+                let refused = if !bad.is_empty() {
+                    Some(Problem::vertices(
+                        "This deformation would fold or collapse an existing face while keeping the original topology. No cuts or movement were applied. Try a gentler shape or a replacement operation.",
+                        bad,
+                    ))
+                } else if damaged {
+                    Some(Problem::message(
+                        "The original faces cannot safely represent this deformation without changing topology. No cuts or movement were applied. Try a gentler shape or a replacement operation.",
+                    ))
+                } else {
+                    None
+                };
+                (
+                    relaxed,
+                    moved,
+                    None,
+                    refused.map(|p| p.exception(py).into_value(py).into_any()),
+                )
+            }
             Ok((moved, failure)) => (relaxed, moved, failure, None),
             Err(problem) => (
                 relaxed,
@@ -2026,171 +1571,34 @@ impl RegionContext {
             ),
         })
     }
+    /// Fill a disk resolved to `regions` and their `images`: its mirror images in their
+    /// canonical order, or one Denser or Looser step (`disk::fill`). `browser` carries
+    /// a Density walk's scored intervals between steps.
     #[allow(clippy::too_many_arguments)]
-    fn relax_regions(
+    pub(crate) fn fill_disk(
         &self,
         py: Python<'_>,
-        regions: Vec<(Vec<usize>, BTreeSet<usize>)>,
-        initial: Vec<(usize, Point)>,
-        maps: &Bound<'_, PyAny>,
-        goal: &str,
-        surface: Option<&crate::surface_projector::SurfaceProjector>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::region_relax::Relaxed> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid region relaxation budget").into());
-        }
-        let constrained = !maps.is_none();
-        let budget = Budget::start(seconds);
-        let maps = if constrained {
-            crate::source_constraints::read_maps(
-                py,
-                maps,
-                &self.mesh.topology,
-                self.flags.hidden_vertices.len(),
-                &budget,
-            )?
-        } else {
-            Default::default()
-        };
-        crate::region_relax::run(
-            self,
-            py,
-            regions,
-            initial,
-            maps,
-            constrained,
-            goal,
-            surface,
-            budget.remaining(),
-        )
-    }
-    fn relax_routed(
-        &self,
-        py: Python<'_>,
-        regions: Vec<(Vec<usize>, BTreeSet<usize>)>,
-        maps: &Bound<'_, PyAny>,
-        goal: &str,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::region_relax::Relaxed> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid face-stepped Relax budget").into());
-        }
-        let budget = Budget::start(seconds);
-        let constrained = !maps.is_none();
-        let maps = if constrained {
-            crate::source_constraints::read_maps(
-                py,
-                maps,
-                &self.mesh.topology,
-                self.flags.hidden_vertices.len(),
-                &budget,
-            )?
-        } else {
-            Default::default()
-        };
-        crate::region_relax::routed(
-            self,
-            py,
-            regions,
-            maps,
-            constrained,
-            goal,
-            budget.remaining(),
-        )
-    }
-    fn prepared(
-        &self,
-        py: Python<'_>,
-        updates: Vec<(usize, Point)>,
-        faces: pyo3::buffer::PyBuffer<i32>,
-        vertex_mode: bool,
-        edge_mode: bool,
-    ) -> PyResult<Prepared> {
-        let faces = crate::mesh_input::read(py, faces, 1)?;
-        py.detach(|| self.prepared_owned(&updates, &faces, vertex_mode, edge_mode))
-            .map_err(Into::into)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn border(
-        &self,
-        py: Python<'_>,
-        context: &crate::repair_topology::RepairContext,
-        faces: Vec<usize>,
-        layers: usize,
-        move_boundary: bool,
-        maps: &Bound<'_, PyAny>,
-        originals: Option<pyo3::buffer::PyBuffer<i32>>,
-        preserved: Option<BTreeSet<usize>>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::local_relaxation::border::Captured> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid completed boundary budget").into());
-        }
-        let budget = Budget::start(seconds);
-        let maps =
-            crate::source_constraints::border_maps(py, maps, self, originals.is_some(), &budget)?;
-        let originals = originals
-            .map(|b| crate::source_constraints::originals(py, b, self))
-            .transpose()?;
-        report(
-            py,
-            py.detach(|| {
-                crate::local_relaxation::border::capture(
-                    self,
-                    context,
-                    faces,
-                    layers,
-                    move_boundary,
-                    maps,
-                    originals,
-                    preserved,
-                    &budget,
-                )
-            }),
-        )
-    }
-    fn smallest(
-        &self,
-        py: Python<'_>,
-        edge: usize,
-        barriers: BTreeSet<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<(BTreeSet<usize>, BTreeSet<usize>)>> {
-        if !crate::budget::valid_seconds(seconds)
-            || edge >= self.flags.hidden_edges.len()
-            || barriers.iter().any(|&e| e >= self.flags.hidden_edges.len())
-        {
-            return Err(Error::Invalid("Invalid enclosure barriers").into());
-        }
-        report(
-            py,
-            py.detach(|| selection::smallest(self, edge, &barriers, &Budget::start(seconds))),
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (faces, regions, maps, seconds, original, material_slots=None))]
-    fn recovery(
-        &self,
-        py: Python<'_>,
-        faces: BTreeSet<usize>,
         regions: Vec<(Vec<usize>, Vec<usize>)>,
+        images: Vec<images::Image>,
         maps: &Bound<'_, PyAny>,
-        seconds: Option<f64>,
-        original: bool,
         material_slots: Option<pyo3::buffer::PyBuffer<i32>>,
-    ) -> PyResult<recovery::RecoverySearch> {
+        request: recovery::disk::DiskRequest,
+        mut browser: Option<PyRefMut<'_, crate::density_inset::DensityBrowser>>,
+        seconds: Option<f64>,
+    ) -> PyResult<recovery::disk::DiskFilled> {
         let slots = material_slots
-            .map(|buf| crate::mesh_input::read(py, buf, 1))
+            .map(|buffer| crate::mesh_input::read(py, buffer, 1))
             .transpose()?;
-        if slots
-            .as_ref()
-            .is_some_and(|s| s.len() != self.flags.hidden_faces.len())
+        let faces = self.flags.hidden_faces.len();
+        if !crate::budget::valid_seconds(seconds)
+            || slots.as_ref().is_some_and(|slots| slots.len() != faces)
+            || images
+                .iter()
+                .flat_map(|image| &image.1)
+                .any(|&f| f >= faces)
+            || request.walk.is_some() != browser.is_some()
         {
-            return Err(Error::Invalid("Invalid recovery face material count").into());
-        }
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid recovery source budget").into());
+            return Err(Error::Invalid("Invalid disk fill request").into());
         }
         let budget = Budget::start(seconds);
         let maps = crate::source_constraints::read_maps(
@@ -2200,35 +1608,35 @@ impl RegionContext {
             self.flags.hidden_vertices.len(),
             &budget,
         )?;
-        report(
+        recovery::disk::fill(
+            self,
             py,
-            py.detach(|| {
-                recovery::RecoverySearch::new(self, faces, regions, maps, budget, original, slots)
-            }),
+            regions,
+            images,
+            maps,
+            slots,
+            &request,
+            browser.as_deref_mut(),
+            &budget,
         )
     }
-    /// One Denser or Looser step of a fill, searched wholly in the engine
-    /// (`recovery::browse`). `browser` carries the scored intervals between steps.
+    /// A fill request's route, resolved in one call (`route::resolve`): `options` are the
+    /// guide, Cleanse Border, hidden-border allowance, prepared rim, surrounding layers,
+    /// Relax Boundary and a Density request.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (browser, faces, regions, maps, material_slots, walk, bound, seconds, plan, finish, compare_at_one, adapt=false, guide=None, density_area=None))]
-    fn browse_fill(
+    pub(crate) fn route(
         &self,
         py: Python<'_>,
-        mut browser: PyRefMut<'_, crate::density_inset::DensityBrowser>,
-        faces: BTreeSet<usize>,
-        regions: Vec<(Vec<usize>, Vec<usize>)>,
+        mode: &str,
+        goal: &str,
+        flat_fallback: bool,
+        select_mode: (bool, bool, bool),
+        options: (bool, bool, bool, bool, usize, bool, bool),
         maps: &Bound<'_, PyAny>,
         material_slots: Option<pyo3::buffer::PyBuffer<i32>>,
-        walk: (f64, i32, Option<f64>),
-        bound: (bool, f64),
         seconds: Option<f64>,
-        plan: recovery::FillPlan,
-        finish: recovery::FillFinish,
-        compare_at_one: bool,
-        adapt: bool,
-        guide: Option<crate::surface_projector::SurfaceProjector>,
-        density_area: Option<f64>,
-    ) -> PyResult<recovery::Browsed> {
+    ) -> PyResult<route::Route> {
+        let (guide, cleanse, hidden_border, prepared, layers, relax_boundary, density) = options;
         let slots = material_slots
             .map(|buf| crate::mesh_input::read(py, buf, 1))
             .transpose()?;
@@ -2236,165 +1644,13 @@ impl RegionContext {
             .as_ref()
             .is_some_and(|s| s.len() != self.flags.hidden_faces.len())
             || !crate::budget::valid_seconds(seconds)
-            || !walk.0.is_finite()
-            || walk.0 <= 0.
-            || !matches!(walk.1, -1 | 1)
-            || !bound.1.is_finite()
-        {
-            return Err(Error::Invalid("Invalid density browse request").into());
-        }
-        let maps = crate::source_constraints::read_maps(
-            py,
-            maps,
-            &self.mesh.topology,
-            self.flags.hidden_vertices.len(),
-            &Budget::start(seconds),
-        )?;
-        recovery::browse(
-            self,
-            py,
-            &mut browser,
-            faces,
-            regions,
-            maps,
-            slots,
-            walk,
-            bound,
-            seconds,
-            plan,
-            finish,
-            compare_at_one,
-            adapt,
-            guide,
-            density_area,
-        )
-    }
-    fn relax_outward(
-        &self,
-        py: Python<'_>,
-        layers: usize,
-        move_boundary: bool,
-        maps: &Bound<'_, PyAny>,
-        seconds: Option<f64>,
-    ) -> PyResult<(
-        crate::mesh_input::IndexBuffer,
-        crate::mesh_input::MeshBuffer,
-    )> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid outward relaxation budget").into());
-        }
-        let budget = Budget::start(seconds);
-        let maps = crate::source_constraints::read_maps(
-            py,
-            maps,
-            &self.mesh.topology,
-            self.flags.hidden_vertices.len(),
-            &budget,
-        )?;
-        let membership = report(py, py.detach(|| self.outward_membership(&maps, &budget)))?;
-        if move_boundary
-            && !report(
-                py,
-                py.detach(|| {
-                    bands::manifold(self, membership.rim.iter().copied().collect(), &budget)
-                }),
-            )?
-        {
-            return Err(SolveError::new_err(
-                "The boundary touches nonmanifold geometry. Keep Relax Boundary off, or repair those connections first.",
-            ));
-        }
-        let moved = py.detach(|| {
-            let context = self.eligibility(&budget)?;
-            crate::local_relaxation::outward::plan(
-                &self.mesh,
-                &context,
-                &membership.rim,
-                &membership.interior,
-                layers,
-                move_boundary,
-                maps,
-                budget.remaining(),
+            || !matches!(
+                mode,
+                "RELAX" | "GRID" | "ADAPTIVE" | "CONCENTRIC" | "CONCENTRIC_GRID"
             )
-        })?;
-        let rows = crate::mesh_input::IndexBuffer::owned(
-            moved.iter().map(|(row, _)| *row as i32).collect(),
-        );
-        let points = crate::mesh_input::MeshBuffer::positions(std::sync::Arc::new(
-            moved.into_iter().flat_map(|(_, point)| point).collect(),
-        ));
-        Ok((rows, points))
-    }
-
-    fn open_band_rims(
-        &self,
-        py: Python<'_>,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<Vec<Vec<usize>>>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid bridge budget").into());
-        }
-        report(
-            py,
-            py.detach(|| bands::open_rims(self, &Budget::start(seconds))),
-        )
-    }
-    fn bands(&self, py: Python<'_>, seconds: Option<f64>) -> PyResult<Option<bands::Bands>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid band resolution budget").into());
-        }
-        report(
-            py,
-            py.detach(|| bands::selected(self, &Budget::start(seconds))),
-        )
-    }
-    fn reflected_band(
-        &self,
-        py: Python<'_>,
-        rings: Vec<Vec<usize>>,
-        empty: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<Vec<usize>>> {
-        report(
-            py,
-            py.detach(|| bands::reflected(self, rings, empty, &Budget::start(seconds))),
-        )
-    }
-    fn manifold(
-        &self,
-        py: Python<'_>,
-        vertices: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<bool> {
-        if !crate::budget::valid_seconds(seconds)
-            || vertices
-                .iter()
-                .any(|&v| v >= self.flags.hidden_vertices.len())
+            || !matches!(goal, "ORIGINAL" | "FLAT" | "DOME")
         {
-            return Err(Error::Invalid("Invalid vertex fan input").into());
-        }
-        report(
-            py,
-            py.detach(|| {
-                bands::manifold(
-                    self,
-                    vertices.into_iter().collect(),
-                    &Budget::start(seconds),
-                )
-            }),
-        )
-    }
-    #[pyo3(signature = (regions, maps, seconds, replacement=false))]
-    fn images(
-        &self,
-        py: Python<'_>,
-        regions: Vec<(Vec<usize>, Vec<usize>)>,
-        maps: &Bound<'_, PyAny>,
-        seconds: Option<f64>,
-        replacement: bool,
-    ) -> PyResult<Vec<images::Image>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid mirrored-region budget").into());
+            return Err(Error::Invalid("Invalid fill route request").into());
         }
         let budget = Budget::start(seconds);
         let maps = crate::source_constraints::read_maps(
@@ -2404,72 +1660,46 @@ impl RegionContext {
             self.flags.hidden_vertices.len(),
             &budget,
         )?;
-        report(
-            py,
-            py.detach(|| {
-                if replacement {
-                    images::replacement(self, regions, &maps, &budget)
-                } else {
-                    images::resolve(self, regions, &maps, &budget)
+        let request = route::Request {
+            mode,
+            goal,
+            flat_fallback,
+            select_mode,
+            guide,
+            cleanse,
+            hidden_border,
+            prepared,
+            surroundings: layers > 0 || relax_boundary,
+            density,
+        };
+        let mut detail = None;
+        let resolved = py.detach(|| {
+            route::resolve(
+                self,
+                &request,
+                &maps,
+                slots.as_deref(),
+                &budget,
+                &mut detail,
+            )
+        });
+        match resolved {
+            Ok((mut found, refused)) => {
+                found.refusal = refused.map(|p| p.exception(py).into_value(py).into_any());
+                Ok(found)
+            }
+            Err(problem) => {
+                let error = problem.exception(py);
+                // A selection that no route accepts also reports why it was not a band.
+                if let Some(detail) = detail.filter(|d| !d.is_empty()) {
+                    let mut failure = crate::errors::failure(py, &error)?;
+                    failure.diagnostic = Some(match failure.diagnostic.take() {
+                        Some(own) if !own.is_empty() => format!("{own}\n{detail}"),
+                        _ => detail,
+                    });
                 }
-            }),
-        )
-    }
-    fn selected(
-        &self,
-        py: Python<'_>,
-        allow_holes: bool,
-        allow_hidden_border: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<selection::Resolved> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid region selection budget").into());
+                Err(error)
+            }
         }
-        report(
-            py,
-            py.detach(|| {
-                selection::selected(
-                    self,
-                    allow_holes,
-                    allow_hidden_border,
-                    &Budget::start(seconds),
-                )
-            }),
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn boundary(
-        &self,
-        py: Python<'_>,
-        mut faces: BTreeSet<usize>,
-        allow_holes: bool,
-        expand: bool,
-        allow_hidden_border: bool,
-        outer_edges: Option<BTreeSet<usize>>,
-        seconds: Option<f64>,
-    ) -> PyResult<(Vec<usize>, Vec<usize>)> {
-        if !crate::budget::valid_seconds(seconds)
-            || faces.iter().any(|&f| f >= self.flags.hidden_faces.len())
-            || outer_edges
-                .as_ref()
-                .is_some_and(|e| e.iter().any(|&v| v >= self.flags.hidden_edges.len()))
-        {
-            return Err(Error::Invalid("Invalid source boundary input").into());
-        }
-        report(
-            py,
-            py.detach(|| {
-                let ring = boundary::resolve(
-                    self,
-                    &mut faces,
-                    allow_holes,
-                    expand,
-                    allow_hidden_border,
-                    outer_edges.as_ref(),
-                    &Budget::start(seconds),
-                )?;
-                Ok((ring, faces.into_iter().collect()))
-            }),
-        )
     }
 }

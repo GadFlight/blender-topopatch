@@ -76,46 +76,6 @@ fn constructed_contexts_do_not_reuse_different_fixed_portfolios() {
 }
 
 #[test]
-fn constructive_queue_retains_each_layouts_own_anchors() {
-    pyo3::Python::initialize();
-    pyo3::Python::attach(|py| {
-        let points = rim(20);
-        let outside = Arc::new(crate::flow::OutsideContext::new((
-            BTreeMap::new(),
-            vec![],
-            vec![],
-        )));
-        let base = CoarseQueue::from_shared(
-            py,
-            points.clone(),
-            [0., 0., 1.],
-            outside,
-            vec![],
-            vec![1],
-            2e-5,
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-        let mut queue = base.for_constructive(py, 4, None).unwrap();
-        let (source, spacing, candidate, _) = queue.take_ready(py).unwrap().unwrap();
-        assert_eq!(spacing, 4);
-        assert_eq!(candidate.input.1[..points.len()], **points);
-        assert!(candidate.valid());
-        assert!(
-            candidate
-                .reflection_maps(&[1], 2e-5, &crate::budget::Budget::start(None))
-                .unwrap()
-                .is_some()
-        );
-        queue.accept(source, vec![0.], true).unwrap();
-        queue.close(py);
-        assert_eq!(queue.active_jobs(), 0);
-    });
-}
-
-#[test]
 fn cached_rim_screen_matches_positioned_faces_at_every_rotation() {
     let n = 12;
     let ring = rim(n);

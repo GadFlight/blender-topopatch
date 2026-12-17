@@ -14,6 +14,11 @@ use pyo3::types::PyBytes;
 use rayon::prelude::*;
 
 use crate::Point64;
+
+/// Reflection keeps the tessellation anchored at the same corner.
+pub(crate) fn reversed_winding(face: &[usize]) -> impl Iterator<Item = &usize> {
+    face.iter().take(1).chain(face.iter().skip(1).rev())
+}
 const PARALLEL_POINTS: usize = 4096;
 /// Largest distance at which a point matches its mirror image; Python's
 /// `symmetry.MIRROR_DISTANCE` must equal it (exported as `MIRROR_DISTANCE`).
@@ -34,25 +39,44 @@ type Row<'a> = dyn Fn(usize, &mut Vec<usize>) + Sync + 'a;
 /// two images, or two sharing one. A layout this walk cannot cover (a rim map that keeps
 /// no direction, a rim edge without a face, a non-quad) returns true.
 pub(crate) fn extends(rim: &[usize], count: usize, faces: &[Vec<usize>]) -> bool {
+    faces.iter().any(|f| f.len() != 4) || extend_map(rim, count, faces, None).is_ok()
+}
+
+const INCOMPATIBLE_TOPOLOGY: Error = Error::Solve(
+    "With the fixed border, this proposed fill could not match its faces under the enabled symmetry.",
+    0,
+);
+
+/// Extend the established outer-rim pairing through the generated face cycles.
+/// An uncovered component is inconclusive. A contradiction rejects this topology.
+pub(crate) fn extend_map(
+    rim: &[usize],
+    count: usize,
+    faces: &[Vec<usize>],
+    budget: Option<&Budget>,
+) -> Result<Option<Vec<usize>>, Error> {
     const UNSET: usize = usize::MAX;
+    let check = || budget.map_or(Ok(()), Budget::check);
+    check()?;
     let boundary = rim.len();
-    if boundary < 3
-        || boundary > count
-        || rim.iter().any(|&v| v >= boundary)
-        || faces
-            .iter()
-            .any(|face| face.len() != 4 || face.iter().any(|&v| v >= count))
-    {
-        return true;
+    if boundary < 3 || boundary > count || rim.iter().any(|&v| v >= boundary) {
+        return Ok(None);
     }
     let mut edges = std::collections::HashMap::with_capacity(faces.len() * 4);
     for (index, face) in faces.iter().enumerate() {
-        for corner in 0..4 {
+        check()?;
+        if face.len() < 3 || face.iter().any(|&v| v >= count) {
+            return Ok(None);
+        }
+        for corner in 0..face.len() {
             if edges
-                .insert((face[corner], face[(corner + 1) % 4]), (index, corner))
+                .insert(
+                    (face[corner], face[(corner + 1) % face.len()]),
+                    (index, corner),
+                )
                 .is_some()
             {
-                return true;
+                return Ok(None);
             }
         }
     }
@@ -60,7 +84,7 @@ pub(crate) fn extends(rim: &[usize], count: usize, faces: &[Vec<usize>]) -> bool
     let mut source = vec![UNSET; count];
     for (vertex, &other) in rim.iter().enumerate() {
         if source[other] != UNSET {
-            return true;
+            return Ok(None);
         }
         image[vertex] = other;
         source[other] = vertex;
@@ -78,7 +102,7 @@ pub(crate) fn extends(rim: &[usize], count: usize, faces: &[Vec<usize>]) -> bool
     };
     let reversed = turns(false);
     if !reversed && !turns(true) {
-        return true;
+        return Ok(None);
     }
     let mut face_image = vec![UNSET; faces.len()];
     let mut face_source = vec![UNSET; faces.len()];
@@ -91,10 +115,11 @@ pub(crate) fn extends(rim: &[usize], count: usize, faces: &[Vec<usize>]) -> bool
         ) {
             (true, false) => pending.push((vertex, next)),
             (false, true) => pending.push((next, vertex)),
-            _ => return true,
+            _ => return Ok(None),
         }
     }
     while let Some(edge) = pending.pop() {
+        check()?;
         let (face, corner) = edges[&edge];
         let target = if reversed {
             (image[edge.1], image[edge.0])
@@ -102,43 +127,111 @@ pub(crate) fn extends(rim: &[usize], count: usize, faces: &[Vec<usize>]) -> bool
             (image[edge.0], image[edge.1])
         };
         let Some(&(other, start)) = edges.get(&target) else {
-            return false;
+            return Err(INCOMPATIBLE_TOPOLOGY);
         };
         if face_image[face] == other {
             continue;
         }
         if face_image[face] != UNSET || face_source[other] != UNSET {
-            return false;
+            return Err(INCOMPATIBLE_TOPOLOGY);
         }
         face_image[face] = other;
         face_source[other] = face;
-        // The face reads u, v, w, x from this edge. Its image reads v', u', x', w' when
-        // the direction reverses and u', v', w', x' when it is kept.
-        for (from, to) in if reversed {
-            [(2, 3), (3, 2)]
-        } else {
-            [(2, 2), (3, 3)]
-        } {
-            let vertex = faces[face][(corner + from) % 4];
-            let target = faces[other][(start + to) % 4];
+        let size = faces[face].len();
+        if faces[other].len() != size {
+            return Err(INCOMPATIBLE_TOPOLOGY);
+        }
+        for from in 2..size {
+            let to = if reversed { size + 1 - from } else { from };
+            let vertex = faces[face][(corner + from) % size];
+            let target = faces[other][(start + to) % size];
             if image[vertex] == UNSET && source[target] == UNSET {
                 image[vertex] = target;
                 source[target] = vertex;
             } else if image[vertex] != target {
-                return false;
+                return Err(INCOMPATIBLE_TOPOLOGY);
             }
         }
-        for side in 1..4 {
+        for side in 1..size {
             let twin = (
-                faces[face][(corner + side + 1) % 4],
-                faces[face][(corner + side) % 4],
+                faces[face][(corner + side + 1) % size],
+                faces[face][(corner + side) % size],
             );
             if edges.contains_key(&twin) {
                 pending.push(twin);
             }
         }
     }
-    true
+    Ok((!image.contains(&UNSET) && !face_image.contains(&UNSET)).then_some(image))
+}
+
+pub(crate) enum DiskPartners {
+    Complete(Vec<Vec<usize>>),
+    Inconclusive,
+    Incompatible,
+}
+
+/// Derive interior partners from the fixed boundary and polygon incidence.
+/// Coordinates of generated interior vertices do not participate in matching.
+pub(crate) fn disk_partners(
+    boundary: usize,
+    points: &[crate::Point],
+    faces: &[Vec<usize>],
+    masks: &[u8],
+    tolerance: f64,
+    seconds: Option<f64>,
+) -> Result<DiskPartners, Error> {
+    if masks.is_empty() || boundary < 3 || boundary > points.len() {
+        return Ok(DiskPartners::Inconclusive);
+    }
+    let budget = Budget::start(seconds);
+    let rim = points[..boundary]
+        .iter()
+        .map(|p| p.map(f64::from))
+        .collect::<Vec<_>>();
+    let Some(maps) = maps(
+        &rim,
+        &[(0..boundary).collect()],
+        masks,
+        tolerance,
+        budget.remaining(),
+    )?
+    else {
+        return Ok(DiskPartners::Inconclusive);
+    };
+    let mut partners = Vec::with_capacity(maps.len());
+    for rim in maps {
+        match extend_map(&rim, points.len(), faces, Some(&budget)) {
+            Ok(Some(map)) => partners.push(map),
+            Ok(None) => return Ok(DiskPartners::Inconclusive),
+            Err(Error::Timeout) => return Err(Error::Timeout),
+            Err(_) => return Ok(DiskPartners::Incompatible),
+        }
+    }
+    Ok(DiskPartners::Complete(partners))
+}
+
+/// Each reflection averages the two placements in one coordinate frame. Disk
+/// automorphisms induced by commuting rim reflections commute throughout the disk.
+pub(crate) fn fit_partners(
+    points: &mut [crate::Point],
+    boundary: usize,
+    masks: &[u8],
+    maps: &[Vec<usize>],
+) {
+    for (&mask, map) in masks.iter().zip(maps) {
+        for (i, &j) in map.iter().enumerate().skip(boundary) {
+            if i > j {
+                continue;
+            }
+            for (axis, coordinate) in points[i].into_iter().enumerate() {
+                let sign = if mask & (1 << axis) == 0 { 1. } else { -1. };
+                let value = 0.5 * f64::from(coordinate) + 0.5 * sign * f64::from(points[j][axis]);
+                points[i][axis] = value as f32;
+                points[j][axis] = (sign * value) as f32;
+            }
+        }
+    }
 }
 
 pub(crate) fn maps(
@@ -151,11 +244,102 @@ pub(crate) fn maps(
     maps_from_rows(
         points,
         faces.len(),
-        &|row, buffer| buffer.extend_from_slice(&faces[row]),
+        &|row, buf| buf.extend_from_slice(&faces[row]),
         masks,
         tolerance,
         seconds,
     )
+}
+
+/// Apply an established disk reflection before the caller's geometric checks.
+pub(crate) fn fit_disk(
+    boundary: usize,
+    points: &mut [crate::Point],
+    faces: &[Vec<usize>],
+    masks: &[u8],
+    tolerance: f64,
+    budget: &Budget,
+) -> Result<bool, Error> {
+    if masks.is_empty() {
+        return Ok(true);
+    }
+    match disk_partners(
+        boundary,
+        points,
+        faces,
+        masks,
+        tolerance,
+        budget.remaining(),
+    )? {
+        DiskPartners::Complete(maps) => {
+            fit_partners(points, boundary, masks, &maps);
+            Ok(true)
+        }
+        DiskPartners::Incompatible => Ok(false),
+        DiskPartners::Inconclusive => {
+            let doubles = points.iter().map(|p| p.map(f64::from)).collect::<Vec<_>>();
+            Ok(generated_maps(
+                boundary,
+                &doubles,
+                faces,
+                masks,
+                tolerance,
+                budget.remaining(),
+            )?
+            .is_some())
+        }
+    }
+}
+
+/// For a generated disk the fixed rim determines the face correspondence even
+/// when the spatial index cannot distinguish neighboring interior vertices.
+pub(crate) fn generated_maps(
+    boundary: usize,
+    points: &[Point64],
+    faces: &[Vec<usize>],
+    masks: &[u8],
+    tolerance: f64,
+    seconds: Option<f64>,
+) -> Result<Option<Vec<Vec<usize>>>, Error> {
+    let budget = Budget::start(seconds);
+    let spatial = maps(points, faces, masks, tolerance, seconds)?;
+    if spatial.is_some() || boundary < 3 || boundary > points.len() {
+        return Ok(spatial);
+    }
+    let Some(rims) = maps_from_rows(
+        &points[..boundary],
+        0,
+        &|_, _| (),
+        masks,
+        tolerance,
+        budget.remaining(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut result = Vec::new();
+    for (&mask, rim) in masks.iter().zip(rims) {
+        budget.check()?;
+        let map = match extend_map(&rim, points.len(), faces, Some(&budget)) {
+            Ok(Some(map)) => map,
+            Err(Error::Timeout) => return Err(Error::Timeout),
+            _ => return Ok(None),
+        };
+        if !map.iter().enumerate().all(|(i, &j)| {
+            (0..3)
+                .map(|k| {
+                    let sign = if mask & (1 << k) == 0 { 1. } else { -1. };
+                    (sign * points[i][k] - points[j][k]).powi(2)
+                })
+                .sum::<f64>()
+                <= tolerance * tolerance
+        }) {
+            return Ok(None);
+        }
+        result.push(map);
+    }
+    budget.check()?;
+    Ok(Some(result))
 }
 
 fn maps_from_rows(
@@ -276,8 +460,8 @@ fn validate_rows(
     Ok(())
 }
 
-/// The unique match of every point reflected by `mask`; `Error::Mismatch` at the first
-/// point with no match or several, so an asymmetric mesh costs one failed query.
+/// The unique match of every point reflected by `mask`. Exact matches take
+/// precedence when tolerance neighborhoods overlap. Partners must match each other.
 fn spatial_mapping(
     tree: Option<&Node>,
     points: &[Point64],
@@ -298,26 +482,37 @@ fn spatial_mapping(
         if let Some(tree) = tree {
             tree.within(points, target, tolerance, found);
         }
+        if found.len() > 1 {
+            found.retain(|&row| points[row] == target);
+        }
         match found[..] {
             [row] => Ok(row),
             _ => Err(Error::Mismatch),
         }
     };
-    if points.len() >= PARALLEL_POINTS {
+    let mapping: Vec<usize> = if points.len() >= PARALLEL_POINTS {
         (0..points.len())
             .into_par_iter()
             .map_init(Vec::new, find)
-            .collect()
+            .collect::<Result<_, _>>()?
     } else {
         let mut found = Vec::new();
         (0..points.len())
             .map(|index| find(&mut found, index))
-            .collect()
+            .collect::<Result<_, _>>()?
+    };
+    for (index, &partner) in mapping.iter().enumerate() {
+        if index % 128 == 0 {
+            check()?;
+        }
+        if mapping[partner] != index {
+            return Err(Error::Mismatch);
+        }
     }
+    Ok(mapping)
 }
 
-/// Coordinate-only relaxation keeps the already verified face rows and vertex
-/// maps. Check the expected match and its uniqueness without rebuilding row sets.
+/// Connectivity and vertex identities are unchanged by coordinate relaxation.
 pub(crate) fn same_spatial_maps(
     points: &[crate::Point],
     masks: &[u8],
@@ -329,66 +524,28 @@ pub(crate) fn same_spatial_maps(
     if points.iter().flatten().any(|x| !x.is_finite()) {
         return Err(Error::Invalid("Reflection coordinates must be finite"));
     }
-    let mut lo = [f32::INFINITY; 3];
-    let mut hi = [f32::NEG_INFINITY; 3];
-    for p in points {
-        for k in 0..3 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
-        }
+    if masks.len() != maps.len() {
+        return Ok(false);
     }
-    let span = |k: usize| f64::from(hi[k]) - f64::from(lo[k]);
-    let axis = (0..3).max_by(|&i, &j| span(i).total_cmp(&span(j))).unwrap();
-    let mut order: Vec<_> = (0..points.len()).collect();
-    order.sort_unstable_by(|&i, &j| points[i][axis].total_cmp(&points[j][axis]));
-    let limit = tolerance * tolerance;
     for (&mask, map) in masks.iter().zip(maps) {
-        let reflected = mask & (1 << axis) != 0;
-        let mut first = 0;
-        for k in 0..order.len() {
-            if k % 128 == 0 {
+        if map.len() != points.len() {
+            return Ok(false);
+        }
+        for (i, &j) in map.iter().enumerate() {
+            if i % 128 == 0 {
                 budget.check()?;
             }
-            let i = order[if reflected { order.len() - 1 - k } else { k }];
-            let target: Point64 = std::array::from_fn(|j| {
-                let x = f64::from(points[i][j]);
-                if mask & (1 << j) != 0 { -x } else { x }
-            });
-            let matches = |j: usize| {
-                (0..3)
-                    .map(|d| (target[d] - f64::from(points[j][d])).powi(2))
-                    .sum::<f64>()
-                    <= limit
-            };
-            if !matches(map[i]) {
+            if j >= points.len() || map[j] != i {
                 return Ok(false);
             }
-            while first < order.len()
-                && target[axis] - f64::from(points[order[first]][axis]) > tolerance
-            {
-                first += 1;
-            }
-            for (offset, &j) in order[first..].iter().enumerate() {
-                if f64::from(points[j][axis]) - target[axis] > tolerance {
-                    break;
-                }
-                if j != map[i] && matches(j) {
-                    return Ok(false);
-                }
-                // Axis-aligned grids can have many points on exactly the same slice.
-                if offset == 64 {
-                    let coords: Vec<_> = points.iter().map(|p| p.map(f64::from)).collect();
-                    let tree = Node::build(&mut order, &coords, 0);
-                    let check = || budget.check();
-                    for (&m, expected) in masks.iter().zip(maps) {
-                        match spatial_mapping(tree.as_deref(), &coords, m, tolerance, &check) {
-                            Ok(actual) if actual == *expected => (),
-                            Ok(_) | Err(Error::Mismatch) => return Ok(false),
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    return Ok(true);
-                }
+            let distance = (0..3)
+                .map(|k| {
+                    let sign = if mask & (1 << k) == 0 { 1. } else { -1. };
+                    (sign * f64::from(points[i][k]) - f64::from(points[j][k])).powi(2)
+                })
+                .sum::<f64>();
+            if distance > tolerance * tolerance {
+                return Ok(false);
             }
         }
     }
@@ -495,39 +652,6 @@ impl RowSets {
     }
 }
 
-#[pyfunction]
-pub(crate) fn retains_reflection(
-    py: Python<'_>,
-    layout: &crate::work_queue::Expanded,
-    masks: Vec<u8>,
-    tolerance: f64,
-    seconds: Option<f64>,
-) -> PyResult<bool> {
-    if !valid_seconds(seconds) {
-        return Err(Error::Invalid("Invalid retained reflection budget").into());
-    }
-    let budget = Budget::start(seconds);
-    py.detach(|| {
-        layout
-            .reflection_maps(&masks, tolerance, &budget)
-            .map(|m| m.is_some())
-    })
-    .map_err(Into::into)
-}
-
-#[pyfunction]
-pub fn reflection_maps(
-    py: Python<'_>,
-    points: Vec<Point64>,
-    faces: Vec<Vec<usize>>,
-    masks: Vec<u8>,
-    tolerance: f64,
-    seconds: Option<f64>,
-) -> PyResult<Option<Vec<Vec<usize>>>> {
-    py.detach(|| maps(&points, &faces, &masks, tolerance, seconds))
-        .map_err(PyErr::from)
-}
-
 /// Whole captured graph, including loose edges. Each mask has its own success or
 /// mismatch, while coordinate conversion, spatial index and row sets are shared.
 #[pyfunction]
@@ -590,11 +714,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn generated_disk_repairs_lopsided_interior_without_moving_the_rim() {
+        let mut points = vec![
+            [-1., -1., 0.],
+            [1., -1., 0.],
+            [1., 1., 0.],
+            [-1., 1., 0.],
+            [-0.2, -0.4, 0.1],
+            [0.7, -0.4, 0.3],
+            [0.6, 0.4, 0.3],
+            [-0.3, 0.4, 0.1],
+        ];
+        let faces = vec![
+            vec![0, 1, 5, 4],
+            vec![1, 2, 6, 5],
+            vec![2, 3, 7, 6],
+            vec![3, 0, 4, 7],
+            vec![4, 5, 6, 7],
+        ];
+        let rim = points[..4].to_vec();
+        assert_eq!(
+            extend_map(
+                &[1, 0, 3, 2],
+                points.len(),
+                &faces,
+                Some(&Budget::start(Some(0.)))
+            ),
+            Err(Error::Timeout)
+        );
+        let DiskPartners::Complete(maps) =
+            disk_partners(4, &points, &faces, &[1, 2, 3], MIRROR_DISTANCE, None).unwrap()
+        else {
+            panic!("expected complete correspondence")
+        };
+        fit_partners(&mut points, 4, &[1, 2, 3], &maps);
+        assert_eq!(points[..4], rim);
+        for (mask, map) in [1, 2, 3].into_iter().zip(maps) {
+            for (i, j) in map.into_iter().enumerate() {
+                for (axis, coordinate) in points[i].into_iter().enumerate() {
+                    assert_eq!(
+                        points[j][axis],
+                        if mask & (1 << axis) == 0 {
+                            coordinate
+                        } else {
+                            -coordinate
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn correspondence_duplicates_faces_and_deadline() {
         let points = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let faces = vec![vec![0, 1, 2]];
         assert_eq!(
             maps(&points, &faces, &[1], 1e-5, None).unwrap(),
+            Some(vec![vec![1, 0, 2]])
+        );
+        let small = points.map(|point| point.map(|value| value * 1e-6));
+        assert_eq!(
+            maps(&small, &faces, &[1], 1e-5, None).unwrap(),
             Some(vec![vec![1, 0, 2]])
         );
         assert_eq!(

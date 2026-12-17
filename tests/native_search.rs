@@ -1,6 +1,5 @@
 //! Direct exported-path contracts, independent of a deployed Blender extension.
-use crate::{adaptive, diffusion, errors::Error, explore, flow, layout};
-use pyo3::exceptions::{PyTimeoutError, PyValueError};
+use crate::{adaptive, errors::Error, layout};
 use pyo3::prelude::*;
 use std::collections::BTreeMap;
 
@@ -75,6 +74,97 @@ fn a_failed_parallel_job_still_joins_its_python_sibling() {
 }
 
 #[test]
+fn a_panicking_job_ends_its_unlimited_sibling() {
+    use crate::budget::{Budget, Job, together};
+
+    Python::initialize();
+    let failed = std::panic::catch_unwind(|| {
+        Python::attach(|py| {
+            let jobs: Vec<Job<'_, ()>> = vec![
+                Box::new(|_| panic!("failed search")),
+                Box::new(|budget| {
+                    while !budget.expired() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }),
+            ];
+            together(py, &Budget::start(None), jobs, |_| false)
+        })
+    });
+    assert!(failed.is_err());
+}
+
+/// Wait until the budget ends, and report whether it did.
+fn outlasted(budget: &crate::budget::Budget) -> bool {
+    let started = std::time::Instant::now();
+    while !budget.expired() && started.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    budget.expired()
+}
+
+#[test]
+fn a_settling_alternative_ends_only_the_ones_after_it() {
+    use crate::budget::{Budget, Job, in_order};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    Python::initialize();
+    let settled = AtomicBool::new(false);
+    let results = Python::attach(|py| {
+        let jobs: Vec<Job<'_, (bool, bool)>> = vec![
+            // The preferred alternative finishes last and is never cut short.
+            Box::new(|budget| {
+                while !settled.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                (false, budget.expired())
+            }),
+            Box::new(|budget| {
+                settled.store(true, Ordering::SeqCst);
+                (true, budget.expired())
+            }),
+            Box::new(|budget| (false, outlasted(budget))),
+        ];
+        in_order(py, &Budget::start(None), jobs, |(settles, _)| {
+            settles.then_some(0.)
+        })
+    });
+    assert_eq!(results, [(false, false), (true, false), (false, true)]);
+}
+
+#[test]
+fn pooled_alternatives_keep_their_order_and_end_the_later_ones() {
+    use crate::budget::{Budget, in_order_pool};
+
+    let budget = Budget::start(None);
+    let squares = in_order_pool(&budget, (0..64).collect(), |i: usize, _| i * i, |_| None);
+    assert!(
+        squares
+            .iter()
+            .enumerate()
+            .all(|(i, &square)| square == i * i)
+    );
+    // An alternative that settles the choice is never ended by a later one, and ends
+    // the ones after it whether or not they had started.
+    let ended = in_order_pool(
+        &budget,
+        (0..6).collect(),
+        |i: usize, budget| match i {
+            0 => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                budget.expired()
+            }
+            1 => false,
+            _ => outlasted(budget),
+        },
+        |&ended| (!ended).then_some(0.),
+    );
+    assert_eq!(ended, [false, false, true, true, true, true]);
+    assert!(!budget.expired());
+}
+
+#[test]
 fn nested_stops_end_with_their_outer_search() {
     use crate::budget::{Budget, with_search_stop};
 
@@ -82,11 +172,19 @@ fn nested_stops_end_with_their_outer_search() {
     let inner = with_search_stop(outer.clone(), || Budget::start(None).nested_stop());
     let inner_budget = Budget::start(Some(60.)).with_stop(&inner);
     let outer_budget = Budget::start(None).with_stop(&outer);
+    let probe = inner_budget.fraction(0.25);
+    assert!(probe.remaining().is_some_and(|left| left <= 15.));
     inner.shorten(30.);
-    assert!(inner_budget.remaining().is_some_and(|left| left <= 30.));
+    // The stop stores whole nanoseconds, so the reading can round a hair above 30.
+    assert!(
+        inner_budget
+            .remaining()
+            .is_some_and(|left| left <= 30. + 1e-6)
+    );
     assert_eq!(outer_budget.remaining(), None);
     outer.cancel();
     assert_eq!(inner_budget.check(), Err(Error::Timeout));
+    assert_eq!(probe.check(), Err(Error::Timeout));
 }
 
 fn patch() -> adaptive::Input {
@@ -210,110 +308,4 @@ fn fitting_preserves_boundary_and_solves_center() {
         adaptive::FitTrials::new(&input, normal, None, &|| Err(Error::Cancelled)),
         Err(Error::Cancelled)
     ));
-}
-
-#[test]
-fn exported_diffusion_solves_and_reports_errors() {
-    Python::initialize();
-    Python::attach(|py| {
-        let neighbors = vec![vec![(1, 1.)], vec![(0, 1.)]];
-        let solve = |diagonal, rhs, seconds| {
-            diffusion::solve_diffusion(py, diagonal, neighbors.clone(), rhs, 1e-9, seconds)
-        };
-        assert_eq!(
-            solve(vec![2., 2.], vec![[0.; 3], [3.; 3]], None).unwrap(),
-            vec![[1.; 3], [2.; 3]]
-        );
-        assert!(
-            solve(vec![2., 2.], vec![[0.; 3]; 2], Some(0.))
-                .unwrap_err()
-                .is_instance_of::<PyTimeoutError>(py)
-        );
-        for diagonal in [vec![0., 2.], vec![f64::NAN, 2.], vec![2.]] {
-            assert!(
-                solve(diagonal, vec![[0.; 3]; 2], None)
-                    .unwrap_err()
-                    .is_instance_of::<PyValueError>(py)
-            );
-        }
-        assert!(
-            solve(vec![1., 1.], vec![[1.; 3]; 2], None)
-                .unwrap_err()
-                .is_instance_of::<crate::errors::SolveError>(py)
-        );
-    });
-}
-
-#[test]
-fn exported_ranking_orders_distortion_and_preserves_batch_order() {
-    Python::initialize();
-    Python::attach(|py| {
-        let square = (
-            vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
-            vec![vec![0, 1, 2, 3]],
-        );
-        let mut stretched = square.clone();
-        for p in &mut stretched.0 {
-            p[0] *= 3.;
-        }
-        let rank = |inputs, seconds| {
-            flow::rank_quad_candidates(py, inputs, BTreeMap::new(), vec![], vec![], seconds)
-        };
-        let result = rank(vec![stretched.clone(), square.clone()], None).unwrap();
-        let single = rank(vec![square.clone()], None).unwrap();
-        assert_eq!(result[1], single[0]);
-        assert!(result[0].1.0 > result[1].1.0 && result[0].1.1 > result[1].1.1);
-        assert!(
-            rank(vec![square.clone()], Some(0.))
-                .unwrap_err()
-                .is_instance_of::<PyTimeoutError>(py)
-        );
-        let triangle = (square.0, vec![vec![0, 1, 2]]);
-        assert!(
-            rank(vec![triangle], None)
-                .unwrap_err()
-                .is_instance_of::<PyValueError>(py)
-        );
-    });
-}
-
-#[test]
-fn exported_rotation_plan_keeps_rim_and_window_order() {
-    Python::initialize();
-    Python::attach(|py| {
-        // Two adjacent quads have two alternative interior diagonals in their hexagonal outline.
-        let points = vec![
-            [0., 0., 0.],
-            [1., 0., 0.],
-            [2., 0., 0.],
-            [2., 1., 0.],
-            [1., 1., 0.],
-            [0., 1., 0.],
-        ];
-        let faces = vec![[0, 1, 4, 5], [1, 2, 3, 4]];
-        let plan = py
-            .get_type::<explore::RotationPlan>()
-            .call1((6, points.clone(), faces, Vec::<u8>::new()))
-            .unwrap();
-        assert_eq!(plan.len().unwrap(), 2);
-        type Geometry = (Vec<[f64; 3]>, Vec<[usize; 4]>);
-        let geometry = |batch: &Bound<'_, PyAny>, index: usize| -> Geometry {
-            let result = batch.call_method1("geometry", (index,)).unwrap();
-            result.extract().unwrap()
-        };
-        let all = plan.call_method1("evaluate", (0, 2, 0)).unwrap();
-        assert_eq!(all.len().unwrap(), 2);
-        for i in 0..2 {
-            let (coordinates, quads) = geometry(&all, i);
-            assert_eq!(coordinates, points);
-            assert_eq!(quads.len(), 2);
-            let window = plan.call_method1("evaluate", (i, 1, 0)).unwrap();
-            assert_eq!(geometry(&window, 0), (coordinates, quads));
-        }
-        assert!(
-            plan.call_method1("evaluate", (0, 2, 0, 0.))
-                .unwrap_err()
-                .is_instance_of::<PyTimeoutError>(py)
-        );
-    });
 }

@@ -1,8 +1,7 @@
-"""BTR polygon tessellation with batched Rust computation and a float32 fallback."""
+"""BTR polygon tessellation in float32, without Blender mesh access."""
 import numpy as np
 from mathutils import Vector
 from .batch_arrays import Floats, FloatVector, Integers, integer_list
-from .analysis_engine import current_engine, using_native
 from .batch_tessellation import polygon
 
 
@@ -22,11 +21,6 @@ def triangles(positions: Floats, offsets: Integers, corners: Integers
     positions = np.ascontiguousarray(positions, dtype=np.float32)
     offsets = np.ascontiguousarray(offsets, dtype=np.int32)
     corners = np.ascontiguousarray(corners, dtype=np.int32)
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        rows_buffer, owners_buffer = engine.tessellate(positions, offsets, corners)
-        return np.frombuffer(rows_buffer, dtype=np.int32).reshape(-1, 3), np.frombuffer(
-            owners_buffer, dtype=np.int32)
     sizes = np.diff(offsets)
     output_offsets = np.zeros(len(offsets), dtype=np.int32)
     output_offsets[1:] = np.cumsum(sizes-2, dtype=np.int32)

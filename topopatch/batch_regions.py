@@ -2,9 +2,7 @@
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
-from functools import cached_property
 import numpy as np
-from .geometry_core import remaining_seconds, native_call
 from .batch_data import Flags, MeshData, integer_list
 from .geometry import check_deadline
 from .analysis_engine import NativePolygonInput
@@ -23,25 +21,23 @@ def edges_close_selection(data: MeshData) -> bool:
 
 @dataclass(frozen=True)
 class PolygonOutline:
+    """A Polygon's routed outline, retained across Adjust Last Operation. The Rust helper
+    keeps the sides and faces of one it routed in `native`; Python Code Only keeps them here."""
     corners: tuple[int, ...]
     axes: tuple[int, ...]
     _sides: tuple[tuple[int, ...], ...] | None
     _faces: frozenset[int] | None
     native: NativePolygonInput | None = field(default=None,compare=False,repr=False)
 
-    @cached_property
+    @property
     def sides(self) -> tuple[tuple[int, ...], ...]:
-        if self._sides is not None:
-            return self._sides
-        assert self.native is not None
-        return tuple(tuple(side) for side in self.native.sides())
+        assert self._sides is not None
+        return self._sides
 
-    @cached_property
+    @property
     def faces(self) -> frozenset[int]:
-        if self._faces is not None:
-            return self._faces
-        assert self.native is not None
-        return frozenset(self.native.faces())
+        assert self._faces is not None
+        return self._faces
 
 
 @dataclass
@@ -51,7 +47,8 @@ class Selection:
     polygon: PolygonOutline | None = None
     bands_ready: bool = False
     bands: tuple[Band, ...] | None = None
-    regions: dict[tuple[bool, bool], tuple[Region, ...]] = field(default_factory=dict)
+    band_detail: str = ''
+    regions: dict[tuple[bool, bool, bool], tuple[Region, ...]] = field(default_factory=dict)
 
 
 def selected_edges(data: MeshData) -> set[int]:
@@ -238,11 +235,6 @@ def enclosed_sides(data: MeshData, edge: int, barriers: set[int], deadline: floa
 def smallest_enclosure(data: MeshData, edge: int, barriers: set[int], deadline: float | None
                        ) -> tuple[set[int], set[int]] | None:
     """Bound the competing side once a valid enclosure wins; keep face-index ties exact."""
-    with native_call('finding the enclosed interior'):
-        context = data.native_regions(deadline)
-        if context is not None:
-            result = context.smallest(edge,barriers,remaining_seconds(deadline))
-            return None if result is None else (set(result[0]),set(result[1]))
     data.index_neighbors()
     source = data.source
     seeds = [f for f in integer_list(data.edge_faces.at(edge))

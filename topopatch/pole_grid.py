@@ -2,17 +2,16 @@
 
 Three square-grid quadrants share their axes and origin. Walking their regular
 vertices with the boundary's prescribed quarter turns finds possible pole positions
-without consulting any old interior. The planar embedding is only a fitting seed.
+without consulting any old interior. Sector and row indices identify shared vertices.
 """
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from math import cos, sin, tau
-from .adaptive_topology import Quad, UV
+from .adaptive_topology import Quad
 
 
 @dataclass(frozen=True)
 class PoleGrid:
-    points: tuple[UV, ...]  # Boundary first, in the caller's order.
+    count: int
     faces: tuple[Quad, ...]
 
 
@@ -22,17 +21,14 @@ def infer(counts: list[int], check: Callable[[], None]) -> Iterator[PoleGrid]:
         return
     radius = len(counts)//2
     indices: dict[tuple[int, int, int], int] = {}
-    points: list[UV] = []
     sectors: list[int] = []
 
     def vertex(sector: int, x: int, y: int) -> int:
         key = ((0, 0, 0) if x == y == 0 else ((sector+1) % 3, y, 0) if x == 0
                else (sector, x, y))
         if key not in indices:
-            indices[key] = len(points)
+            indices[key] = len(indices)
             sectors.append(key[0])
-            points.append((x*cos(sector*tau/3) + y*cos((sector+1)*tau/3),
-                           x*sin(sector*tau/3) + y*sin((sector+1)*tau/3)))
         return indices[key]
 
     faces: list[Quad] = []
@@ -112,4 +108,4 @@ def infer(counts: list[int], check: Callable[[], None]) -> Iterator[PoleGrid]:
             mapping = {v: i for i, v in enumerate(vertices)}
             quads = tuple((mapping[a], mapping[b], mapping[c], mapping[d])
                           for a, b, c, d in (faces[i] for i in sorted(interior)))
-            yield PoleGrid(tuple(points[v] for v in vertices), quads)
+            yield PoleGrid(len(vertices), quads)

@@ -110,7 +110,6 @@ fn constructed_sources(
 struct Source {
     context: Option<usize>,
     spacing: usize,
-    phase: usize,
     examined: usize,
     status: &'static str,
     exhausted: bool,
@@ -119,23 +118,37 @@ struct Source {
 
 type Delivery = (usize, usize, Expanded, bool);
 type GoalScored = (usize, usize, Expanded, crate::flow::LayoutAssessment, usize);
-type Summary = (usize, usize, &'static str, usize, Vec<f64>);
 
-pub(crate) type CoarseChoice = (Expanded, crate::flow::LayoutAssessment, usize, usize, bool);
+/// One coarse level's result: the selected fill and its level.
+pub(crate) type LevelOutcome = PyResult<Option<(crate::full_search::Selected, usize)>>;
 
+/// The boundary, ranking context and symmetry every coarse queue of one search reads.
+pub(crate) struct Shared {
+    boundary: Arc<Vec<Point>>,
+    normal: Point,
+    outside: Arc<crate::flow::OutsideContext>,
+    masks: Vec<u8>,
+    tolerance: f64,
+}
+
+/// Jobs that fit the coarse levels from `start` down to two, coarsest first, for the
+/// caller to run together with the full-resolution search.
+///
+/// Auto runs levels with the same coarse rim in one job, coarsest first: a finer one runs
+/// only when the coarser one's outcome depended on its spacing, since otherwise it would
+/// repeat it exactly. A manual level also builds its layouts constructively, together
+/// with the ordinary queue, which is preferred.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn choose_levels(
+pub(crate) fn level_jobs<'a>(
     py: Python<'_>,
     boundary: &crate::search_boundary::SearchBoundary,
     normal: Point,
     masks: Vec<u8>,
     start: usize,
     automatic: bool,
-    chart: Option<&crate::surface_coordinates::Chart>,
-    strength: f32,
-    goal: Option<&crate::goal_projection::GoalProjection>,
+    goal: Option<&'a crate::goal_projection::GoalProjection>,
     budget: &crate::budget::Budget,
-) -> PyResult<Option<CoarseChoice>> {
+) -> PyResult<Vec<crate::budget::Job<'a, LevelOutcome>>> {
     let count = boundary.ring.len();
     let mut context = CoarseQueue::from_shared(
         py,
@@ -149,121 +162,132 @@ pub(crate) fn choose_levels(
         false,
         None,
     )?;
-    let mut best: Option<CoarseChoice> = None;
-    let mut failed = BTreeSet::new();
-    let result = (|| -> PyResult<()> {
-        for level in (2..=start.min(count.div_ceil(4).max(2))).rev() {
-            let refinement;
-            let budget = if let Some(choice) = &best {
-                refinement = crate::budget::refined_budget(budget.clone(), choice.1.1.1);
-                &refinement
-            } else {
-                budget
-            };
-            budget.check()?;
-            let limit = best.as_ref().map(|_| if level == 2 { 4 } else { 1024 });
-            let key = (coarse_count(count, level), level.min(4), limit);
-            if automatic && failed.contains(&key) {
-                continue;
-            }
-            let context = &context;
-            // One level's queue: ordinary, or constructive. The choice and whether the
-            // queue's outcome is independent of coarse spacing.
-            let evaluate = |py: Python<'_>, constructed: bool, budget: &crate::budget::Budget| {
-                let mut queue = if constructed {
-                    context.for_constructive(py, level, budget.remaining())?
-                } else {
-                    context.for_levels(py, vec![level], budget.remaining(), false, limit)?
-                };
-                let choice = (|| -> PyResult<_> {
-                    if let Some(chart) = chart {
-                        queue.set_mapping(chart.clone(), strength)?;
-                    }
-                    let result = if let Some(goal) = goal {
-                        queue.take_goal_scored(py, goal)?
-                    } else {
-                        queue.take_scored(py)?.map(|(s, l, c, r)| (s, l, c, r, 0))
-                    };
-                    Ok(result
-                        .map(|(_, level, patch, rank, missed)| (patch, rank, level, missed, false)))
-                })();
-                queue.close(py);
-                choice.map(|choice| (choice, queue.spacing_independent()))
-            };
-            // Manual coarseness also builds the level constructively; both queues run
-            // together with the whole deadline and the ordinary one is preferred.
-            let results = if automatic {
-                vec![evaluate(py, false, budget)]
-            } else {
-                let jobs: Vec<crate::budget::Job<'_, _>> = vec![
-                    Box::new(|budget| Python::attach(|py| evaluate(py, false, budget))),
-                    Box::new(|budget| Python::attach(|py| evaluate(py, true, budget))),
-                ];
-                crate::budget::together(py, budget, jobs, |result| {
-                    matches!(result, Ok((Some(_), _)))
-                })
-            };
-            let mut deferred = None;
-            for result in results {
-                let (choice, independent) = match result {
-                    Ok((choice, independent)) => (Ok(choice), independent),
-                    Err(e) => (Err(e), false),
-                };
-                match choice {
-                    Ok(Some(candidate)) => {
-                        let improves = best.as_ref().is_none_or(|old| {
-                            candidate
-                                .3
-                                .cmp(&old.3)
-                                .then_with(|| {
-                                    crate::preview_plan::compare(
-                                        crate::preview_plan::layout_rank(candidate.1),
-                                        crate::preview_plan::layout_rank(old.1),
-                                    )
-                                })
-                                .is_lt()
-                        });
-                        if improves && (automatic || best.is_none()) {
-                            best = Some(candidate);
-                        }
-                    }
-                    Ok(None) if automatic && independent => {
-                        failed.insert(key);
-                    }
-                    Ok(None) => (),
-                    Err(e)
-                        if !automatic
-                            && e.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) =>
-                    {
-                        deferred = Some(e);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if !automatic && let Some(choice) = &mut best {
-                choice.4 |= deferred.is_some();
-                return Ok(());
-            }
-            if let Some(e) = deferred {
-                return Err(e);
-            }
-        }
-        Ok(())
-    })();
+    let shared = context.shared();
     context.close(py);
-    if let Err(e) = result {
-        if let Some(candidate) = best.as_mut()
-            && e.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py)
+    let shared = Arc::new(shared?);
+    let mut groups: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+    for level in (2..=start.min(count.div_ceil(4).max(2))).rev() {
+        let key = (coarse_count(count, level), level.min(4));
+        match groups
+            .iter_mut()
+            .find(|(other, _)| automatic && *other == key)
         {
-            candidate.4 = true;
-        } else {
-            return Err(e);
+            Some((_, levels)) => levels.push(level),
+            None => groups.push((key, vec![level])),
         }
     }
-    Ok(best)
+    // One level's queue, ordinary or constructive: its choice and whether the queue's
+    // outcome is independent of coarse spacing.
+    let evaluate = move |py: Python<'_>,
+                         shared: &Shared,
+                         level: usize,
+                         constructed: bool,
+                         budget: &crate::budget::Budget| {
+        let mut queue = if constructed {
+            CoarseQueue::constructive(py, shared, level, budget.remaining())?
+        } else {
+            CoarseQueue::ordinary(py, shared, vec![level], budget.remaining(), false, None)?
+        };
+        let choice = (|| -> PyResult<_> {
+            let result = if let Some(goal) = goal {
+                queue.take_goal_scored(py, goal)?
+            } else {
+                queue.take_scored(py)?.map(|(s, l, c, r)| (s, l, c, r, 0))
+            };
+            Ok(result.map(|(_, level, patch, rank, missed)| {
+                ((patch, rank, "coarse fill", false, missed), level)
+            }))
+        })();
+        queue.close(py);
+        choice.map(|choice| (choice, queue.spacing_independent()))
+    };
+    let jobs = groups
+        .into_iter()
+        .map(|(_, levels)| {
+            let shared = shared.clone();
+            Box::new(move |budget: &crate::budget::Budget| -> LevelOutcome {
+                Python::attach(|py| {
+                    if automatic {
+                        let mut best: Option<(crate::full_search::Selected, usize)> = None;
+                        for level in levels {
+                            let (choice, independent) =
+                                evaluate(py, &shared, level, false, budget)?;
+                            // Levels run coarsest first; ties go to the finer one.
+                            if let Some(choice) = choice
+                                && best
+                                    .as_ref()
+                                    .is_none_or(|old| wins(&choice.0, &old.0, true))
+                            {
+                                best = Some(choice);
+                            }
+                            if independent {
+                                break;
+                            }
+                        }
+                        return Ok(best);
+                    }
+                    let level = levels[0];
+                    let jobs: Vec<crate::budget::Job<'_, _>> = vec![
+                        Box::new(|budget| {
+                            Python::attach(|py| evaluate(py, &shared, level, false, budget))
+                        }),
+                        Box::new(|budget| {
+                            Python::attach(|py| evaluate(py, &shared, level, true, budget))
+                        }),
+                    ];
+                    let first = crate::budget::current_refinement().1;
+                    let results = crate::budget::compete(py, budget, jobs, |result| {
+                        matches!(result, Ok((Some(_), _)))
+                    });
+                    let mut timeout = None;
+                    let mut chosen: Option<(crate::full_search::Selected, usize)> = None;
+                    for result in results {
+                        match result {
+                            Ok((Some(choice), _))
+                                if chosen
+                                    .as_ref()
+                                    .is_none_or(|old| !first && wins(&choice.0, &old.0, false)) =>
+                            {
+                                chosen = Some(choice)
+                            }
+                            Ok(_) => (),
+                            Err(e) if e.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) => {
+                                timeout = Some(e);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    match (chosen, timeout) {
+                        (Some(mut choice), timeout) => {
+                            choice.0.3 |= timeout.is_some() && budget.expired();
+                            Ok(Some(choice))
+                        }
+                        (None, Some(e)) => Err(e),
+                        (None, None) => Ok(None),
+                    }
+                })
+            }) as crate::budget::Job<'a, LevelOutcome>
+        })
+        .collect();
+    Ok(jobs)
 }
 
-#[pyclass]
+/// Whether `a`, found after `b`, replaces it: it fits the goal with fewer missed points,
+/// or as many and a better layout rank, or ties when `ties` is set.
+pub(crate) fn wins(
+    a: &crate::full_search::Selected,
+    b: &crate::full_search::Selected,
+    ties: bool,
+) -> bool {
+    let order = a.4.cmp(&b.4).then_with(|| {
+        crate::preview_plan::compare(
+            crate::preview_plan::layout_rank(a.1),
+            crate::preview_plan::layout_rank(b.1),
+        )
+    });
+    order.is_lt() || ties && order.is_eq()
+}
+
 pub(crate) struct CoarseQueue {
     queue: LayoutQueue,
     full: usize,
@@ -278,7 +302,6 @@ pub(crate) struct CoarseQueue {
     closed: bool,
     masks: Vec<u8>,
     tolerance: f64,
-    mapping: Option<(crate::surface_coordinates::Chart, f32)>,
 }
 
 impl CoarseQueue {
@@ -389,7 +412,6 @@ impl CoarseQueue {
                 sources.push(Source {
                     context,
                     spacing,
-                    phase,
                     examined: 0,
                     status: if symmetric {
                         "pending"
@@ -415,7 +437,116 @@ impl CoarseQueue {
             closed: false,
             masks,
             tolerance,
-            mapping: None,
+        })
+    }
+
+    fn shared(&self) -> PyResult<Shared> {
+        let (boundary, normal, outside) = self.queue.shared_context(self.full)?;
+        Ok(Shared {
+            boundary,
+            normal,
+            outside,
+            masks: self.masks.clone(),
+            tolerance: self.tolerance,
+        })
+    }
+
+    /// A queue sampling the coarse rims of `levels`.
+    fn ordinary(
+        py: Python<'_>,
+        shared: &Shared,
+        levels: Vec<usize>,
+        seconds: Option<f64>,
+        regular_only: bool,
+        spec_limit: Option<usize>,
+    ) -> PyResult<Self> {
+        let mut queue = LayoutQueue::new(
+            seconds,
+            64,
+            true,
+            true,
+            shared.masks.clone(),
+            shared.tolerance,
+        )?;
+        let full = queue.add_shared_context(
+            shared.boundary.clone(),
+            shared.normal,
+            shared.outside.clone(),
+        );
+        Self::from_queue(
+            py,
+            queue,
+            full,
+            levels,
+            shared.masks.clone(),
+            shared.tolerance,
+            regular_only,
+            spec_limit,
+        )
+    }
+
+    /// A queue of the layouts constructed for one coarse spacing.
+    fn constructive(
+        py: Python<'_>,
+        shared: &Shared,
+        spacing: usize,
+        seconds: Option<f64>,
+    ) -> PyResult<Self> {
+        let mut queue = LayoutQueue::new(
+            seconds,
+            64,
+            true,
+            true,
+            shared.masks.clone(),
+            shared.tolerance,
+        )?;
+        let full = queue.add_shared_context(
+            shared.boundary.clone(),
+            shared.normal,
+            shared.outside.clone(),
+        );
+        let end = crate::budget::deadline(
+            Instant::now(),
+            queue.remaining(),
+            "Invalid constructive deadline",
+        )?;
+        let plans = py.detach(|| {
+            constructed_sources(
+                &shared.boundary,
+                spacing,
+                &shared.masks,
+                shared.tolerance,
+                end,
+            )
+        })?;
+        let mut sources = Vec::new();
+        for (starts, spec) in plans {
+            queue.check()?;
+            let context = queue.add_constructed_context(full, starts, spacing, spec)?;
+            sources.push(Source {
+                context: Some(context),
+                spacing,
+                examined: 0,
+                status: "pending",
+                exhausted: false,
+                rank: Vec::new(),
+            });
+        }
+        let order = (0..sources.len()).collect();
+        Ok(Self {
+            queue,
+            full,
+            sources,
+            order,
+            pending: BTreeMap::new(),
+            ready: BTreeMap::new(),
+            finished: BTreeSet::new(),
+            window: 8,
+            completed: 0,
+            delivered: None,
+            closed: false,
+            masks: shared.masks.clone(),
+            tolerance: shared.tolerance,
         })
     }
 
@@ -483,166 +614,20 @@ impl CoarseQueue {
         self.sources[source].status = "fine_fit_queued";
         Ok(())
     }
-}
-
-#[pymethods]
-impl CoarseQueue {
-    #[new]
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(boundary, normal, outside, levels, masks=Vec::new(), tolerance=1e-5,
-                       seconds=None, regular_only=false, spec_limit=None))]
-    fn new(
-        py: Python<'_>,
-        boundary: Vec<Point>,
-        normal: Point,
-        outside: crate::flow::OutsideInput,
-        levels: Vec<usize>,
-        masks: Vec<u8>,
-        tolerance: f64,
-        seconds: Option<f64>,
-        regular_only: bool,
-        spec_limit: Option<usize>,
-    ) -> PyResult<Self> {
-        if boundary.len() < 4
-            || !boundary.len().is_multiple_of(2)
-            || levels.iter().any(|&level| level < 2)
-        {
-            return Err(PyValueError::new_err(
-                "Invalid coarse search levels/boundary",
-            ));
-        }
-        let mut queue = LayoutQueue::new(seconds, 64, true, true, masks.clone(), tolerance)?;
-        let full = queue.add_context(boundary.clone(), normal)?;
-        queue.set_ranking(py, full, outside)?;
-        Self::from_queue(
-            py,
-            queue,
-            full,
-            levels,
-            masks,
-            tolerance,
-            regular_only,
-            spec_limit,
-        )
-    }
-
-    fn for_levels(
-        &self,
-        py: Python<'_>,
-        levels: Vec<usize>,
-        seconds: Option<f64>,
-        regular_only: bool,
-        spec_limit: Option<usize>,
-    ) -> PyResult<Self> {
-        let (boundary, normal, outside) = self.queue.shared_context(self.full)?;
-        let mut queue =
-            LayoutQueue::new(seconds, 64, true, true, self.masks.clone(), self.tolerance)?;
-        let full = queue.add_shared_context(boundary, normal, outside);
-        Self::from_queue(
-            py,
-            queue,
-            full,
-            levels,
-            self.masks.clone(),
-            self.tolerance,
-            regular_only,
-            spec_limit,
-        )
-    }
-
-    fn for_constructive(
-        &self,
-        py: Python<'_>,
-        spacing: usize,
-        seconds: Option<f64>,
-    ) -> PyResult<Self> {
-        let (boundary, normal, outside) = self.queue.shared_context(self.full)?;
-        let mut queue =
-            LayoutQueue::new(seconds, 64, true, true, self.masks.clone(), self.tolerance)?;
-        let full = queue.add_shared_context(boundary.clone(), normal, outside);
-        let end = crate::budget::deadline(
-            Instant::now(),
-            queue.remaining(),
-            "Invalid constructive deadline",
-        )?;
-        let plans = py
-            .detach(|| constructed_sources(&boundary, spacing, &self.masks, self.tolerance, end))?;
-        let mut sources = Vec::new();
-        for (phase, (starts, spec)) in plans.into_iter().enumerate() {
-            queue.check()?;
-            let context = queue.add_constructed_context(full, starts, spacing, spec)?;
-            sources.push(Source {
-                context: Some(context),
-                spacing,
-                phase,
-                examined: 0,
-                status: "pending",
-                exhausted: false,
-                rank: Vec::new(),
-            });
-        }
-        let order = (0..sources.len()).collect();
-        Ok(Self {
-            queue,
-            full,
-            sources,
-            order,
-            pending: BTreeMap::new(),
-            ready: BTreeMap::new(),
-            finished: BTreeSet::new(),
-            window: 8,
-            completed: 0,
-            delivered: None,
-            closed: false,
-            masks: self.masks.clone(),
-            tolerance: self.tolerance,
-            mapping: None,
-        })
-    }
-
-    fn set_mapping(
-        &mut self,
-        chart: crate::surface_coordinates::Chart,
-        strength: f32,
-    ) -> PyResult<()> {
-        let (ring, _, _) = self.queue.shared_context(self.full)?;
-        if !strength.is_finite() || strength < 0. || !chart.matches_boundary(&ring) {
-            return Err(Error::Invalid("Invalid coarse source mapping").into());
-        }
-        self.mapping = Some((chart, strength));
-        Ok(())
-    }
 
     fn take_scored(
         &mut self,
         py: Python<'_>,
     ) -> PyResult<Option<(usize, usize, Expanded, crate::flow::LayoutAssessment)>> {
-        loop {
-            let Some((source, spacing, candidate, _)) = self.take_ready(py)? else {
-                return Ok(None);
-            };
-            let mapped = if let Some((chart, strength)) = &self.mapping {
-                py.detach(|| {
-                    chart.project_checked(
-                        &candidate.input.1,
-                        &candidate.input.2,
-                        *strength,
-                        &crate::budget::Budget::start(self.queue.remaining()),
-                    )
-                })?
-                .map(|(points, faces)| Expanded::mapped(candidate.input.0, points, faces))
-            } else {
-                Some(candidate.clone())
-            };
-            let Some(mapped) = mapped else {
-                self.reject(&candidate)?;
-                continue;
-            };
-            let rank = self.queue.rank(py, &mapped)?;
-            return Ok(Some((source, spacing, candidate, rank)));
-        }
+        let Some((source, spacing, candidate, _)) = self.take_ready(py)? else {
+            return Ok(None);
+        };
+        let rank = self.queue.rank(py, &candidate)?;
+        Ok(Some((source, spacing, candidate, rank)))
     }
+}
 
+impl CoarseQueue {
     fn take_goal_scored(
         &mut self,
         py: Python<'_>,
@@ -677,7 +662,9 @@ impl CoarseQueue {
             ));
         }
         loop {
-            self.admit()?;
+            // Admission generates and screens layouts: it needs no Python, and the
+            // coarse workers beside this queue do.
+            py.detach(|| self.admit())?;
             if self.pending.is_empty() {
                 return Ok(None);
             }
@@ -772,79 +759,15 @@ impl CoarseQueue {
         Ok(())
     }
 
-    fn accept(&mut self, index: usize, rank: Vec<f64>, finish_level: bool) -> PyResult<()> {
-        if self.closed {
-            return Err(PyValueError::new_err("Closed coarse queue"));
-        }
-        if self
-            .delivered
-            .as_ref()
-            .is_none_or(|(source, _, _)| *source != index)
-        {
-            return Err(PyValueError::new_err(
-                "Acceptance does not match delivered candidate",
-            ));
-        }
-        self.delivered = None;
-        self.sources[index].status = "valid";
-        self.sources[index].rank = rank;
-        if finish_level {
-            self.finished.insert(self.sources[index].spacing);
-        }
-        Ok(())
-    }
-
-    fn rank(
-        &self,
-        py: Python<'_>,
-        candidate: &Expanded,
-    ) -> PyResult<crate::flow::LayoutAssessment> {
-        self.queue.rank(py, candidate)
-    }
-    fn summary(&self) -> Vec<Summary> {
-        self.sources
-            .iter()
-            .map(|s| (s.spacing, s.phase, s.status, s.examined, s.rank.clone()))
-            .collect()
-    }
     fn close(&mut self, py: Python<'_>) {
         self.closed = true;
         self.queue.close(py);
         self.ready.clear();
     }
-    #[getter]
     fn spacing_independent(&self) -> bool {
         self.queue.coarse_spacing_independent()
     }
-    #[getter]
-    fn completed(&self) -> usize {
-        self.completed
-    }
-    #[getter]
-    fn capacity(&self) -> usize {
-        64
-    }
-    #[getter]
-    fn workers_used(&self) -> usize {
-        self.queue.stats().0
-    }
-    #[getter]
-    fn generated(&self) -> usize {
-        self.queue.stats().1
-    }
-    #[getter]
-    fn fitted(&self) -> usize {
-        self.queue.stats().2
-    }
-    #[getter]
-    fn active_jobs(&self) -> usize {
-        self.queue.stats().3
-    }
 }
-
-#[cfg(test)]
-#[path = "../../tests/coarse_queue.rs"]
-mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/constructive_coarse.rs"]

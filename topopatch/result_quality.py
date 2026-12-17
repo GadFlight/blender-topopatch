@@ -4,6 +4,7 @@ from math import isfinite
 from types import MappingProxyType
 import numpy as np
 from mathutils import Vector
+from . import fill_score
 from .batch_trials import Layout
 from . import adaptive_grid as grid
 from . import batch_region_input as region_input
@@ -14,9 +15,6 @@ from .batch_data import MeshData, integer_list
 from .batch_regions import Selection
 from . import adaptive_topology as topology
 from .quad_search import Shape, shape, layout_rank
-from .analysis_engine import current_engine, using_native
-from . import batch_boundary as boundary
-from . import geometry
 from .publication import Publication
 
 
@@ -33,15 +31,29 @@ class ResultQuality:
     worst_winding: float
     path_cost: float
 
+    shape_cost: float | None = None
     grid_cost: float | None = None
+    surface_cost: float = 0.
 
     def rank(self) -> tuple[float, ...]:
+        base,*tail=self.base_rank()
+        return (base+self.surface_cost,*tail)
+
+    def base_rank(self) -> tuple[float, ...]:
         if self.grid_cost is not None:
             return (self.grid_cost,)
+        if self.shape_cost is not None:
+            return (fill_score.cost(self.path_cost,self.considered,self.exits,self.poles,self.shape_cost),)
         return layout_rank(Shape(self.mean_cell, self.worst_cell, 0.),
                            topology.FlowScore(self.considered, self.exits, self.worst_bend,
                                               self.mean_bend, self.mean_winding,
                                               self.worst_winding, self.poles, self.path_cost))
+
+    def rows(self) -> tuple[float,float,int,int,int,float,float,float,float,float,float]:
+        """The measured fields in the Rust helper's order (`QualityRows`)."""
+        return (self.worst_cell, self.worst_bend, self.considered, self.exits, self.poles,
+                self.mean_cell, self.mean_bend, self.mean_winding, self.worst_winding,
+                self.path_cost,self.shape_cost or 0.)
 
     def improves(self, previous: 'ResultQuality') -> bool:
         """Require a meaningful balanced gain rather than dominance in every metric."""
@@ -57,9 +69,6 @@ def measure_plan(data: MeshData, positions: Floats, faces: tuple[int, ...]) -> R
     chosen = set(faces)
     if not chosen or any(not 0 <= row < len(source.face_offsets)-1 for row in chosen):
         raise ValueError('No valid completed patch is available for quality comparison')
-    native = native_quality(data,positions,sorted(chosen))
-    if native is not None:
-        return native
     data.index()
     patch_vertices = {v for face in chosen for v in integer_list(data.corners(face))}
     nearby_faces = sorted(
@@ -75,6 +84,9 @@ def measure_plan(data: MeshData, positions: Floats, faces: tuple[int, ...]) -> R
     flags = {name: frozen(values[vertices if name.endswith('_vert') else nearby_edges
                                  if name.endswith('_edge') else nearby_faces])
              for name, values in source.flags.items()}
+    # A mirrored patch can have no selected source edges. Resolve the entire scored set.
+    patch_edges = {e for f in chosen for e in integer_list(data.face_edges(f))}
+    flags['.select_edge'] = frozen(np.array([e in patch_edges for e in nearby_edges], dtype=np.bool_))
     flags['.select_poly'] = frozen(np.array([f in chosen for f in nearby_faces], dtype=np.bool_))
     snapshot = mesh_snapshot.Snapshot(source.source_uid, frozen(positions[vertices]),
         frozen(np.array(
@@ -88,27 +100,35 @@ def measure_plan(data: MeshData, positions: Floats, faces: tuple[int, ...]) -> R
     return measure_data(MeshData(snapshot))
 
 
-def native_quality(data: MeshData, positions: Floats, faces: list[int]) -> ResultQuality | None:
-    """Score retained components; complex local source domains remain entirely native."""
-    engine = current_engine() if using_native() else None
-    if engine is None or not faces:
-        return None
-    if positions.shape != data.source.positions.shape:
-        raise ValueError('Planned quality coordinates do not match the source topology')
-    if (positions is not data.source.positions
-            and not np.array_equal(positions,data.source.positions)):
-        data = data.positioned(positions)
-    with geometry.native_call('measuring the completed result', refusal=boundary.native_refusal):
-        context = data.native_regions()
-        assert context is not None
-        return ResultQuality(*context.quality(faces,None))
+def band_exterior(data: MeshData, rims: tuple[tuple[int,...],...], faces: set[int],
+                  deadline: float | None) -> topology.Outside:
+    """Gather ports across the retained borders of a candidate band."""
+    ring = tuple(v for rim in rims for v in rim)
+    indices = {v:i for i,v in enumerate(ring)}
+    removed = {e for f in faces for e in integer_list(data.face_edges(f))
+               if all(other in faces for other in integer_list(data.edge_faces.at(e)))}
+    graph = adaptive_input.Graph.from_data(data, ring, deadline).prepared(len(ring), set(faces),
+                                                                      removed, set(), {})
+    # A band has independent cyclic borders. Concatenating them into one ring
+    # invents two edges and misclassifies real seam-adjacent exterior ports.
+    barriers = {frozenset((indices[a], indices[b])) for rim in rims
+                for a, b in zip(rim, rim[1:]+rim[:1])}
+    count = len(ring)
+    def local(v: int) -> int:
+        return v if v < count else count-v-1
+    edge_keys = {frozenset(edge): key for edge, key in zip(
+        graph.edges, graph.edge_keys, strict=True)}
+    starts = [(v, other, edge_keys[frozenset((v, other))]) for v in range(count)
+              for other in graph.disk[v] if frozenset((v, other)) not in barriers]
+    starts.sort(key=lambda row: (row[0], row[2]))
+    return topology.Outside(
+        {local(v): point for v, point in enumerate(graph.points) if v >= count},
+        tuple(tuple(local(v) for v in face) for face in graph.faces
+              if any(v < count for v in face)),
+        tuple(topology.Port(local(v), local(other)) for v, other, _ in starts))
 
 
 def measure_data(data: MeshData) -> ResultQuality:
-    native = native_quality(data, data.source.positions,
-                            mesh_snapshot.selected_rows(data.source,'poly'))
-    if native is not None:
-        return native
     data.index()
     cells: list[float] = []
     bends: list[float] = []
@@ -117,11 +137,13 @@ def measure_data(data: MeshData) -> ResultQuality:
     mean_bends: list[float] = []
     mean_windings: list[float] = []
     path_costs: list[tuple[int, float]] = []
-    considered = exits = poles = 0
+    shape_cost = 0.
+    considered = exits = poles = triangles = 0
     selection = Selection(data)
     bands = region_input.bands(selection, None)
     regions = (tuple((tuple(v for rim in rings for v in rim), faces) for rings, faces in bands)
-               if bands is not None else region_input.regions(selection, None, allow_holes=True))
+                if bands is not None else region_input.regions(selection,None,allow_holes=True,
+                                                                allow_hidden_border=True,expand=False))
     for component, (ring, faces) in enumerate(regions):
         vertices = [*ring,
                     *sorted( {v for f in faces for v in integer_list(data.corners(f))} -set(ring))]
@@ -131,35 +153,20 @@ def measure_data(data: MeshData) -> ResultQuality:
             positions.item(v, 0), positions.item(v, 1),
             positions.item(v, 2)) for v in vertices), tuple(
                 tuple( indices[v] for v in integer_list(data.corners(f))) for f in sorted(faces)))
-        removed = {e for f in faces for e in integer_list(data.face_edges(f))
-                   if all(other in faces for other in integer_list(data.edge_faces.at(e)))}
-        graph = adaptive_input.Graph.from_data(data, ring, None).prepared(len(ring), set(faces),
-                                                                          removed, set(), {})
         if bands is None:
+            removed = {e for f in faces for e in integer_list(data.face_edges(f))
+                       if all(other in faces for other in integer_list(data.edge_faces.at(e)))}
+            graph = adaptive_input.Graph.from_data(data, ring, None).prepared(len(ring), set(faces),
+                                                                              removed, set(), {})
             outside = graph.boundary(tuple(range(len(ring))), None).outside
         else:
-            # A band has independent cyclic borders. Concatenating them into one ring
-            # invents two edges and misclassifies real seam-adjacent exterior ports.
-            rims = bands[component][0]
-            barriers = {frozenset((indices[a], indices[b])) for rim in rims
-                        for a, b in zip(rim, rim[1:]+rim[:1])}
-            count = len(ring)
-            def local(v: int) -> int:
-                return v if v < count else count-v-1
-            edge_keys = {frozenset(edge): key for edge, key in zip(
-                graph.edges, graph.edge_keys, strict=True)}
-            starts = [(v, other, edge_keys[frozenset((v, other))]) for v in range(count)
-                      for other in graph.disk[v] if frozenset((v, other)) not in barriers]
-            starts.sort(key=lambda row: (row[0], row[2]))
-            outside = topology.Outside(
-                {local(v): point for v, point in enumerate(graph.points) if v >= count},
-                tuple(tuple(local(v) for v in face) for face in graph.faces
-                      if any(v < count for v in face)),
-                tuple(topology.Port(local(v), local(other)) for v, other, _ in starts))
+            outside = band_exterior(data,bands[component][0],set(faces),None)
         if all(len(face) == 4 for face in candidate.faces):
             flow, _, corners = grid.guided_scores([candidate], outside, None)[0]
         else:
             flow, corners = topology.evaluate(candidate, outside), shape(candidate)
+        shape_cost += flow.cells if flow.cells is not None else fill_score.cells(candidate.points,candidate.faces)
+        triangles += sum(len(f)==3 for f in candidate.faces)
         cells.append(corners.worst)
         bends.append(flow.worst_bend)
         windings.append(flow.worst_winding)
@@ -175,7 +182,8 @@ def measure_data(data: MeshData) -> ResultQuality:
     return ResultQuality(max(cells), max(bends), considered, exits, poles,
                          sum(mean_cells)/len(mean_cells), sum(mean_bends)/len(mean_bends),
                          sum(mean_windings)/len(mean_windings), max(windings),
-                         sum(count*cost for count, cost in path_costs)/max(1, considered))
+                         sum(count*cost for count, cost in path_costs)/max(1, considered),
+                         shape_cost/len(cells)+fill_score.Goal().penalty(triangles))
 
 
 def grid_quality(quality: ResultQuality, data: MeshData, positions: Floats,
@@ -215,9 +223,6 @@ def _grid_quality(quality: ResultQuality, data: MeshData, positions: Floats,
     components = [(ring, faces) for ring, faces in components if faces]
     if not components:
         raise ValueError('No completed Grid patch is available for quality comparison')
-    native = data.native_regions() if positions is data.source.positions else None
-    if native is not None:
-        return replace(quality, grid_cost=native.grid_quality(components)+quality.path_cost)
     scores: list[float] = []
     for ring, chosen in components:
         vertices = [*ring, *sorted({v for face in chosen

@@ -3,7 +3,52 @@ use super::{Problem, RegionContext};
 use crate::{budget::Budget, errors::Error};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub(crate) type Image = (Vec<usize>, Vec<usize>, u8, bool);
-pub(super) const COPIES: &str = "Select one patch at a time. Additional selected patches must be matching copies under the enabled mesh symmetry axes.";
+
+fn missing_mirror_detail(
+    ctx: &RegionContext,
+    row: usize,
+    axis: usize,
+    budget: &Budget,
+) -> Option<String> {
+    let mut target = ctx.point(row).map(f64::from);
+    target[axis] = -target[axis];
+    let tolerance = crate::reflection::MIRROR_DISTANCE;
+    let (mut nearest, mut distance, mut close) = (0, f64::INFINITY, 0);
+    for other in 0..ctx.flags.hidden_vertices.len() {
+        if other % 1024 == 0 && budget.expired() {
+            return None;
+        }
+        let delta = crate::vector::sub(ctx.point(other).map(f64::from), target);
+        let squared = crate::vector::dot(delta, delta);
+        if squared < distance {
+            nearest = other;
+            distance = squared;
+        }
+        close += usize::from(squared <= tolerance * tolerance);
+    }
+    let hidden = if ctx.flags.hidden_vertices[nearest] != 0 {
+        " (hidden)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "For unmatched vertex {row}, the nearest vertex to its reflected position is {nearest}{hidden}, {:.6e} mesh units away. There are {close} candidates within the geometric comparison distance of {tolerance:.6e} mesh units.",
+        distance.sqrt()
+    ))
+}
+pub(super) fn separate_patches(regions: &[(Vec<usize>, Vec<usize>)]) -> Problem {
+    let mut counts: Vec<_> = regions.iter().map(|(_, faces)| faces.len()).collect();
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    let sizes = counts
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Problem::SeparatePatches(format!(
+        "Select one patch at a time. The selection contains {} separate patches ({sizes} faces). Select Largest Patch keeps the largest connected selection.",
+        counts.len()
+    ))
+}
 
 pub(crate) fn rim_targets(
     ctx: &RegionContext,
@@ -86,11 +131,6 @@ fn cycle_key(vertices: &[usize]) -> Vec<usize> {
     forward.min(reverse)
 }
 
-#[pyo3::pyfunction]
-pub(crate) fn face_cycle_keys(cycles: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
-    cycles.iter().map(|cycle| cycle_key(cycle)).collect()
-}
-
 /// The unique face with the mapped cycle. Duplicate cycles are ambiguous.
 pub(super) fn matching_face(ctx: &RegionContext, vertices: &[usize]) -> Option<usize> {
     let first = *vertices.first()?;
@@ -157,13 +197,20 @@ fn resolve_regions(
             budget.check()?;
             let missing: Vec<_> = previous.iter().copied().filter(|&v| map[v] < 0).collect();
             if !missing.is_empty() {
-                return Err(Problem::vertices(
-                    if replacement {
-                        "The mirror map has no match for a border vertex."
-                    } else {
-                        "The patch has a vertex without a mirrored counterpart."
-                    },
-                    missing,
+                let detail = missing_mirror_detail(ctx, missing[0], *axis, budget);
+                let axis = ["X", "Y", "Z"][*axis];
+                let location = if replacement { "patch border" } else { "patch" };
+                let subject = if missing.len() == 1 {
+                    "One vertex has".to_string()
+                } else {
+                    format!("{} vertices have", missing.len())
+                };
+                return Err(Problem::Refused(
+                    format!(
+                        "{subject} no {axis}-axis mirror match on the {location}. Show Problem Vertices marks the affected selection. Enable Ignore Symmetry to use only the selected patch."
+                    ),
+                    Some(missing),
+                    detail,
                 ));
             }
             masks.insert(
@@ -175,13 +222,17 @@ fn resolve_regions(
     for (&mask, image) in &masks {
         for (axis, map) in maps {
             budget.check()?;
-            if image
+            if let Some((&v, _)) = image
                 .iter()
                 .zip(&masks[&(mask ^ (1 << axis))])
-                .any(|(&v, &other)| map[v] != other as i32)
+                .find(|&(&v, &other)| map[v] != other as i32)
             {
-                return Err(Problem::Symmetry(
-                    "The enabled symmetry axes give conflicting vertex matches.",
+                let name = ["X", "Y", "Z"][*axis];
+                return Err(Problem::SymmetryEvidence(
+                    format!(
+                        "The enabled mirror axes disagree on the {name}-axis match for vertex {v}. Show Problem Vertices marks it."
+                    ),
+                    vec![v],
                 ));
             }
         }
@@ -205,27 +256,45 @@ fn resolve_regions(
         }
         for &face in faces.iter().filter(|_| !replacement) {
             budget.check()?;
-            let vertices: Vec<_> = ctx
+            let mut vertices: Vec<_> = ctx
                 .corners(face)
                 .iter()
                 .map(|&v| mapping[&(v as usize)])
                 .collect();
-            let face = matching_face(ctx, &vertices).ok_or(Problem::Symmetry(
-                "A mirrored patch does not have matching face connectivity.",
-            ))?;
+            let Some(face) = matching_face(ctx, &vertices) else {
+                vertices.sort_unstable();
+                vertices.dedup();
+                return Err(Problem::SymmetryEvidence(
+                    "The reflected corners do not identify a single matching face. Show Problem Vertices marks those corners.".into(),
+                    vertices,
+                ));
+            };
             copied.insert(face);
         }
         let mut barriers = BTreeSet::new();
         for i in 0..rim.len() {
             budget.check()?;
             let (a, b) = (rim[i], rim[(i + 1) % rim.len()]);
-            if let Some(&edge) = ctx.mesh.vertex_edge_rows(a).iter().find(|&&e| {
-                ctx.ends(e as usize).contains(&b) && ctx.flags.hidden_edges[e as usize] == 0
-            }) {
-                barriers.insert(edge as usize);
+            let mut matches = ctx
+                .mesh
+                .vertex_edge_rows(a)
+                .iter()
+                .copied()
+                .map(|e| e as usize)
+                .filter(|&e| ctx.ends(e).contains(&b))
+                .peekable();
+            let exists = matches.peek().is_some();
+            if let Some(edge) = matches.find(|&e| ctx.flags.hidden_edges[e] == 0) {
+                barriers.insert(edge);
             } else {
-                return Err(Problem::Symmetry(
-                    "A mirrored boundary is missing a visible edge.",
+                let message = if exists {
+                    "An edge on the mirrored border is hidden. Reveal it with Alt+H."
+                } else {
+                    "Two consecutive vertices on the mirrored border have no edge between them."
+                };
+                return Err(Problem::SymmetryEvidence(
+                    format!("{message} Show Problem Vertices marks the two vertices."),
+                    vec![a.min(b), a.max(b)],
                 ));
             }
         }
@@ -328,8 +397,18 @@ fn resolve_regions(
             }
         } else {
             if !occupied.is_disjoint(&copied) {
-                return Err(Problem::Symmetry(
-                    "The selected patch overlaps its mirror but their boundaries differ. Select a boundary that mirrors onto itself, or one side of a disjoint mirrored pair.",
+                let (other_rim, other_faces) = resolved
+                    .iter()
+                    .find(|(_, other)| !other.is_disjoint(&copied))
+                    .expect("occupied faces belong to a resolved image");
+                let shared = other_faces.intersection(&copied).count();
+                let a = other_faces.len() - shared;
+                let b = copied.len() - shared;
+                return Err(Problem::SymmetryEvidence(
+                    format!(
+                        "The selected patch overlaps its mirror but their boundaries differ. They share {shared} faces, with {a} and {b} faces outside the overlap. Show Problem Vertices selects the differing border vertices. Select a patch that mirrors onto itself or enable Ignore Symmetry."
+                    ),
+                    key.symmetric_difference(other_rim).copied().collect(),
                 ));
             }
             occupied.extend(&copied);
@@ -342,7 +421,7 @@ fn resolve_regions(
     if regions.iter().any(|(r, f)| {
         resolved.get(&r.iter().copied().collect()) != Some(&f.iter().copied().collect())
     }) {
-        return Err(Problem::Symmetry(COPIES));
+        return Err(separate_patches(&regions));
     }
     Ok(result)
 }

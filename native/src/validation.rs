@@ -2,7 +2,6 @@
 use crate::budget::Budget;
 use crate::vector::{cross, dot, mathutils_dot, mathutils_normalized, orient, sub};
 use crate::{Point, Point64, errors::Error};
-use pyo3::prelude::*;
 use rayon::prelude::*;
 
 pub(crate) type QuadChecks = Option<(bool, Vec<(usize, f64)>)>;
@@ -155,24 +154,6 @@ pub(crate) fn canonical_indexed(
     Ok(true)
 }
 
-#[pyfunction]
-pub(crate) fn quad_checks(
-    py: Python<'_>,
-    points: Vec<Point>,
-    faces: Vec<Vec<usize>>,
-    normal: Point,
-    seconds: Option<f64>,
-) -> PyResult<QuadChecks> {
-    if faces.iter().flatten().any(|&i| i >= points.len())
-        || seconds.is_some_and(|s| !s.is_finite() || s < 0.)
-    {
-        return Err(Error::Invalid("Invalid quad validation input").into());
-    }
-    let budget = Budget::start(seconds);
-    py.detach(|| quad_checks_owned(&points, &faces, normal, &|| budget.check()))
-        .map_err(Into::into)
-}
-
 fn newell(points: &[Point], start_last: bool) -> Point {
     let mut normal = [0.; 3];
     let count = points.len();
@@ -303,6 +284,80 @@ pub(crate) fn crossed(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> boo
         || on_segment(c, d, b)
 }
 
+/// `PolygonCheck::failure`'s reason for a face squeezed below 2% of its original area.
+pub(crate) const SQUEEZED_FACE: &str =
+    "The proposed face would have less than 2% of its original area when viewed head-on.";
+
+/// Why `proposed` damages a face of `original_area` along `normal`, as Python Code Only
+/// words it (`geometry.polygon_failure`), including the remaining percentage of a
+/// squeezed face; `None` when the face is valid.
+pub(crate) fn face_damage(
+    proposed: &[Point],
+    normal: Point,
+    original_area: f64,
+    check: &dyn Fn() -> Result<(), Error>,
+) -> Result<Option<String>, Error> {
+    let Some(reason) = PolygonCheck::default().failure(proposed, normal, original_area, check)?
+    else {
+        return Ok(None);
+    };
+    if reason != SQUEEZED_FACE {
+        return Ok(Some(reason.to_owned()));
+    }
+    let origin = proposed[0];
+    let normal = normal.map(f64::from);
+    let area = (0..proposed.len())
+        .map(|i| {
+            let (a, b) = (
+                sub(proposed[i], origin).map(f64::from),
+                sub(proposed[(i + 1) % proposed.len()], origin).map(f64::from),
+            );
+            normal[0] * (a[1] * b[2] - a[2] * b[1])
+                + normal[1] * (a[2] * b[0] - a[0] * b[2])
+                + normal[2] * (a[0] * b[1] - a[1] * b[0])
+        })
+        .sum::<f64>()
+        / 2.;
+    Ok(Some(format!(
+        "The proposed face would have {}% of its original area when viewed head-on. The minimum is 2%.",
+        general(100. * area / original_area)
+    )))
+}
+
+/// `value` to three significant digits, as Python's `format(value, '.3g')` writes it.
+pub(crate) fn general(value: f64) -> String {
+    general_digits(value, 3)
+}
+
+/// `value` as Python's `format(value, f'.{digits}g')` writes it.
+pub(crate) fn general_digits(value: f64, digits: usize) -> String {
+    let digits = digits.max(1);
+    if value == 0. || !value.is_finite() {
+        return format!("{value}");
+    }
+    let scientific = format!("{value:.*e}", digits - 1);
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("scientific notation has an exponent");
+    let exponent: i32 = exponent.parse().expect("an integer exponent");
+    let trim = |text: &str| -> String {
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            text.to_owned()
+        }
+    };
+    if (-4..digits as i32).contains(&exponent) {
+        trim(&format!(
+            "{value:.*}",
+            (digits as i32 - 1 - exponent) as usize
+        ))
+    } else {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        format!("{}e{sign}{:02}", trim(mantissa), exponent.abs())
+    }
+}
+
 pub(crate) fn canonical_polygon(
     points: &[Point],
     normal: Point,
@@ -391,7 +446,7 @@ impl PolygonCheck {
                 }
                 if crossed(a, b, c, d) {
                     return Ok(Some(
-                        "Edges of a face cross or touch when viewed along that face's reference direction.",
+                        "Two edges of the same face cross or touch when viewed head-on.",
                     ));
                 }
             }
@@ -415,7 +470,7 @@ impl PolygonCheck {
         } else if area >= original_area * 0.02 {
             None
         } else {
-            Some("The current layout would squeeze a face almost flat.")
+            Some(SQUEEZED_FACE)
         })
     }
 
@@ -506,83 +561,11 @@ pub(crate) fn trial_checks_owned(
     Ok(Some(true))
 }
 
-#[pyfunction]
-pub(crate) fn trial_checks(
-    py: Python<'_>,
-    points: Vec<Point>,
-    faces: Vec<Vec<usize>>,
-    normal: Point,
-    seconds: Option<f64>,
-) -> PyResult<Option<bool>> {
-    if faces
-        .iter()
-        .any(|f| f.len() < 3 || f.iter().any(|&i| i >= points.len()))
-        || !crate::budget::valid_seconds(seconds)
-    {
-        return Err(Error::Invalid("Invalid trial validation input").into());
-    }
-    let budget = Budget::start(seconds);
-    py.detach(|| trial_checks_owned(&points, &faces, normal, &|| budget.check()))
-        .map_err(Into::into)
-}
-
 #[cfg(test)]
 #[path = "../../tests/native_quad_validation.rs"]
 mod quad_tests;
 
-/// Apply the repair scheduler's canonical polygon predicate to the complete layout.
-#[pyfunction]
-pub(crate) fn repair_faces_valid(
-    py: Python<'_>,
-    layout: &Bound<'_, PyAny>,
-    normal: Point,
-    seconds: Option<f64>,
-) -> PyResult<bool> {
-    if !crate::budget::valid_seconds(seconds) {
-        return Err(Error::Invalid("Invalid repair validation budget").into());
-    }
-    let candidate = crate::work_queue::Expanded::from_python(layout)?;
-    let (_, points, faces) = candidate.input.as_ref();
-    if faces
-        .iter()
-        .any(|f| f.len() < 3 || f.iter().any(|&v| v >= points.len()))
-    {
-        return Err(Error::Invalid("Invalid repair face").into());
-    }
-    let budget = Budget::start(seconds);
-    py.detach(|| {
-        let areas = faces
-            .iter()
-            .map(|f| crate::simple_grid::area(points, f))
-            .collect::<Vec<_>>();
-        Ok::<_, Error>(
-            !faces.is_empty()
-                && canonical_indexed(points, faces, normal, &areas, &|| budget.check())?,
-        )
-    })
-    .map_err(Into::into)
-}
 type FaceCycles = (bool, Option<Vec<Vec<usize>>>);
-
-#[pyfunction]
-pub(crate) fn checked_faces(
-    py: Python<'_>,
-    points: Vec<Point>,
-    faces: Vec<Vec<usize>>,
-    normal: Option<Point>,
-    seconds: Option<f64>,
-) -> PyResult<FaceCycles> {
-    if faces
-        .iter()
-        .any(|f| f.len() < 3 || f.iter().any(|&i| i >= points.len()))
-        || !crate::budget::valid_seconds(seconds)
-    {
-        return Err(Error::Invalid("Invalid checked patch input").into());
-    }
-    let budget = Budget::start(seconds);
-    py.detach(|| checked_faces_owned(&points, faces, normal, &budget))
-        .map_err(Into::into)
-}
 
 pub(crate) fn checked_faces_owned(
     points: &[Point],
@@ -787,29 +770,35 @@ pub(crate) fn possible(
         Ok(true)
     }
 }
-#[pyfunction]
-pub(crate) fn candidate_possible(
-    py: Python<'_>,
-    points: Vec<Point>,
-    faces: Vec<Vec<usize>>,
-    normal: Point,
-    seconds: Option<f64>,
-) -> PyResult<bool> {
-    if faces
-        .iter()
-        .any(|f| f.len() < 3 || f.iter().any(|&i| i >= points.len()))
-        || seconds.is_some_and(|s| !s.is_finite() || s < 0.)
-    {
-        return Err(Error::Invalid("Invalid validation input").into());
-    }
-    // Unlike most entry points, any finite non-negative budget is accepted here.
-    let budget = Budget::start(seconds);
-    py.detach(move || possible(&points, &faces, normal, &|| budget.check(), true))
-        .map_err(Into::into)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn general_matches_python_three_digit_format() {
+        for (value, text) in [
+            (1.23456, "1.23"),
+            (1.5, "1.5"),
+            (0.0123456, "0.0123"),
+            (0.000123, "0.000123"),
+            (0.0000123, "1.23e-05"),
+            (99.96, "100"),
+            (1234., "1.23e+03"),
+            (-0.5, "-0.5"),
+            (0., "0"),
+        ] {
+            assert_eq!(general(value), text, "{value}");
+        }
+        for (value, digits, text) in [
+            (0.012345678, 4, "0.01235"),
+            (12345.6, 4, "1.235e+04"),
+            (1234.4, 4, "1234"),
+            (2.5, 2, "2.5"),
+            (99.6, 2, "1e+02"),
+            (0.25, 2, "0.25"),
+        ] {
+            assert_eq!(general_digits(value, digits), text, "{value} {digits}");
+        }
+    }
     #[test]
     fn valid_crossed_reversed_and_borderline() {
         let square = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];

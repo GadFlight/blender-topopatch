@@ -3,7 +3,6 @@ use crate::Point;
 use crate::errors::Error;
 use crate::layout::{Spec, Transition};
 use crate::vector::{mathutils_dot, mathutils_length, mathutils_normalized, sub};
-use pyo3::prelude::*;
 use std::collections::BTreeSet;
 
 pub(crate) type RankedPartition = (f64, usize, usize, usize);
@@ -17,27 +16,6 @@ pub(crate) fn regular_key(width: usize, height: usize, start: usize) -> [usize; 
     let mut corners = [0, width, width + height, 2 * width + height].map(|i| (start + i) % count);
     corners.sort_unstable();
     corners
-}
-
-#[pyfunction]
-pub(crate) fn boundary_partitions(
-    py: Python<'_>,
-    points: Vec<Point>,
-    valences: Vec<usize>,
-    reductions: Vec<usize>,
-    seconds: Option<f64>,
-) -> PyResult<Vec<Vec<RankedPartition>>> {
-    if !crate::budget::valid_seconds(seconds) {
-        return Err(Error::Invalid("Invalid partition deadline").into());
-    }
-    let budget = crate::budget::Budget::start(seconds);
-    py.detach(|| {
-        reductions
-            .iter()
-            .map(|&reduction| ranked(&points, &valences, reduction, &|| budget.check()))
-            .collect::<Result<Vec<_>, Error>>()
-    })
-    .map_err(PyErr::from)
 }
 
 pub(crate) fn ranked(

@@ -1,13 +1,11 @@
-"""Owned reflected replacement topology and removal plans, before native publication."""
+"""Owned reflected replacement topology and removal plans, before publication."""
 from collections.abc import Callable
 from dataclasses import dataclass
 from mathutils import Vector
-from .geometry_core import remaining_seconds
 from .attributes import Donor
 from .batch_data import MeshData, integer_list
 from .batch_region_input import Image
 from .patch_application import Region
-from .analysis_engine import using_native
 from . import batch_reflection as reflection
 from . import adaptive_input
 from . import adaptive_topology as topology
@@ -27,7 +25,7 @@ class Plan:
 
 
 def creation_order(layout: topology.Patch) -> topology.Patch:
-    """Match native clone creation: boundary, then first face-corner occurrence."""
+    """Match clone creation order: boundary, then first face-corner occurrence."""
     order = list(dict.fromkeys([*range(layout.boundary), *(v for f in layout.faces for v in f)]))
     rows = {v: i for i, v in enumerate(order)}
     return topology.Patch(layout.boundary, tuple(layout.points[v] for v in order),
@@ -38,25 +36,18 @@ def reflected(source: topology.Patch, target: adaptive_input.Graph,
               region: frozenset[int], mask: int, deadline: float | None) -> Plan:
     """The target's first boundary vertices correspond to source order, after reflection.
 
-    All IDs in the returned removals and donor set name the acquired native phase.
+    All IDs in the returned removals and donor set name the acquired source phase.
     Local topology indices are used only inside the immutable reflected layout.
     The caller must preserve that phase until installation; no BMesh is retained here.
     """
     geometry.check_deadline(deadline, 'planning mirrored patch topology')
     count = source.boundary
-    retained = target.native_clone(source,region,mask,symmetry.MIRROR_DISTANCE,deadline)
-    if retained is not None:
-        rows,owner=retained
-        vertices,edges,removed,donors,counts,winding = rows
-        return Plan(topology.Patch.from_owned(count,owner),
-                    tuple(vertices),tuple(edges),tuple(removed),frozenset(donors),
-                    tuple(counts),tuple(winding))
     reflected_points = [symmetry.reflected(Vector(point), mask) for point in source.points]
     points = tuple((p.x, p.y, p.z) for p in reflected_points)
     if any((Vector(a)-Vector(b)).length > symmetry.MIRROR_DISTANCE
            for a, b in zip(points[:count], target.points[:count], strict=True)):
-        raise symmetry.SymmetryError('Fixed mirrored boundaries do not agree in position. '
-            + 'Topology Mirror cannot move Topopatch\'s fixed boundary.')
+        raise symmetry.SymmetryError('The two patch borders occupy different positions when '
+            + 'reflected. Enable Ignore Symmetry to fill the selected side independently.')
     points = target.points[:count]+points[count:]
     faces = tuple((face[0], *face[:0:-1]) if mask.bit_count() % 2 else face
                   for face in source.faces)
@@ -121,20 +112,20 @@ def regions(data: MeshData, layout: topology.Patch, images: list[Image],
     initial = initial or {}
     records: list[tuple[Region, bool]] = []
     try:
-        source = layout if using_native() and layout.owner is not None else creation_order(layout)
+        source = creation_order(layout)
         canonical = frozenset(images[0].ring)
         completed = {canonical}
         for image in images[1:]:
             key = frozenset(image.ring)
             if key == canonical:
-                if using_native() and source.owner is not None:
-                    with geometry.native_call('matching reflected layout vertices',
-                            refusal=lambda error: symmetry.SymmetryMismatch(str(error))):
-                        source.owner.check_reflections((image.mask,),remaining_seconds(deadline))
-                else:
-                    _ = reflection.mapping([Vector(p) for p in source.points], source.faces, image.mask,
-                        symmetry.MIRROR_DISTANCE, lambda: geometry.check_deadline(deadline),
-                        symmetry.SymmetryMismatch)
+                points = [Vector(p) for p in source.points]
+                partners = reflection.disk_mapping(points,source.faces,source.boundary,image.mask,
+                    symmetry.MIRROR_DISTANCE,lambda: geometry.check_deadline(deadline),
+                    symmetry.SymmetryMismatch)
+                if any((symmetry.reflected(points[i],image.mask)-points[j]).length
+                       > symmetry.MIRROR_DISTANCE for i,j in partners.items()):
+                    raise symmetry.SymmetryMismatch(
+                        'Paired vertices in the finished fill disagree across the mirror plane.')
             elif key not in completed:
                 aligned = list(reversed(image.ring)) if image.mask.bit_count() % 2 else image.ring
                 coordinates = {v: (p.x, p.y, p.z) for v, p in initial.items()}

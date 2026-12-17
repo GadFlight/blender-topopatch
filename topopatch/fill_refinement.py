@@ -48,9 +48,3 @@ def scope(responsive: bool, *, first_valid: bool = False) -> Generator[None]:
         first_only.reset(first_token)
         if engine is not None:
             engine.set_fill_elapsed(None if previous is None else monotonic()-previous, first_only.get())
-
-
-@contextmanager
-def fresh_scope() -> Generator[None]:
-    with scope(started.get() is not None, first_valid=first_only.get()):
-        yield

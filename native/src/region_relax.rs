@@ -7,7 +7,7 @@ use crate::{
     source_constraints::{Maps, SourceConstraints},
 };
 use pyo3::prelude::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[cfg(test)]
 #[path = "../../tests/native_region_relax.rs"]
@@ -71,8 +71,11 @@ pub(crate) fn routed(
         return Err(Error::Invalid("Invalid face-stepped relaxation input").into());
     }
     let budget = Budget::start(seconds);
-    source.prepare(&budget)?;
-    let constraints = SourceConstraints::from_owned(source, maps, &budget)?;
+    // Concurrent searches may be waiting for Python: hold it only to build errors.
+    let constraints = py.detach(|| {
+        source.prepare(&budget)?;
+        SourceConstraints::from_owned(source, maps, &budget)
+    })?;
     let rings: BTreeSet<BTreeSet<_>> = regions
         .iter()
         .map(|(ring, _)| ring.iter().copied().collect())
@@ -80,11 +83,13 @@ pub(crate) fn routed(
     if rings.len() > 1
         && (!constrained || !constraints.related_rings(py, &rings, &regions[0].0, &budget)?)
     {
-        return Err(
-            Error::Solve("Select one connected patch, or mirrored copies of it.", 0).into(),
-        );
+        return Err(Error::Solve(
+            "Select one connected patch, or mirrored copies of it.",
+            crate::errors::reason::SEPARATE_PATCHES,
+        )
+        .into());
     }
-    let mut coordinates = HashMap::new();
+    let mut coordinates = BTreeMap::new();
     let mut result = Relaxed {
         coordinates: Vec::new(),
         missed: 0,
@@ -95,11 +100,13 @@ pub(crate) fn routed(
     for (number, (ring, faces)) in regions.into_iter().enumerate() {
         let finished = (|| {
             budget.check()?;
-            let vertices: BTreeSet<_> = faces
-                .iter()
-                .flat_map(|&f| source.corners(f))
-                .map(|&v| v as usize)
-                .collect();
+            let vertices: BTreeSet<_> = py.detach(|| {
+                faces
+                    .iter()
+                    .flat_map(|&f| source.corners(f))
+                    .map(|&v| v as usize)
+                    .collect()
+            });
             let masks = if constrained {
                 constraints.boundary_masks(py, ring.clone(), budget.remaining())?
             } else {
@@ -111,11 +118,15 @@ pub(crate) fn routed(
                     .into_iter()
                     .collect()
             } else {
-                let flags = source.eligibility(&budget)?;
-                vertices
-                    .into_iter()
-                    .filter(|&v| flags.geometry_hidden(v))
-                    .collect()
+                py.detach(|| {
+                    let flags = source.eligibility(&budget)?;
+                    Ok::<_, Error>(
+                        vertices
+                            .into_iter()
+                            .filter(|&v| flags.geometry_hidden(v))
+                            .collect(),
+                    )
+                })?
             };
             if !protected.is_empty() {
                 return Err(SolveError::new_err(crate::region_context::HIDDEN_CONTACT));
@@ -185,9 +196,9 @@ pub(crate) fn run(
         return Err(Error::Invalid("Invalid fixed-rim relaxation regions").into());
     }
     let budget = Budget::start(seconds);
-    let constraints = SourceConstraints::from_owned(source, maps, &budget)?;
+    let constraints = py.detach(|| SourceConstraints::from_owned(source, maps, &budget))?;
     let mut initial: HashMap<_, _> = initial.into_iter().collect();
-    let mut coordinates = HashMap::new();
+    let mut coordinates = BTreeMap::new();
     let mut result = Relaxed {
         coordinates: Vec::new(),
         missed: 0,
@@ -227,23 +238,31 @@ pub(crate) fn run(
                     budget.remaining(),
                 )?;
             }
-            source.prepare(&budget)?;
-            let vertices: BTreeSet<_> = faces
-                .iter()
-                .flat_map(|&f| source.corners(f))
-                .map(|&v| v as usize)
-                .collect();
+            let vertices: BTreeSet<_> = py.detach(|| {
+                source.prepare(&budget)?;
+                Ok::<_, Error>(
+                    faces
+                        .iter()
+                        .flat_map(|&f| source.corners(f))
+                        .map(|&v| v as usize)
+                        .collect(),
+                )
+            })?;
             let protected: HashSet<_> = if constrained {
                 constraints
                     .protected(py, vertices.into_iter().collect(), budget.remaining())?
                     .into_iter()
                     .collect()
             } else {
-                let flags = source.eligibility(&budget)?;
-                vertices
-                    .into_iter()
-                    .filter(|&v| flags.geometry_hidden(v))
-                    .collect()
+                py.detach(|| {
+                    let flags = source.eligibility(&budget)?;
+                    Ok::<_, Error>(
+                        vertices
+                            .into_iter()
+                            .filter(|&v| flags.geometry_hidden(v))
+                            .collect(),
+                    )
+                })?
             };
             if !protected.is_empty() {
                 return Err(SolveError::new_err(crate::region_context::HIDDEN_CONTACT));
@@ -259,7 +278,6 @@ pub(crate) fn run(
                     goal,
                     false,
                     None,
-                    false,
                     budget.remaining(),
                     &[],
                 )
@@ -268,8 +286,10 @@ pub(crate) fn run(
                 && goal == "ORIGINAL"
                 && surface.is_none_or(|s| s.full_reach())
             {
-                let moved: Vec<_> = initial.iter().map(|(&v, &p)| (v, p)).collect();
-                let context = source.with_mesh(&source.mesh.updated(&moved)?)?;
+                let context = py.detach(|| {
+                    let moved: Vec<_> = initial.iter().map(|(&v, &p)| (v, p)).collect();
+                    source.with_mesh(&source.mesh.updated(&moved)?)
+                })?;
                 crate::disk_input::smooth_region(
                     &context, py, &ring, &faces, &masks, &protected, &budget,
                 )?

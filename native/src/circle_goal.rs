@@ -35,7 +35,7 @@ pub(crate) fn prepare(
         || points.len() < 3
         || seed >= ctx.flags.hidden_vertices.len()
     {
-        return Err(Error::Invalid("Invalid retained Circle goal").into());
+        return Err(Error::Invalid("Invalid retained TopoCircle goal").into());
     }
     let normal = mathutils_normalized(cross(sub(points[1], points[0]), sub(points[2], points[1])));
     let center = crate::vector::mean(points.iter().copied());

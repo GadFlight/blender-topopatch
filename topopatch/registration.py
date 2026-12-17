@@ -2,7 +2,7 @@
 from typing import TYPE_CHECKING, Protocol, TypeIs, final
 import bpy
 from bpy.types import Context, KeyMap, KeyMapItem, Menu, OperatorProperties
-from . import (operation_ui, preferences, development, recovery, diagnostics, capture_storage,
+from . import (operation_ui, preferences, fill_score, development, recovery, diagnostics, capture_storage,
                mirror_selection, checkpoints, open_path, exact_circle, polygon_operator,
                patch_operator, outward_operator, patch_material)
 
@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     class SceneType(Protocol):
         topopatch_search_initialized: PropertyDeferred[bool]
         topopatch_search_seconds: PropertyDeferred[float]
+        topopatch_surface_fit_weight: PropertyDeferred[float]
 
     scene_type: type[SceneType]
 else:
@@ -64,6 +65,10 @@ def register() -> None:
     scene_type.topopatch_search_initialized = bpy.props.BoolProperty(default=False, options={'HIDDEN'})
     scene_type.topopatch_search_seconds = bpy.props.FloatProperty(
         name='Max Search Time (seconds)', default=preferences.DEFAULT_TIMEOUT, min=0.01)
+    scene_type.topopatch_surface_fit_weight = bpy.props.FloatProperty(
+        name='Default Surface Fit Weight', default=fill_score.DEFAULT_SURFACE_FIT_WEIGHT,
+        min=0., soft_max=20., precision=2,
+        description='Starting Surface Fit Weight for new fills in this scene')
     bpy.utils.register_class(preferences.PathPreferences)
     bpy.utils.register_class(open_path.SmoothPath)
     bpy.utils.register_class(mirror_selection.MirrorSelection)
@@ -133,5 +138,6 @@ def unregister() -> None:
     bpy.utils.unregister_class(preferences.PathPreferences)
     del scene_type.topopatch_search_initialized
     del scene_type.topopatch_search_seconds
+    del scene_type.topopatch_surface_fit_weight
     bpy.utils.unregister_class(exact_circle.ExactCircle)
     bpy.utils.unregister_class(polygon_operator.PolygonPatch)

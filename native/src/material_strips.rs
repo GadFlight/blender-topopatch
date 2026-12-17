@@ -230,16 +230,130 @@ fn join(
     (pts, fs, slots)
 }
 
-#[pyfunction]
-pub(crate) fn material_strips(
-    py: Python<'_>,
-    rim: usize,
-    source: Layout,
-    masks: Vec<u8>,
-    target: f64,
-    seconds: Option<f64>,
-) -> PyResult<(Vec<Layout>, bool)> {
-    admitted_strips(py, rim, source, masks, target, seconds, None)
+fn material_surface(
+    source: &Layout,
+    slot: i32,
+    budget: &Budget,
+) -> Result<TriangleDistance, Error> {
+    let mut tris = Vec::new();
+    for (face, _) in source.1.iter().zip(&source.2).filter(|(_, l)| **l == slot) {
+        let points: Vec<_> = face
+            .iter()
+            .map(|&v| source.0[v].map(|x| x as f32))
+            .collect();
+        tris.extend(
+            crate::tessellation::polyfill_checked(&points, &|| budget.check())?
+                .into_iter()
+                .map(|t| t.map(|i| points[i])),
+        );
+    }
+    TriangleDistance::new(tris, budget)
+}
+
+/// Three rows between a material interface and each outer arc. Each end
+/// turns two quads around the extra rim edge, leaving one three-way pole.
+fn paired_rows(
+    source: &Layout,
+    labels: &[i32],
+    seam: &[usize],
+    axis: Option<usize>,
+    forward: bool,
+    budget: &Budget,
+) -> Result<Option<Layout>, Error> {
+    let rim = labels.len();
+    if seam.len() < 5
+        || rim != 2 * (seam.len() + 1)
+        || seam[0] >= rim
+        || seam[0].abs_diff(*seam.last().unwrap()) != rim / 2
+    {
+        return Ok(None);
+    }
+    let width = seam.len() - 3;
+    let mut path = seam.to_vec();
+    let mut points = source.0[..rim].to_vec();
+    if let Some(k) = axis
+        && (!width.is_multiple_of(2) || points[path[0]][k] * points[path[width + 2]][k] >= 0.)
+    {
+        return Ok(None);
+    }
+    for v in &mut path[1..width + 2] {
+        points.push(source.0[*v]);
+        *v = points.len() - 1;
+    }
+    let mut cells = Vec::new();
+    let mut materials = Vec::new();
+    for _ in 0..2 {
+        let outer: Vec<_> = (0..width + 5).map(|i| (path[0] + i) % rim).collect();
+        let slot = labels[path[0]];
+        let tree = material_surface(source, slot, budget)?;
+        let start = points.len();
+        let mut rows = vec![outer[2..width + 3].to_vec()];
+        for depth in [1., 2.] {
+            rows.push((points.len()..points.len() + width + 1).collect());
+            for (&a, &b) in rows[0].iter().zip(&path[1..]) {
+                let p = interpolate(points[a], points[b], depth / 3.);
+                points.push(tree.nearest(p.map(|x| x as f32), budget)?.0.map(f64::from));
+            }
+        }
+        rows.push(path[1..width + 2].to_vec());
+        let first = cells.len();
+        for pair in rows.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            for i in 0..width {
+                cells.push(vec![a[i], a[i + 1], b[i + 1], b[i]]);
+            }
+        }
+        for (end, corner) in [(0, outer[1]), (width, outer[width + 3])] {
+            let (a, b, c, d) = (rows[0][end], rows[1][end], rows[2][end], rows[3][end]);
+            let tip = path[if end == 0 { 0 } else { width + 2 }];
+            for mut face in [vec![tip, corner, c, d], vec![corner, a, b, c]] {
+                if end != 0 {
+                    face.reverse();
+                }
+                cells.push(face);
+            }
+        }
+        materials.resize(cells.len(), slot);
+        let mut neighbors = vec![BTreeSet::new(); points.len() - start];
+        for face in &cells[first..] {
+            for (a, b) in crate::material_layout::edges(face) {
+                if a >= start {
+                    neighbors[a - start].insert(b);
+                }
+                if b >= start {
+                    neighbors[b - start].insert(a);
+                }
+            }
+        }
+        // Project each smoothing pass within this material, keeping the seam fixed.
+        for _ in 0..4 {
+            let mut next = Vec::with_capacity(neighbors.len());
+            for ns in &neighbors {
+                let sum = ns.iter().fold([0f32; 3], |sum, &i| {
+                    crate::vector::add(sum, points[i].map(|x| x as f32))
+                });
+                let p = crate::vector::scale(sum, 1. / ns.len() as f64);
+                next.push(tree.nearest(p, budget)?.0.map(f64::from));
+            }
+            points[start..].copy_from_slice(&next);
+        }
+        if let Some(k) = axis {
+            for row in &rows[1..3] {
+                for i in 0..=width / 2 {
+                    let mut p = points[row[i]];
+                    p[k] = if i == width / 2 { 0. } else { -p[k] };
+                    points[row[width - i]] = p;
+                }
+            }
+        }
+        path.reverse();
+    }
+    if !forward {
+        for f in &mut cells {
+            f.reverse();
+        }
+    }
+    Ok(Some((points, cells, materials)))
 }
 
 pub(crate) fn admitted_strips(
@@ -255,7 +369,7 @@ pub(crate) fn admitted_strips(
         let mut limited = false;
         let layouts = (|| -> Result<Vec<Layout>, Error> {
             let budget = Budget::start(seconds);
-            let (pts, faces, slots) = source;
+            let (pts, faces, slots) = &source;
             if rim < 3
                 || rim > pts.len()
                 || faces.len() != slots.len()
@@ -277,9 +391,26 @@ pub(crate) fn admitted_strips(
             if target > 6. * rim as f64 {
                 return Ok(vec![]);
             }
-            let Some((paths, labels)) = arcs(&pts, &faces, &slots, rim, &budget)? else {
+            let Some((paths, labels)) = arcs(pts, faces, slots, rim, &budget)? else {
                 return Ok(vec![]);
             };
+            let forward = faces.iter().any(|f| {
+                f.iter()
+                    .zip(f.iter().cycle().skip(1))
+                    .any(|(&u, &v)| u == 0 && v == 1)
+            });
+            if paths.len() == 1 {
+                return Ok(paired_rows(
+                    &source,
+                    &labels,
+                    paths.values().next().unwrap(),
+                    axis,
+                    forward,
+                    &budget,
+                )?
+                .into_iter()
+                .collect());
+            }
             if paths.len() != 2 {
                 return Ok(vec![]);
             }
@@ -314,7 +445,7 @@ pub(crate) fn admitted_strips(
             let path = |s: i32, row: &[usize]| {
                 let (a, b) = (row[0], *row.last().unwrap());
                 paths
-                    .get(&(s.min(center), s.max(center), a.min(b), a.max(b)))
+                    .get(&(s.min(center), s.max(center), a.min(b), a.max(b), 0))
                     .map(|ids| {
                         let mut p: Vec<_> = ids.iter().map(|&i| pts[i]).collect();
                         if a > b {
@@ -340,22 +471,8 @@ pub(crate) fn admitted_strips(
             }
             let mut trees = BTreeMap::new();
             for s in [cap, center, end] {
-                let mut tris = Vec::new();
-                for (f, _) in faces.iter().zip(&slots).filter(|(_, l)| **l == s) {
-                    let points: Vec<_> = f.iter().map(|&v| pts[v].map(|x| x as f32)).collect();
-                    tris.extend(
-                        crate::tessellation::polyfill_checked(&points, &|| budget.check())?
-                            .into_iter()
-                            .map(|t| t.map(|i| points[i])),
-                    );
-                }
-                trees.insert(s, TriangleDistance::new(tris, &budget)?);
+                trees.insert(s, material_surface(&source, s, &budget)?);
             }
-            let forward = faces.iter().any(|f| {
-                f.iter()
-                    .zip(f.iter().cycle().skip(1))
-                    .any(|(&u, &v)| u == 0 && v == 1)
-            });
             let top_pts: Vec<_> = upper.iter().map(|&i| pts[i]).collect();
             let bottom_pts: Vec<_> = lower.iter().map(|&i| pts[i]).collect();
             let mut first_rows = BTreeMap::new();

@@ -8,6 +8,7 @@ use crate::{
     region_context::{Problem, report},
     vector::{mathutils_length, python_sum, sub},
 };
+use pyo3::exceptions::PyTimeoutError;
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -35,14 +36,16 @@ impl PathFinished {
             return Err(Error::Invalid("Invalid Path publication budget").into());
         }
         let budget = Budget::start(seconds);
-        let constraints = crate::source_constraints::SourceConstraints::from_owned(
-            &self.source,
-            self.maps.clone(),
-            &budget,
-        )?;
+        let constraints = py.detach(|| {
+            crate::source_constraints::SourceConstraints::from_owned(
+                &self.source,
+                self.maps.clone(),
+                &budget,
+            )
+        })?;
         let positions =
             constraints.project(py, self.positions.clone(), false, true, budget.remaining())?;
-        let eligibility = self.source.eligibility(&budget)?;
+        let eligibility = py.detach(|| self.source.eligibility(&budget))?;
         let mut reflection = crate::source_reflection::SourceReflection::from_validated(
             self.maps.clone(),
             eligibility.hidden,
@@ -109,8 +112,11 @@ pub(crate) fn complete(
     }
     let budget = Budget::start(seconds);
     let source = &shape.source;
-    source.prepare(&budget)?;
-    let eligibility = source.eligibility(&budget)?;
+    // Concurrent searches may be waiting for Python: hold it only to build errors.
+    let eligibility = py.detach(|| {
+        source.prepare(&budget)?;
+        source.eligibility(&budget)
+    })?;
     let mut seen = HashSet::new();
     let mut targets: Vec<_> = shape
         .chain
@@ -129,76 +135,85 @@ pub(crate) fn complete(
             &budget,
         )?;
     }
-    let lookup: HashMap<_, _> = targets.iter().copied().collect();
-    let pinned: BTreeSet<_> = targets
-        .iter()
-        .flat_map(|&(v, _)| source.mesh.vertex_face_rows(v))
-        .map(|&f| f as usize)
-        .filter(|&f| {
-            source
+    let prepared = py.detach(|| -> PyResult<_> {
+        let lookup: HashMap<_, _> = targets.iter().copied().collect();
+        let pinned: BTreeSet<_> = targets
+            .iter()
+            .flat_map(|&(v, _)| source.mesh.vertex_face_rows(v))
+            .map(|&f| f as usize)
+            .filter(|&f| {
+                source
+                    .corners(f)
+                    .iter()
+                    .all(|&v| lookup.contains_key(&(v as usize)))
+            })
+            .collect();
+        let mut problem = BTreeSet::new();
+        let mut scratch = crate::validation::PolygonCheck::default();
+        for &f in &pinned {
+            budget.check()?;
+            let original: Vec<_> = source
                 .corners(f)
                 .iter()
-                .all(|&v| lookup.contains_key(&(v as usize)))
-        })
-        .collect();
-    let mut problem = BTreeSet::new();
-    let mut scratch = crate::validation::PolygonCheck::default();
-    for &f in &pinned {
-        budget.check()?;
-        let original: Vec<_> = source
-            .corners(f)
-            .iter()
-            .map(|&v| source.point(v as usize))
-            .collect();
-        let proposed: Vec<_> = source
-            .corners(f)
-            .iter()
-            .map(|&v| lookup[&(v as usize)])
-            .collect();
-        if !crate::validation::canonical_polygon(
-            &proposed,
-            crate::validation::polygon_normal(&original),
-            crate::validation::mathutils_area(&original),
-            &mut scratch,
-            &|| budget.check(),
-        )? {
-            problem.extend(source.corners(f).iter().map(|&v| v as usize));
+                .map(|&v| source.point(v as usize))
+                .collect();
+            let proposed: Vec<_> = source
+                .corners(f)
+                .iter()
+                .map(|&v| lookup[&(v as usize)])
+                .collect();
+            if !crate::validation::canonical_polygon(
+                &proposed,
+                crate::validation::polygon_normal(&original),
+                crate::validation::mathutils_area(&original),
+                &mut scratch,
+                &|| budget.check(),
+            )? {
+                problem.extend(source.corners(f).iter().map(|&v| v as usize));
+            }
         }
-    }
-    if !problem.is_empty() {
-        return report(py,Err(Problem::PathFit("The chosen path moves every vertex of a face onto a line or an overlapping curve. That would destroy the face. Show Problem Vertices selects its corners; use Topopatch on this area when its faces need replacing.".into(),problem.into_iter().collect())));
-    }
-    let scale = python_sum(
-        shape
-            .original
-            .windows(2)
-            .map(|p| mathutils_length(sub(p[1], p[0]))),
-    );
-    let goal_length = python_sum(
-        shape
-            .goals
-            .windows(2)
-            .map(|p| mathutils_length(sub(p[1], p[0]))),
-    );
-    let initial = shape
-        .chain
-        .iter()
-        .map(|&v| {
-            let edges = source.mesh.vertex_edge_rows(v);
-            let length = python_sum(edges.iter().map(|&e| {
-                let [a, b] = source.ends(e as usize);
-                mathutils_length(sub(source.point(b), source.point(a)))
-            })) / edges.len() as f64;
-            mathutils_length(sub(lookup[&v], source.point(v))) / length.max(scale * 1e-7)
-        })
-        .fold(0f64, f64::max)
-        .ceil() as usize;
-    let limit = 3. * (goal_length / scale).max(1.);
-    let mut repair = RepairPlan::new(&source.mesh);
-    if !shape.maps.is_empty() {
-        repair.source_owned(shape.maps.clone(), &eligibility)?;
-    }
-    let mut diffusion = crate::diffusion::Diffusion::new(&source.mesh, scale * 1e-7)?;
+        if !problem.is_empty() {
+            return Ok(Err(problem));
+        }
+        let scale = python_sum(
+            shape
+                .original
+                .windows(2)
+                .map(|p| mathutils_length(sub(p[1], p[0]))),
+        );
+        let goal_length = python_sum(
+            shape
+                .goals
+                .windows(2)
+                .map(|p| mathutils_length(sub(p[1], p[0]))),
+        );
+        let initial = shape
+            .chain
+            .iter()
+            .map(|&v| {
+                let edges = source.mesh.vertex_edge_rows(v);
+                let length = python_sum(edges.iter().map(|&e| {
+                    let [a, b] = source.ends(e as usize);
+                    mathutils_length(sub(source.point(b), source.point(a)))
+                })) / edges.len() as f64;
+                mathutils_length(sub(lookup[&v], source.point(v))) / length.max(scale * 1e-7)
+            })
+            .fold(0f64, f64::max)
+            .ceil() as usize;
+        let limit = 3. * (goal_length / scale).max(1.);
+        let mut repair = RepairPlan::new(&source.mesh);
+        if !shape.maps.is_empty() {
+            repair.source_owned(shape.maps.clone(), &eligibility)?;
+        }
+        let diffusion = crate::diffusion::Diffusion::new(&source.mesh, scale * 1e-7)?;
+        Ok(Ok((lookup, pinned, initial, limit, repair, diffusion)))
+    })?;
+    let (lookup, pinned, initial, limit, mut repair, mut diffusion) = match prepared {
+        Ok(prepared) => prepared,
+        Err(problem) => {
+            return report(py,Err(Problem::PathFit("The chosen path moves every vertex of a face onto a line or an overlapping curve. That would destroy the face. Show Problem Vertices selects its corners; use Topopatch on this area when its faces need replacing.".into(),problem.into_iter().collect())));
+        }
+    };
     let frontier: BTreeSet<_> = shape.chain.iter().copied().collect();
     let (layers, worst, outcome, junctions) = repair.grow(
         py,
@@ -224,27 +239,32 @@ pub(crate) fn complete(
         return Err(error);
     }
     let mut positions = repair.geometry()?;
+    budget.check()?;
     let mut smoothing_folded = false;
     let mut smoothing_error = None;
     if surrounding > 0 {
         let smooth = (|| {
-            let current = source.with_mesh(&source.mesh.updated(&positions)?)?;
-            let flags = current.eligibility(&budget)?;
-            let (mut owner, rim, _, nearby, preserved) = report(
+            let (mut owner, rim, nearby, preserved) = report(
                 py,
-                crate::local_relaxation::border::from_ring(
-                    &current,
-                    &flags,
-                    frontier.clone(),
-                    HashSet::new(),
-                    surrounding + layers,
-                    false,
-                    shape.maps.clone(),
-                    None,
-                    None,
-                    BTreeSet::new(),
-                    &budget,
-                ),
+                py.detach(|| -> Result<_, Problem> {
+                    let current = source.with_mesh(&source.mesh.updated(&positions)?)?;
+                    let flags = current.eligibility(&budget)?;
+                    let (owner, rim, _, nearby, preserved) =
+                        crate::local_relaxation::border::from_ring(
+                            &current,
+                            &flags,
+                            frontier.clone(),
+                            HashSet::new(),
+                            surrounding + layers,
+                            false,
+                            shape.maps.clone(),
+                            None,
+                            None,
+                            BTreeSet::new(),
+                            &budget,
+                        )?;
+                    Ok((owner, rim, nearby, preserved))
+                }),
             )?;
             let tolerance = owner.source_tolerance(py, rim, budget.remaining())?;
             let (moved, failure) = owner.run_source(
@@ -258,35 +278,34 @@ pub(crate) fn complete(
             if let Some(failure) = failure {
                 return Err(crate::circle_finish::projection(py, failure));
             }
-            let mut smoothed = positions.clone();
-            crate::circle_finish::merge(&mut smoothed, moved);
-            smoothed.retain(|&(v, p)| source.point(v) != p || lookup.contains_key(&v));
-            Ok::<_, PyErr>(smoothed)
+            let smoothed = py.detach(|| {
+                let mut smoothed = positions.clone();
+                crate::circle_finish::merge(&mut smoothed, moved);
+                smoothed.retain(|&(v, p)| source.point(v) != p || lookup.contains_key(&v));
+                smoothed
+            });
+            let valid = crate::region::Region::source_valid(
+                py,
+                &source.mesh,
+                &smoothed,
+                &lookup.keys().copied().collect::<Vec<_>>(),
+                &budget,
+            )?;
+            Ok::<_, PyErr>(valid.then_some(smoothed))
         })();
         match smooth {
-            Ok(smoothed) => {
-                if crate::region::Region::source_valid(
-                    py,
-                    &source.mesh,
-                    &smoothed,
-                    &lookup.keys().copied().collect::<Vec<_>>(),
-                    &budget,
-                )? {
-                    positions = smoothed;
-                } else {
-                    smoothing_folded = true;
-                }
-            }
+            Ok(Some(smoothed)) => positions = smoothed,
+            Ok(None) => smoothing_folded = true,
             Err(error)
                 if error.is_instance_of::<SolveError>(py)
-                    || error.is_instance_of::<ReflectionError>(py) =>
+                    || error.is_instance_of::<ReflectionError>(py)
+                    || error.is_instance_of::<PyTimeoutError>(py) =>
             {
                 smoothing_error = Some(error);
             }
             Err(error) => return Err(error),
         }
     }
-    budget.check()?;
     Ok(PathFinished {
         source: source.shared(),
         maps: shape.maps.clone(),

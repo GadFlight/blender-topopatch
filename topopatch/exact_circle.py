@@ -10,10 +10,9 @@ from .batch_data import MeshData, Integers
 @final
 class ExactCircle(CircleOperation):
     bl_idname: ClassVar[str] = 'mesh.topopatch_exact_circle'
-    bl_label: ClassVar[str] = 'Circle Center / Area / Exact'
+    bl_label: ClassVar[str] = 'TopoCircle'
     bl_description: ClassVar[str | None] = (
-        'Prepare a circle preserving selected area and boundary vertices; Adaptive Fill then '
-        + 'runs Topopatch inside that boundary')
+        'Shape a patch boundary into a circle. Keep the existing connections or rebuild the interior')
     bl_options: ClassVar[set[RegistrationOption]] = {'REGISTER', 'UNDO'}
 
     def draw(self, context: Context) -> None:

@@ -10,6 +10,12 @@ use pyo3::{buffer::PyBuffer, prelude::*};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
+impl SurfaceProjector {
+    pub(crate) fn distance(&self) -> f64 {
+        f64::from(self.distance)
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/native_triangle_distance.rs"]
 mod distance_tests;
@@ -173,6 +179,18 @@ pub(crate) fn attribute_samples(
     .map_err(Into::into)
 }
 
+/// The nearest point, its triangle, the distance and every triangle as near.
+type Tied = (Point, [usize; 3], f64, Vec<[usize; 3]>);
+
+/// Relative distance within which nearest surface points tie (`NEAR_TIE` in Python).
+const NEAR_TIE: f64 = 1e-6;
+/// Tied points must be separate minima: no nearer point within this fraction of the
+/// distance (`NEAR_SEPARATION` in Python).
+const NEAR_SEPARATION: f64 = 1e-2;
+/// Coordinates of tied points within this fraction of the distance compare equal
+/// (`NEAR_NOISE` in Python).
+const NEAR_NOISE: f64 = 1e-4;
+
 impl TriangleDistance {
     pub(crate) fn new(triangles: Vec<[Point; 3]>, budget: &Budget) -> Result<Self, Error> {
         if triangles.is_empty()
@@ -239,7 +257,7 @@ impl TriangleDistance {
         direction: Point,
         reach: f32,
         budget: &Budget,
-        stack: &mut Vec<usize>,
+        stack: &mut Vec<(usize, f32)>,
     ) -> Result<Option<Point>, Error> {
         budget.check()?;
         Ok(self
@@ -247,14 +265,87 @@ impl TriangleDistance {
             .ray(&self.source, origin, direction, reach, budget, stack)?
             .map(|d| std::array::from_fn(|k| origin[k] + direction[k] * d)))
     }
+    /// The nearest surface point, its triangle and distance, or the largest separate point
+    /// as near.
+    ///
+    /// Below a curved or creased surface several separate points can be equally near, and
+    /// each spatial tree picks a different one. Candidates are the triangles' closest points
+    /// within `NEAR_TIE` of the nearest distance that are the nearest within
+    /// `NEAR_SEPARATION` of the distance around them; points beside one minimum are not
+    /// ties. Of those this takes the largest x, then y, then z, coordinates within
+    /// `NEAR_NOISE` of the distance counting as equal, as Python's `surface_nearest.nearest_point` does.
     pub(crate) fn nearest(
         &self,
         point: Point,
         budget: &Budget,
     ) -> Result<(Point, [usize; 3], f64), Error> {
+        self.nearest_tied(point, budget)
+            .map(|(hit, face, distance, _)| (hit, face, distance))
+    }
+    pub(crate) fn nearest_normal(&self, point: Point, budget: &Budget) -> Result<Point, Error> {
+        self.normal_and_gap(point, budget).map(|(normal, _)| normal)
+    }
+
+    pub(crate) fn normal_and_gap(
+        &self,
+        point: Point,
+        budget: &Budget,
+    ) -> Result<(Point, f64), Error> {
+        let (_, triangle, gap) = self.nearest(point, budget)?;
+        let [a, b, c] = triangle.map(|v| self.source.point(v));
+        Ok((
+            crate::vector::cross(crate::vector::sub(b, a), crate::vector::sub(c, a)),
+            gap,
+        ))
+    }
+
+    /// The nearest distance alone, which every tied point shares.
+    pub(crate) fn gap(&self, point: Point, budget: &Budget) -> Result<f64, Error> {
+        self.closest(point, budget, true)
+            .map(|(_, _, distance)| distance)
+    }
+    /// `nearest`, with every triangle whose closest point lies within `NEAR_TIE` of the
+    /// nearest distance (`surface_nearest.nearest_tied` in Python).
+    pub(crate) fn nearest_tied(&self, point: Point, budget: &Budget) -> Result<Tied, Error> {
         // Blender BVH compares squared distances in float32. Dome's distance-only
         // caller above retains its established mathutils accumulation contract.
-        self.closest(point, budget, true)
+        self.tied_with_margin(point, budget, 0.)
+    }
+
+    /// A nearly tangent smoothing step can land on the bisector of a crease.
+    /// One coordinate ulp can exceed the relative tolerance of its tiny gap.
+    pub(crate) fn project_step(&self, point: Point, budget: &Budget) -> Result<Point, Error> {
+        let margin = point.into_iter().map(f32::abs).fold(0., f32::max) * f32::EPSILON;
+        self.tied_with_margin(point, budget, f64::from(margin))
+            .map(|v| v.0)
+    }
+
+    fn tied_with_margin(&self, point: Point, budget: &Budget, margin: f64) -> Result<Tied, Error> {
+        let mut near = Vec::new();
+        let (mut hit, mut face, distance) =
+            self.closest_with(point, budget, true, Some(&mut near), margin)?;
+        // Mirror-image minima differ by rounding in the coordinates that should be equal.
+        let noise = distance * NEAR_NOISE;
+        let larger = |a: Point, b: Point| {
+            a.iter()
+                .zip(b)
+                .map(|(&x, y)| f64::from(x) - f64::from(y))
+                .find(|difference| difference.abs() > noise)
+                .is_some_and(|difference| difference > 0.)
+        };
+        let radius = distance * NEAR_SEPARATION;
+        for &(spot, gap, triangle) in &near {
+            if larger(spot, hit)
+                && !near
+                    .iter()
+                    .any(|&(other, closer, _)| closer < gap && length(sub(other, spot)) <= radius)
+            {
+                hit = spot;
+                face = triangle;
+            }
+        }
+        let tied = near.into_iter().map(|(_, _, triangle)| triangle).collect();
+        Ok((hit, face, distance, tied))
     }
     fn closest(
         &self,
@@ -262,7 +353,39 @@ impl TriangleDistance {
         budget: &Budget,
         rounded: bool,
     ) -> Result<(Point, [usize; 3], f64), Error> {
+        self.closest_with(point, budget, rounded, None, 0.)
+    }
+    /// `closest`, also gathering into `ties` every triangle's closest point within
+    /// `NEAR_TIE` of the nearest distance, with its squared distance, in the same walk:
+    /// it only stops pruning nodes that lie within that margin of the best so far.
+    fn closest_with(
+        &self,
+        point: Point,
+        budget: &Budget,
+        rounded: bool,
+        mut ties: Option<&mut Vec<(Point, f64, [usize; 3])>>,
+        margin: f64,
+    ) -> Result<(Point, [usize; 3], f64), Error> {
+        let slack = if ties.is_some() {
+            (1. + NEAR_TIE) * (1. + NEAR_TIE)
+        } else {
+            1.
+        };
+        thread_local! {
+            // Nodes still to visit, with the lower bound computed when they were pushed.
+            static STACK: std::cell::RefCell<Vec<(usize, f64)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let limit = |squared: f64| {
+            if margin == 0. {
+                squared * slack
+            } else {
+                let gap = squared.sqrt();
+                (gap + (gap * NEAR_TIE).max(margin.min(gap * 1e-3))).powi(2)
+            }
+        };
         let mut best = f64::INFINITY;
+        let mut threshold = f64::INFINITY;
         let mut hit = [0.; 3];
         let mut face = [0; 3];
         let mut best_leaf = 0;
@@ -277,44 +400,54 @@ impl TriangleDistance {
                 offsets.iter().map(|&v| f64::from(v).powi(2)).sum()
             }
         };
-        let mut stack = vec![0];
-        let mut visits = 0usize;
-        while let Some(index) = stack.pop() {
-            if visits.is_multiple_of(256) {
-                budget.check()?;
-            }
-            visits += 1;
-            let node = &self.tree.nodes[index];
-            let lower = lower_bound(index);
-            if lower > best {
-                continue;
-            }
-            if let Some((a, b)) = node.children {
-                // Visit the nearer child first; ties retain the previous right-first order.
-                stack.extend(if lower_bound(a) < lower_bound(b) {
-                    [b, a]
-                } else {
-                    [a, b]
-                });
-                continue;
-            }
-            for triangle in &self.tree.triangles[node.range.clone()] {
-                let nearest = closest_triangle(point, triangle.map(|v| self.source.point(v)));
-                let offset = sub(nearest, point);
-                let distance = if rounded {
-                    f64::from(crate::vector::dot(offset, offset))
-                } else {
-                    dot(offset, offset)
-                };
-                // Nodes are stored left-first. The former right-first walk preferred the
-                // higher leaf index on distance ties, then the first triangle in that leaf.
-                if distance < best || distance == best && best.is_finite() && index > best_leaf {
-                    best = distance;
-                    best_leaf = index;
-                    hit = nearest;
-                    face = *triangle;
+        STACK.with_borrow_mut(|stack| {
+            stack.clear();
+            stack.push((0, lower_bound(0)));
+            let mut visits = 0usize;
+            while let Some((index, lower)) = stack.pop() {
+                if visits.is_multiple_of(256) {
+                    budget.check()?;
+                }
+                visits += 1;
+                if lower > threshold {
+                    continue;
+                }
+                let node = &self.tree.nodes[index];
+                if let Some((a, b)) = node.children {
+                    // Visit the nearer child first; ties retain the previous right-first order.
+                    let (a, b) = ((a, lower_bound(a)), (b, lower_bound(b)));
+                    stack.extend(if a.1 < b.1 { [b, a] } else { [a, b] });
+                    continue;
+                }
+                for triangle in &self.tree.triangles[node.range.clone()] {
+                    let nearest = closest_triangle(point, triangle.map(|v| self.source.point(v)));
+                    let offset = sub(nearest, point);
+                    let distance = if rounded {
+                        f64::from(crate::vector::dot(offset, offset))
+                    } else {
+                        dot(offset, offset)
+                    };
+                    // Nodes are stored left-first. The former right-first walk preferred the
+                    // higher leaf index on distance ties, then the first triangle in that leaf.
+                    if let Some(ties) = ties.as_deref_mut()
+                        && distance <= threshold
+                    {
+                        ties.push((nearest, distance, *triangle));
+                    }
+                    if distance < best || distance == best && best.is_finite() && index > best_leaf
+                    {
+                        best = distance;
+                        threshold = limit(best);
+                        best_leaf = index;
+                        hit = nearest;
+                        face = *triangle;
+                    }
                 }
             }
+            Ok::<_, Error>(())
+        })?;
+        if let Some(ties) = ties {
+            ties.retain(|tie| tie.1 <= threshold);
         }
         Ok((
             hit,
@@ -450,42 +583,60 @@ impl Tree {
         direction: Point,
         reach: f32,
         budget: &Budget,
-        stack: &mut Vec<usize>,
+        stack: &mut Vec<(usize, f32)>,
     ) -> Result<Option<f32>, Error> {
         if self.nodes.is_empty() {
             return Ok(None);
         }
+        // Blender's BVH uses a finite inverse for parallel rays. Preserve its
+        // exact-boundary convention as well as its triangle intersection math.
+        let inverse: Point = std::array::from_fn(|k| {
+            if direction[k].abs() < f32::EPSILON {
+                f32::MAX
+            } else {
+                1. / direction[k]
+            }
+        });
+        // The slab interval's entry distance, or None when the ray misses the box
+        // whatever the best hit. A node is skipped when that entry lies beyond the best hit.
+        let entry = |row: usize| {
+            let node = &self.nodes[row];
+            let mut near = 0f32;
+            let mut far = f32::INFINITY;
+            for k in 0..3 {
+                let a = (node.min[k] - origin[k]) * inverse[k];
+                let b = (node.max[k] - origin[k]) * inverse[k];
+                near = near.max(a.min(b));
+                far = far.min(a.max(b));
+            }
+            (far >= near).then_some(near)
+        };
         stack.clear();
-        stack.push(0);
         let mut best = reach;
+        stack.extend(entry(0).map(|near| (0, near)));
         let mut found = false;
         let mut visits = 0;
-        while let Some(row) = stack.pop() {
+        while let Some((row, near)) = stack.pop() {
             visits += 1;
             if visits % 256 == 0 {
                 budget.check()?
             }
-            let node = &self.nodes[row];
-            let mut near = 0f32;
-            let mut far = best;
-            for k in 0..3 {
-                // Blender's BVH uses a finite inverse for parallel rays. Preserve its
-                // exact-boundary convention as well as its triangle intersection math.
-                let inverse = if direction[k].abs() < f32::EPSILON {
-                    f32::MAX
-                } else {
-                    1. / direction[k]
-                };
-                let a = (node.min[k] - origin[k]) * inverse;
-                let b = (node.max[k] - origin[k]) * inverse;
-                near = near.max(a.min(b));
-                far = far.min(a.max(b));
-            }
-            if far < near {
+            if best < near {
                 continue;
             }
+            let node = &self.nodes[row];
             if let Some((a, b)) = node.children {
-                stack.extend([b, a]);
+                // The nearer child is visited first, so the best hit shrinks sooner. The
+                // result is the least distance found, whatever the order.
+                let (a, b) = (
+                    entry(a).map(|near| (a, near)),
+                    entry(b).map(|near| (b, near)),
+                );
+                let (first, second) = match (a, b) {
+                    (Some(x), Some(y)) if y.1 < x.1 => (Some(y), Some(x)),
+                    pair => pair,
+                };
+                stack.extend(second.into_iter().chain(first));
                 continue;
             }
             for tri in &self.triangles[node.range.clone()] {
@@ -506,10 +657,18 @@ impl Tree {
         normal: Point,
         reach: f32,
         budget: &Budget,
-        stack: &mut Vec<usize>,
+        stack: &mut Vec<(usize, f32)>,
     ) -> Result<Option<Point>, Error> {
         let positive = self.ray(source, origin, normal, reach, budget, stack)?;
-        let negative = self.ray(source, origin, normal.map(|v| -v), reach, budget, stack)?;
+        // The negative hit is chosen only when strictly nearer than the positive one.
+        let negative = self.ray(
+            source,
+            origin,
+            normal.map(|v| -v),
+            positive.unwrap_or(reach),
+            budget,
+            stack,
+        )?;
         let offset = match (positive, negative) {
             (Some(a), Some(b)) => {
                 if a <= b {
@@ -555,9 +714,9 @@ fn ray_triangle(origin: Point, d: Point, tri: [Point; 3]) -> Option<f32> {
     }
     Some(t * (1. / det))
 }
-#[pyclass(frozen, from_py_object)]
 #[derive(Clone)]
 pub(crate) struct SurfaceProjector(Arc<ProjectorData>);
+type Projection = (Vec<Point>, usize, usize);
 impl std::ops::Deref for SurfaceProjector {
     type Target = ProjectorData;
     fn deref(&self) -> &Self::Target {
@@ -761,12 +920,22 @@ impl SurfaceProjector {
         strength: f32,
         budget: &Budget,
     ) -> Result<(Vec<Point>, usize, usize), Error> {
+        self.project_with_miss(points, strength, budget)
+            .map(|(projection, _)| projection)
+    }
+
+    pub(crate) fn project_with_miss(
+        &self,
+        points: &[Point],
+        strength: f32,
+        budget: &Budget,
+    ) -> Result<(Projection, Option<Point>), Error> {
         budget.check()?;
         if strength == 0. {
-            return Ok((points.to_vec(), 0, 0));
+            return Ok(((points.to_vec(), 0, 0), None));
         }
         if self.distance == 0. {
-            return Ok((points.to_vec(), points.len(), 0));
+            return Ok(((points.to_vec(), points.len(), 0), None));
         }
         let hits: Result<Vec<_>, Error> = points
             .par_iter()
@@ -818,161 +987,21 @@ impl SurfaceProjector {
                 .sum();
             outside = count?;
         }
-        let missed = hits.iter().filter(|hit| hit.is_none()).count();
-        Ok((
-            points
-                .iter()
-                .zip(hits)
-                .map(|(&p, hit)| {
-                    hit.map_or(p, |h| {
-                        std::array::from_fn(|i| p[i] + (h[i] - p[i]) * strength)
-                    })
-                })
-                .collect(),
-            missed,
-            outside,
-        ))
-    }
-}
-#[pymethods]
-impl SurfaceProjector {
-    #[allow(clippy::too_many_arguments)]
-    fn polish_expansion(
-        &self,
-        py: Python<'_>,
-        candidate: &crate::work_queue::Expanded,
-        outside: crate::flow::OutsideInput,
-        boundary: Vec<Point>,
-        strength: f32,
-        masks: Vec<u8>,
-        tolerance: f64,
-        seconds: Option<f64>,
-    ) -> PyResult<
-        Option<(
-            crate::work_queue::Expanded,
-            crate::flow::LayoutAssessment,
-            usize,
-            usize,
-        )>,
-    > {
-        py.detach(|| {
-            crate::surface_spacing::polish_projector(
-                self,
-                candidate.input.clone(),
-                &outside,
-                &boundary,
-                self.normal,
-                strength,
-                &masks,
-                tolerance,
-                seconds,
-                |_| true,
-            )
-        })
-        .map_err(Into::into)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn complete_expansion(
-        &self,
-        py: Python<'_>,
-        candidate: &crate::work_queue::Expanded,
-        boundary: Vec<Point>,
-        strength: f32,
-        masks: Vec<u8>,
-        tolerance: f64,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<(crate::work_queue::Expanded, usize, usize)>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid surface completion budget").into());
-        }
-        py.detach(|| {
-            self.completed_expansion(
-                candidate,
-                &boundary,
-                strength,
-                &masks,
-                tolerance,
-                false,
-                &Budget::start(seconds),
-            )
-        })
-        .map_err(Into::into)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn project_expansion(
-        &self,
-        py: Python<'_>,
-        candidate: &crate::work_queue::Expanded,
-        boundary: Vec<Point>,
-        strength: f32,
-        masks: Vec<u8>,
-        tolerance: f64,
-        partial: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<(crate::work_queue::Expanded, usize)>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid surface projection budget").into());
-        }
-        py.detach(|| {
-            self.mapped_expansion(
-                candidate,
-                &boundary,
-                strength,
-                &masks,
-                tolerance,
-                partial,
-                &Budget::start(seconds),
-            )
-        })
-        .map_err(Into::into)
-    }
-    #[new]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        py: Python<'_>,
-        positions: PyBuffer<f32>,
-        offsets: PyBuffer<i32>,
-        corners: PyBuffer<i32>,
-        hidden_vertices: PyBuffer<u8>,
-        hidden_faces: PyBuffer<u8>,
-        region: Vec<usize>,
-        boundary: Vec<Point>,
-        normal: Point,
-        factor: f64,
-        local_only: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<Self> {
-        let points = Arc::new(read(py, positions, 3)?);
-        let faces = Faces::Packed(read(py, offsets, 1)?, read(py, corners, 1)?);
-        let (hv, hf) = (read(py, hidden_vertices, 1)?, read(py, hidden_faces, 1)?);
-        py.detach(|| {
-            Self::prepare(
-                points, faces, hv, hf, region, boundary, normal, factor, local_only, seconds,
-            )
-        })
-        .map_err(Into::into)
-    }
-    #[getter]
-    pub(crate) fn distance(&self) -> f64 {
-        f64::from(self.distance)
-    }
-    fn project(
-        &self,
-        py: Python<'_>,
-        points: Vec<Point>,
-        strength: f32,
-        seconds: Option<f64>,
-    ) -> PyResult<(Vec<Point>, usize, usize)> {
-        if !strength.is_finite()
-            || !crate::budget::valid_seconds(seconds)
-            || points.iter().flatten().any(|v| !v.is_finite())
-        {
-            return Err(Error::Invalid("Invalid surface projection input").into());
-        }
-        py.detach(|| self.project_checked(&points, strength, &Budget::start(seconds)))
-            .map_err(Into::into)
+        let mut missed = 0;
+        let mut example = None;
+        let fitted = points
+            .iter()
+            .zip(hits)
+            .map(|(&p, hit)| match hit {
+                Some(h) => std::array::from_fn(|i| p[i] + (h[i] - p[i]) * strength),
+                None => {
+                    missed += 1;
+                    example.get_or_insert(p);
+                    p
+                }
+            })
+            .collect();
+        Ok(((fitted, missed, outside), example))
     }
 }
 
@@ -1025,7 +1054,7 @@ pub(crate) fn projected_patch_detailed(
     let Some(faces) = checked else {
         return Ok(None);
     };
-    let result = crate::work_queue::Expanded::mapped(input.0, points, faces);
+    let result = candidate.remapped(input.0, points, faces);
     // Later finishing reads these maps again through the result's cache.
     if !masks.is_empty() && result.reflection_maps(masks, tolerance, budget)?.is_none() {
         return Ok(None);

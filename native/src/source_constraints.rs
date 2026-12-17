@@ -12,6 +12,164 @@ use std::{
     collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
+
+impl SourceConstraints {
+    pub(crate) fn boundary_masks(
+        &self,
+        py: Python<'_>,
+        ring: Vec<usize>,
+        seconds: Option<f64>,
+    ) -> PyResult<Vec<u8>> {
+        self.rows(ring.iter().copied())?;
+        let budget = Self::budget(seconds)?;
+        if ring.is_empty() {
+            return Err(Error::Invalid("Empty constraint border").into());
+        }
+        self.compute(py, |state| {
+            let members: BTreeSet<_> = ring.iter().copied().collect();
+            let images: Result<Vec<HashMap<_, _>>, _> = ring
+                .iter()
+                .map(|&v| {
+                    state
+                        .orbit(v, &budget)
+                        .map(|rows| rows.into_iter().map(|(v, m)| (m, v)).collect())
+                })
+                .collect();
+            let images = images?;
+            let masks: Vec<_> = state
+                .orbit(ring[0], &budget)?
+                .into_iter()
+                .map(|(_, m)| m)
+                .filter(|&mask| {
+                    mask != 0
+                        && images
+                            .iter()
+                            .map(|image| image[&mask])
+                            .collect::<BTreeSet<_>>()
+                            == members
+                })
+                .collect();
+            Ok(masks)
+        })
+    }
+
+    pub(crate) fn check_ring(
+        &self,
+        py: Python<'_>,
+        ring: Vec<usize>,
+        masks: Vec<u8>,
+        initial: HashMap<usize, Point>,
+        seconds: Option<f64>,
+    ) -> PyResult<()> {
+        let budget = Self::budget(seconds)?;
+        report(
+            py,
+            py.detach(|| self.check_ring_owned(ring, masks, initial, &budget)),
+        )
+    }
+
+    pub(crate) fn invariants(
+        &self,
+        py: Python<'_>,
+        ring: Vec<usize>,
+        faces: Vec<usize>,
+        seconds: Option<f64>,
+    ) -> PyResult<crate::area_fit::Correspondence> {
+        self.rows(ring.iter().copied())?;
+        if ring.is_empty()
+            || faces
+                .iter()
+                .any(|&f| f >= self.source.flags.hidden_faces.len())
+        {
+            return Err(Error::Invalid("Invalid constraint region").into());
+        }
+        let budget = Self::budget(seconds)?;
+        self.compute(py, |state| {
+            let selected =
+                crate::circle_coordinates::invariants(&self.source, &ring, &faces, state, &budget)?;
+            let mut by_mask: HashMap<_, _> = selected.into_iter().collect();
+            Ok(state
+                .orbit(ring[0], &budget)?
+                .into_iter()
+                .filter_map(|(_, m)| by_mask.remove(&m).map(|rows| (m, rows)))
+                .collect())
+        })
+    }
+
+    pub(crate) fn protected(
+        &self,
+        py: Python<'_>,
+        vertices: Vec<usize>,
+        seconds: Option<f64>,
+    ) -> PyResult<Vec<usize>> {
+        self.rows(vertices.iter().copied())?;
+        let budget = Self::budget(seconds)?;
+        let eligibility = py.detach(|| self.source.eligibility(&budget))?;
+        self.compute(py, |state| {
+            let mut protected = Vec::new();
+            for v in vertices {
+                if state
+                    .orbit(v, &budget)?
+                    .iter()
+                    .any(|&(v, _)| eligibility.geometry_hidden(v))
+                {
+                    protected.push(v);
+                }
+            }
+            Ok(protected)
+        })
+    }
+
+    pub(crate) fn ring_positions(
+        &self,
+        py: Python<'_>,
+        ring: Vec<usize>,
+        initial: HashMap<usize, Point>,
+        seconds: Option<f64>,
+    ) -> PyResult<Vec<(usize, Point)>> {
+        self.rows(ring.iter().copied().chain(initial.keys().copied()))?;
+        let budget = Self::budget(seconds)?;
+        if ring.is_empty() || initial.values().flatten().any(|v| !v.is_finite()) {
+            return Err(Error::Invalid("Invalid constrained border positions").into());
+        }
+        self.compute(py, |state| {
+            let members: BTreeSet<_> = ring.iter().copied().collect();
+            let images: Result<Vec<HashMap<_, _>>, _> = ring
+                .iter()
+                .map(|&v| {
+                    state
+                        .orbit(v, &budget)
+                        .map(|rows| rows.into_iter().map(|(v, m)| (m, v)).collect())
+                })
+                .collect();
+            let images = images?;
+            let mut masks: Vec<_> = images[0]
+                .keys()
+                .copied()
+                .filter(|mask| images.iter().all(|image| members.contains(&image[mask])))
+                .collect();
+            masks.sort_unstable();
+            Ok(ring
+                .into_iter()
+                .zip(images)
+                .map(|(v, image)| {
+                    let point = std::array::from_fn(|axis| {
+                        (exact_sum(masks.iter().map(|&mask| {
+                            let other = image[&mask];
+                            let p = initial
+                                .get(&other)
+                                .copied()
+                                .unwrap_or_else(|| self.source.point(other));
+                            f64::from(p[axis]) * if mask & (1 << axis) != 0 { -1. } else { 1. }
+                        })) / masks.len() as f64) as f32
+                    });
+                    (v, point)
+                })
+                .collect())
+        })
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/native_source_constraints.rs"]
 mod tests;
@@ -43,72 +201,6 @@ pub(crate) fn validate_maps(
     }
     Ok(())
 }
-pub(crate) fn belongs_to(owner: &SourceConstraints, ctx: &RegionContext, original: bool) -> bool {
-    let (topology, count) = if original {
-        let Some(origin) = &ctx.origin else {
-            return false;
-        };
-        (&origin.source, origin.vertices.len())
-    } else {
-        (&ctx.mesh.topology, ctx.flags.hidden_vertices.len())
-    };
-    Arc::ptr_eq(topology, &owner.source.mesh.topology)
-        && count == owner.source.flags.hidden_vertices.len()
-}
-pub(crate) fn border_maps(
-    py: Python<'_>,
-    value: &Bound<'_, PyAny>,
-    ctx: &RegionContext,
-    original: bool,
-    budget: &Budget,
-) -> PyResult<Maps> {
-    budget.check()?;
-    if let Ok(owner) = value.extract::<PyRef<'_, SourceConstraints>>() {
-        if !belongs_to(&owner, ctx, original) {
-            return Err(Error::Invalid("Border maps belong to another source topology").into());
-        }
-        return Ok(owner.maps.clone());
-    }
-    // Raw acquisition also carries the empty-column positional sentinel. Its
-    // domain is validated by the border capture against supplied phase metadata.
-    let buffers = value.extract::<Vec<(usize, pyo3::buffer::PyBuffer<i32>)>>()?;
-    buffers
-        .into_iter()
-        .map(|(axis, buffer)| {
-            budget.check()?;
-            Ok((axis, crate::mesh_input::read(py, buffer, 1)?))
-        })
-        .collect::<PyResult<Vec<_>>>()
-        .map(Arc::new)
-}
-pub(crate) fn originals(
-    py: Python<'_>,
-    buffer: pyo3::buffer::PyBuffer<i32>,
-    ctx: &RegionContext,
-) -> PyResult<Arc<Vec<i32>>> {
-    if let Some(origin) = &ctx.origin
-        && buffer.is_c_contiguous()
-        && buffer.shape() == [origin.originals.len()]
-        && buffer.buf_ptr().cast_const().cast::<i32>() == origin.originals.as_ptr()
-    {
-        return Ok(origin.originals.clone());
-    }
-    crate::mesh_input::read(py, buffer, 1).map(Arc::new)
-}
-pub(crate) fn vertices(
-    py: Python<'_>,
-    buffer: pyo3::buffer::PyBuffer<i32>,
-    ctx: &RegionContext,
-) -> PyResult<Arc<Vec<i32>>> {
-    if let Some(origin) = &ctx.origin
-        && buffer.is_c_contiguous()
-        && buffer.shape() == [origin.vertices.len()]
-        && buffer.buf_ptr().cast_const().cast::<i32>() == origin.vertices.as_ptr()
-    {
-        return Ok(origin.vertices.clone());
-    }
-    crate::mesh_input::read(py, buffer, 1).map(Arc::new)
-}
 pub(crate) fn read_maps(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
@@ -134,7 +226,7 @@ pub(crate) fn read_maps(
         let rows = crate::mesh_input::read(py, buffer, 1)?;
         maps.push((axis, rows));
     }
-    validate_maps(&maps, count, budget)?;
+    py.detach(|| validate_maps(&maps, count, budget))?;
     Ok(Arc::new(maps))
 }
 #[pyclass(frozen)]
@@ -207,89 +299,6 @@ impl SourceConstraints {
                 )
             })
             .collect()
-    }
-    fn phase_owned(
-        &self,
-        py: Python<'_>,
-        phase: &RegionContext,
-        originals: pyo3::buffer::PyBuffer<i32>,
-        vertices: pyo3::buffer::PyBuffer<i32>,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<Self>> {
-        let budget = Self::budget(seconds)?;
-        let Some(origin) = phase.origin.as_ref() else {
-            return Ok(None);
-        };
-        if !Arc::ptr_eq(&origin.source, &self.source.mesh.topology) {
-            return Err(
-                Error::Invalid("Constraint phase belongs to another source topology").into(),
-            );
-        }
-        // The Phase record is authoritative. Normal publication views share these
-        // allocations; explicitly supplied metadata is acquired once instead.
-        let acquire =
-            |buffer: pyo3::buffer::PyBuffer<i32>, expected: &[i32]| -> PyResult<Option<Vec<i32>>> {
-                if buffer.is_c_contiguous()
-                    && buffer.shape() == [expected.len()]
-                    && buffer.buf_ptr().cast_const().cast::<i32>() == expected.as_ptr()
-                {
-                    Ok(None)
-                } else {
-                    crate::mesh_input::read(py, buffer, 1).map(Some)
-                }
-            };
-        let originals = acquire(originals, &origin.originals)?;
-        let vertices = acquire(vertices, &origin.vertices)?;
-        let originals = originals.as_deref().unwrap_or(&origin.originals);
-        let vertices = vertices.as_deref().unwrap_or(&origin.vertices);
-        if originals.len() != phase.flags.hidden_vertices.len()
-            || vertices.len() != self.source.flags.hidden_vertices.len()
-            || originals
-                .iter()
-                .any(|&v| v < -1 || v >= vertices.len() as i32)
-            || vertices
-                .iter()
-                .any(|&v| v < -1 || v >= originals.len() as i32)
-        {
-            return Err(Error::Invalid("Invalid supplied phase correspondence rows").into());
-        }
-        let maps = py.detach(|| {
-            self.maps
-                .iter()
-                .map(|(axis, map)| {
-                    budget.check()?;
-                    let values = originals
-                        .iter()
-                        .map(|&old| {
-                            if old < 0 {
-                                return -1;
-                            }
-                            let other = map[old as usize];
-                            if other < 0 {
-                                -1
-                            } else {
-                                vertices[other as usize]
-                            }
-                        })
-                        .collect();
-                    Ok((*axis, values))
-                })
-                .collect::<Result<Vec<_>, Error>>()
-        })?;
-        Self::new(phase, py, maps, &budget).map(Some)
-    }
-    pub(crate) fn new(
-        ctx: &RegionContext,
-        py: Python<'_>,
-        maps: Vec<(usize, Vec<i32>)>,
-        budget: &Budget,
-    ) -> PyResult<Self> {
-        report(
-            py,
-            crate::region_context::images::validate(ctx, &maps, budget),
-        )?;
-        let maps = Arc::new(maps);
-        Self::from_owned(ctx, maps, budget).map_err(Into::into)
     }
     pub(crate) fn from_owned(
         ctx: &RegionContext,
@@ -423,6 +432,7 @@ impl SourceConstraints {
         let tree =
             crate::geometric::Node::build(&mut (0..points.len()).collect::<Vec<_>>(), &points, 0);
         let mut bad = BTreeSet::new();
+        let mut example = None;
         for mask in masks {
             for (i, &v) in ring.iter().enumerate() {
                 budget.check()?;
@@ -444,13 +454,47 @@ impl SourceConstraints {
                         <= (crate::reflection::MIRROR_DISTANCE as f32).powi(2)
                 }) {
                     bad.insert(v);
+                    example.get_or_insert((v, mask, target));
                 }
             }
         }
-        if !bad.is_empty() {
-            return Err(crate::region_context::Problem::vertices(
-                "Fixed mirrored boundaries do not agree in position: the problem vertices are not within tolerance of their mirror images, so no symmetric fill can attach to them. Move them into place or disable mesh symmetry.",
-                bad,
+        if let Some((vertex, mask, target)) = example {
+            let subject = if bad.len() == 1 {
+                "One vertex has".to_owned()
+            } else {
+                format!("{} vertices have", bad.len())
+            };
+            let measure = || {
+                let mut nearest = (0, f64::INFINITY);
+                for (i, &point) in points.iter().enumerate() {
+                    if i % 1024 == 0 && budget.expired() {
+                        return None;
+                    }
+                    let delta = crate::vector::sub(point, target);
+                    let squared = crate::vector::dot(delta, delta);
+                    if squared < nearest.1 {
+                        nearest = (ring[i], squared);
+                    }
+                }
+                let axes = ["X", "Y", "Z"]
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(axis, name)| (mask & (1 << axis) != 0).then_some(name))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                Some(format!(
+                    "After reflection across {axes}, vertex {vertex} is {:.6e} mesh units from the nearest border vertex {}. The allowed gap is {:.6e} mesh units.",
+                    nearest.1.sqrt(),
+                    nearest.0,
+                    crate::reflection::MIRROR_DISTANCE
+                ))
+            };
+            return Err(crate::region_context::Problem::Refused(
+                format!(
+                    "{subject} no matching reflected position on the fixed borders. Show Problem Vertices marks where the borders differ. Align the borders or enable Ignore Symmetry."
+                ),
+                Some(bad.into_iter().collect()),
+                measure(),
             ));
         }
         Ok(())
@@ -507,224 +551,8 @@ fn exact_sum(values: impl IntoIterator<Item = f64>) -> f64 {
 }
 #[pymethods]
 impl SourceConstraints {
-    pub(crate) fn conform_images(
-        &self,
-        py: Python<'_>,
-        images: Vec<(Vec<usize>, Vec<usize>, u8)>,
-        ring: Vec<usize>,
-        masks: Vec<u8>,
-        seconds: Option<f64>,
-    ) -> PyResult<(
-        Option<(crate::region_context::Prepared, Self)>,
-        crate::region_conform::RimPhase,
-    )> {
-        let budget = Self::budget(seconds)?;
-        report(
-            py,
-            py.detach(|| self.conform_owned(images, ring, masks, &budget)),
-        )
-    }
     fn maps_view(&self) -> Vec<(usize, crate::mesh_input::IndexBuffer)> {
         self.map_buffers()
-    }
-    fn adapt_boundary(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        faces: BTreeSet<usize>,
-        masks: Vec<u8>,
-        cleanse: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<(Vec<usize>, BTreeSet<usize>)> {
-        let budget = Self::budget(seconds)?;
-        report(
-            py,
-            py.detach(|| {
-                let mut state = self
-                    .state
-                    .lock()
-                    .map_err(|_| Error::Invalid("Poisoned source constraints"))?;
-                crate::region_context::adapt::adapt(
-                    &self.source,
-                    ring,
-                    faces,
-                    &mut state,
-                    &masks,
-                    cleanse,
-                    &budget,
-                )
-            }),
-        )
-    }
-    fn phase(
-        &self,
-        py: Python<'_>,
-        phase: &RegionContext,
-        originals: pyo3::buffer::PyBuffer<i32>,
-        vertices: pyo3::buffer::PyBuffer<i32>,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<Self>> {
-        self.phase_owned(py, phase, originals, vertices, seconds)
-    }
-    fn orbit(
-        &self,
-        py: Python<'_>,
-        row: usize,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<(usize, u8)>> {
-        self.rows([row])?;
-        let budget = Self::budget(seconds)?;
-        self.compute(py, |state| state.orbit(row, &budget))
-    }
-    pub(crate) fn invariants(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        faces: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::area_fit::Correspondence> {
-        self.rows(ring.iter().copied())?;
-        if ring.is_empty()
-            || faces
-                .iter()
-                .any(|&f| f >= self.source.flags.hidden_faces.len())
-        {
-            return Err(Error::Invalid("Invalid constraint region").into());
-        }
-        let budget = Self::budget(seconds)?;
-        self.compute(py, |state| {
-            let selected =
-                crate::circle_coordinates::invariants(&self.source, &ring, &faces, state, &budget)?;
-            let mut by_mask: HashMap<_, _> = selected.into_iter().collect();
-            Ok(state
-                .orbit(ring[0], &budget)?
-                .into_iter()
-                .filter_map(|(_, m)| by_mask.remove(&m).map(|rows| (m, rows)))
-                .collect())
-        })
-    }
-    pub(crate) fn protected(
-        &self,
-        py: Python<'_>,
-        vertices: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<usize>> {
-        self.rows(vertices.iter().copied())?;
-        let budget = Self::budget(seconds)?;
-        let eligibility = self.source.eligibility(&budget)?;
-        self.compute(py, |state| {
-            let mut protected = Vec::new();
-            for v in vertices {
-                if state
-                    .orbit(v, &budget)?
-                    .iter()
-                    .any(|&(v, _)| eligibility.geometry_hidden(v))
-                {
-                    protected.push(v);
-                }
-            }
-            Ok(protected)
-        })
-    }
-    pub(crate) fn boundary_masks(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<u8>> {
-        self.rows(ring.iter().copied())?;
-        let budget = Self::budget(seconds)?;
-        if ring.is_empty() {
-            return Err(Error::Invalid("Empty constraint border").into());
-        }
-        self.compute(py, |state| {
-            let members: BTreeSet<_> = ring.iter().copied().collect();
-            let images: Result<Vec<HashMap<_, _>>, _> = ring
-                .iter()
-                .map(|&v| {
-                    state
-                        .orbit(v, &budget)
-                        .map(|rows| rows.into_iter().map(|(v, m)| (m, v)).collect())
-                })
-                .collect();
-            let images = images?;
-            let masks: Vec<_> = state
-                .orbit(ring[0], &budget)?
-                .into_iter()
-                .map(|(_, m)| m)
-                .filter(|&mask| {
-                    mask != 0
-                        && images
-                            .iter()
-                            .map(|image| image[&mask])
-                            .collect::<BTreeSet<_>>()
-                            == members
-                })
-                .collect();
-            Ok(masks)
-        })
-    }
-    pub(crate) fn ring_positions(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        initial: HashMap<usize, Point>,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<(usize, Point)>> {
-        self.rows(ring.iter().copied().chain(initial.keys().copied()))?;
-        let budget = Self::budget(seconds)?;
-        if ring.is_empty() || initial.values().flatten().any(|v| !v.is_finite()) {
-            return Err(Error::Invalid("Invalid constrained border positions").into());
-        }
-        self.compute(py, |state| {
-            let members: BTreeSet<_> = ring.iter().copied().collect();
-            let images: Result<Vec<HashMap<_, _>>, _> = ring
-                .iter()
-                .map(|&v| {
-                    state
-                        .orbit(v, &budget)
-                        .map(|rows| rows.into_iter().map(|(v, m)| (m, v)).collect())
-                })
-                .collect();
-            let images = images?;
-            let mut masks: Vec<_> = images[0]
-                .keys()
-                .copied()
-                .filter(|mask| images.iter().all(|image| members.contains(&image[mask])))
-                .collect();
-            masks.sort_unstable();
-            Ok(ring
-                .into_iter()
-                .zip(images)
-                .map(|(v, image)| {
-                    let point = std::array::from_fn(|axis| {
-                        (exact_sum(masks.iter().map(|&mask| {
-                            let other = image[&mask];
-                            let p = initial
-                                .get(&other)
-                                .copied()
-                                .unwrap_or_else(|| self.source.point(other));
-                            f64::from(p[axis]) * if mask & (1 << axis) != 0 { -1. } else { 1. }
-                        })) / masks.len() as f64) as f32
-                    });
-                    (v, point)
-                })
-                .collect())
-        })
-    }
-    pub(crate) fn check_ring(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        masks: Vec<u8>,
-        initial: HashMap<usize, Point>,
-        seconds: Option<f64>,
-    ) -> PyResult<()> {
-        let budget = Self::budget(seconds)?;
-        report(
-            py,
-            py.detach(|| self.check_ring_owned(ring, masks, initial, &budget)),
-        )
     }
     pub(crate) fn project(
         &self,
@@ -743,7 +571,9 @@ impl SourceConstraints {
             return Ok(positions);
         }
         if checked {
-            positions.retain(|&(v, p)| mathutils_length(sub(p, self.source.point(v))) > 1e-10);
+            py.detach(|| {
+                positions.retain(|&(v, p)| mathutils_length(sub(p, self.source.point(v))) > 1e-10)
+            });
         }
         crate::circle_finish::source_projection(
             &self.source,
@@ -754,38 +584,45 @@ impl SourceConstraints {
             &budget,
         )?;
         if checked && !positions.is_empty() {
-            let lookup: HashMap<_, _> = positions.iter().copied().collect();
-            let faces: BTreeSet<_> = lookup
-                .keys()
-                .flat_map(|&v| {
-                    self.source
-                        .mesh
-                        .topology
-                        .vertex_faces()
-                        .at(v)
-                        .iter()
-                        .map(|&f| f as usize)
-                })
-                .collect();
-            for f in faces {
-                budget.check()?;
-                let corners = self.source.corners(f);
-                let points: Vec<_> = corners
-                    .iter()
-                    .map(|&v| {
-                        lookup
-                            .get(&(v as usize))
-                            .copied()
-                            .unwrap_or_else(|| self.source.point(v as usize))
+            // Concurrent searches may be waiting for Python: hold it only to build the error.
+            let invalid = py.detach(|| -> Result<Option<Vec<i32>>, Error> {
+                let lookup: HashMap<_, _> = positions.iter().copied().collect();
+                let faces: BTreeSet<_> = lookup
+                    .keys()
+                    .flat_map(|&v| {
+                        self.source
+                            .mesh
+                            .topology
+                            .vertex_faces()
+                            .at(v)
+                            .iter()
+                            .map(|&f| f as usize)
                     })
                     .collect();
-                if !crate::face_checks::valid(&points) {
-                    let error = crate::errors::SolveError::new_err(
-                        "The complete symmetric deformation would cross or collapse an existing face.",
-                    );
-                    crate::errors::failure(py, &error)?.constraint_rows(py, corners.to_vec())?;
-                    return Err(error);
+                for f in faces {
+                    budget.check()?;
+                    let corners = self.source.corners(f);
+                    let points: Vec<_> = corners
+                        .iter()
+                        .map(|&v| {
+                            lookup
+                                .get(&(v as usize))
+                                .copied()
+                                .unwrap_or_else(|| self.source.point(v as usize))
+                        })
+                        .collect();
+                    if !crate::face_checks::valid(&points) {
+                        return Ok(Some(corners.to_vec()));
+                    }
                 }
+                Ok(None)
+            })?;
+            if let Some(corners) = invalid {
+                let error = crate::errors::SolveError::new_err(
+                    "The complete symmetric deformation would cross or collapse an existing face.",
+                );
+                crate::errors::failure(py, &error)?.constraint_rows(py, corners)?;
+                return Err(error);
             }
         }
         Ok(positions)

@@ -17,16 +17,19 @@ DEFAULT_TIMEOUT = 5.0
 class SearchSettings(Protocol):
     topopatch_search_initialized: bool
     topopatch_search_seconds: float
+    topopatch_surface_fit_weight: float
 
 
 def search_settings(value: object) -> TypeIs[SearchSettings]:
-    """Narrow only scenes carrying both registered search-setting properties."""
+    """Narrow only scenes carrying the registered search settings."""
     if not isinstance(value, Scene):
         return False
     initialized = value.bl_rna.properties.get('topopatch_search_initialized')
     seconds = value.bl_rna.properties.get('topopatch_search_seconds')
+    weight = value.bl_rna.properties.get('topopatch_surface_fit_weight')
     return (initialized is not None and initialized.bl_rna.identifier == 'BoolProperty'
-            and seconds is not None and seconds.bl_rna.identifier == 'FloatProperty')
+            and seconds is not None and seconds.bl_rna.identifier == 'FloatProperty'
+            and weight is not None and weight.bl_rna.identifier == 'FloatProperty')
 
 
 def sidebar_settings(context: Context) -> SearchSettings | None:

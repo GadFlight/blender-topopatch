@@ -1,6 +1,13 @@
 use super::*;
 use crate::{reflection::MIRROR_DISTANCE, region_context::images::Image};
 
+#[derive(Clone, Copy)]
+pub(crate) struct Walk {
+    pub origin: f64,
+    pub scan: i32,
+    pub bounds: [f64; 2],
+}
+
 #[derive(Clone)]
 pub(crate) struct Options {
     pub mode: String,
@@ -20,6 +27,8 @@ pub(crate) struct Options {
     pub density: Option<(f64, i32)>,
     /// The original face count and its untouched faces minus the added border faces.
     pub density_footprint: Option<(usize, isize)>,
+    /// Achieved origin and direction of a walk, independent of each probe target.
+    pub walk: Option<Walk>,
     /// The Density factor this disk's own faces must reach for the selection to meet its
     /// target count after a border change.
     pub trial_factor: f64,
@@ -30,6 +39,8 @@ pub(crate) struct Options {
     pub inset: bool,
     /// An odd rim may take one triangle.
     pub allow_tris: bool,
+    /// Fit the inset grid once for the entire coarseness search.
+    pub inset_grid_fallback: bool,
 }
 
 impl Options {
@@ -56,6 +67,9 @@ impl Options {
             self.spacing.max(1)
         }
     }
+    fn finer_spacing(&self, rim: usize) -> impl Iterator<Item = usize> + use<> {
+        (1..=self.spacing.saturating_sub(1).min(rim / 4)).rev()
+    }
     pub(crate) fn row_request(&self, goal: &str) -> Option<(Option<f64>, usize, bool)> {
         (goal == "ORIGINAL" && self.mode == "ADAPTIVE" && self.guide.is_none()).then(|| {
             (
@@ -69,6 +83,9 @@ impl Options {
 
 #[derive(Default, Clone)]
 pub(crate) struct FitStatus {
+    pub source_gap: f64,
+    pub surface_gap: Option<(f64, f64)>,
+    pub surface_unmeasured: bool,
     pub folded: bool,
     pub missed: usize,
     pub outside: usize,
@@ -83,6 +100,16 @@ pub(crate) struct FitStatus {
     pub loops: Option<usize>,
 }
 
+impl FitStatus {
+    pub(crate) fn fit_error(&self) -> f64 {
+        if self.surface_unmeasured {
+            return f64::INFINITY;
+        }
+        self.surface_gap
+            .map_or(0., |(gap, target)| gap / target - 1.)
+    }
+}
+
 /// Why this request cannot fill a border of `count` edges, when the count is odd.
 ///
 /// A quad interior needs an even border, unless that planner can place one triangle.
@@ -94,20 +121,18 @@ pub(crate) fn odd_refusal(count: usize, goal: &str, options: &Options) -> Option
         if options.odd_density(goal, count) {
             return None;
         }
-        return Some(
-            "This density mode needs an even boundary. Use Adaptive Fill for odd boundaries."
-                .into(),
-        );
+        return Some(format!(
+            "This density mode needs an even boundary. The border has {count} edges. Use Adaptive Density with Allow Tris, or select an even boundary."
+        ));
     }
     match options.mode.as_str() {
         _ if options.allow_tris => None,
         "ADAPTIVE" => Some(format!(
             "This boundary has {count} edges. Adaptive Fill needs an even boundary for an all-quad fill. Choose Tris in Allowances or select an even boundary."
         )),
-        "GRID" | "CONCENTRIC_GRID" => Some(
-            "An odd boundary needs one triangle. Choose Tris in Allowances or select an even boundary."
-                .into(),
-        ),
+        "GRID" | "CONCENTRIC_GRID" => Some(format!(
+            "The border has {count} edges. An all-quad fill needs an even count. Enable Allow Tris or select an even border."
+        )),
         _ => None,
     }
 }
@@ -132,23 +157,10 @@ impl From<PyErr> for FitFailure {
     }
 }
 impl FitFailure {
-    /// The refusal text, for diagnostics.
-    pub(crate) fn describe(&self, py: Python<'_>) -> String {
-        match self {
-            Self::Native(problem) => problem.clone().exception(py).to_string(),
-            Self::Search(error) => error.to_string(),
-        }
-    }
     pub(crate) fn exception(self, py: Python<'_>) -> PyErr {
         match self {
             Self::Native(problem) => problem.exception(py),
             Self::Search(error) => error,
-        }
-    }
-    pub(super) fn refused(&self, py: Python<'_>) -> bool {
-        match self {
-            Self::Native(problem) => problem.is_solve(),
-            Self::Search(error) => error.is_instance_of::<crate::errors::SolveError>(py),
         }
     }
     pub(crate) fn timed_out(&self, py: Python<'_>) -> bool {
@@ -174,10 +186,13 @@ impl FitFailure {
 
 type Fitted = (Expanded, Option<Expanded>, FitStatus);
 
-enum FitTarget {
-    Chart(Chart),
-    Goal(Box<(DiskGoal, crate::goal_projection::GoalProjection)>),
+/// What an Adaptive row request produced: the rows' own answer, or the Inset Grid fill
+/// and its ring count when every row layout was refused.
+enum AdaptiveRows {
+    Rows(Option<Expanded>),
+    Grid(Expanded, usize),
 }
+type FitTarget = (DiskGoal, crate::goal_projection::GoalProjection);
 
 impl DiskInput {
     fn fit_target(
@@ -187,11 +202,6 @@ impl DiskInput {
         masks: &[u8],
         budget: &Budget,
     ) -> Result<FitTarget, Problem> {
-        if let Some(chart) = &self.chart {
-            return Ok(FitTarget::Chart(
-                chart.with_seam(options.axes.clone(), MIRROR_DISTANCE)?,
-            ));
-        }
         let name = if options.guide.is_some() {
             "FLAT"
         } else {
@@ -205,7 +215,7 @@ impl DiskInput {
         let projection = self
             .projection(&goal, 1., masks.to_vec(), options.partial)?
             .with_seam(options.axes.clone(), MIRROR_DISTANCE)?;
-        Ok(FitTarget::Goal(Box::new((goal, projection))))
+        Ok((goal, projection))
     }
 
     fn prepared_fit(
@@ -240,11 +250,17 @@ impl DiskInput {
             status.loops = Some(loops);
             return Ok(Some((layout, None, status)));
         }
-        if options.odd_density(goal_name, self.ring.len())
+        let odd_adaptive = options.density.is_none()
+            && options.allow_tris
+            && !self.ring.len().is_multiple_of(2)
+            && options.row_request(goal_name).is_some();
+        if (odd_adaptive || options.odd_density(goal_name, self.ring.len()))
             && self.complete_rim
             && !self.faces.is_empty()
         {
-            let wanted = self.faces.len() as f64 * options.trial_factor;
+            let wanted = options
+                .density
+                .map(|_| self.faces.len() as f64 * options.trial_factor);
             let (layout, _, limited) = surface_rows::odd_inset(
                 self,
                 None,
@@ -252,7 +268,7 @@ impl DiskInput {
                 &options.axes,
                 options.relax,
                 budget,
-                Some(wanted),
+                wanted,
             )?;
             status.started = true;
             status.limited = limited;
@@ -262,18 +278,14 @@ impl DiskInput {
             (Some((layout, _)), _) => Some(layout.clone()),
             // Preparation already tried exactly this request.
             (None, Some(request)) if self.row_probe != Some(request) => {
-                let (factor, spacing, relax) = request;
-                surface_rows::build(
-                    self,
-                    &[],
-                    masks,
-                    &options.axes,
-                    factor,
-                    spacing,
-                    relax,
-                    budget,
-                )?
-                .map(|(layout, _)| layout)
+                match self.adaptive_rows(request, options, masks, budget)? {
+                    AdaptiveRows::Rows(layout) => layout,
+                    AdaptiveRows::Grid(layout, loops) => {
+                        status.started = true;
+                        status.loops = Some(loops);
+                        return Ok(Some((layout, None, status)));
+                    }
+                }
             }
             _ => None,
         };
@@ -286,6 +298,152 @@ impl DiskInput {
             return Ok(Some((layout, None, status)));
         }
         Ok(None)
+    }
+
+    /// The inset grid competes at Auto. Manual spacing keeps priority over a grid
+    /// whose density is determined by its rim.
+    fn adaptive_rows(
+        &self,
+        (factor, spacing, relax): (Option<f64>, usize, bool),
+        options: &Options,
+        masks: &[u8],
+        budget: &Budget,
+    ) -> Result<AdaptiveRows, Error> {
+        let rows = |budget: &Budget| {
+            let mut trial = budget.clone();
+            trial.row_interval = options.walk.map(|walk| walk.bounds);
+            trial.whole_grid = true;
+            trial.grid_interval = trial.row_interval;
+            surface_rows::build(
+                self,
+                &[],
+                masks,
+                &options.axes,
+                factor,
+                spacing,
+                relax,
+                &trial,
+            )
+            .map(|rows| rows.map(|(layout, _)| layout))
+        };
+        if !options.inset_grid_fallback
+            || options.mode != "ADAPTIVE"
+            || options.density.is_some()
+            || factor.is_some()
+        {
+            return rows(budget).map(AdaptiveRows::Rows);
+        }
+        enum Outcome {
+            Rows(Result<Option<Expanded>, Error>),
+            Grid(Result<(Expanded, usize), Error>),
+        }
+        let compare = options.automatic && !crate::budget::current_refinement().1;
+        let window = if compare {
+            crate::budget::alternative_window()
+        } else {
+            Some(0.)
+        };
+        let results = crate::budget::in_order_pool(
+            budget,
+            vec![true, false],
+            |first, budget| {
+                if first {
+                    Outcome::Rows(rows(budget))
+                } else {
+                    Outcome::Grid(surface_rows::inset(
+                        self,
+                        true,
+                        None,
+                        masks,
+                        &options.axes,
+                        relax,
+                        options.allow_tris,
+                        budget,
+                    ))
+                }
+            },
+            |outcome| match outcome {
+                Outcome::Rows(Ok(Some(_))) => window,
+                Outcome::Rows(_) | Outcome::Grid(_) => None,
+            },
+        );
+        if std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some() {
+            eprintln!(
+                "adaptive rows spacing={spacing} relax={relax} rows_ok={} grid_ok={} left={:?}",
+                matches!(results[0], Outcome::Rows(Ok(Some(_)))),
+                matches!(results[1], Outcome::Grid(Ok(_))),
+                budget.remaining()
+            );
+        }
+        let mut results = results.into_iter();
+        let (Some(Outcome::Rows(rows)), Some(Outcome::Grid(grid))) =
+            (results.next(), results.next())
+        else {
+            unreachable!("in_order_pool returns one result per item, in order");
+        };
+        if compare && let (Ok(Some(row)), Ok((inset, loops))) = (&rows, &grid) {
+            let choose = || -> Result<bool, Error> {
+                let outside = crate::flow::OutsideContext::new(crate::material_source::outside(
+                    &self.source,
+                    &self.ring,
+                    &self.faces.iter().copied().collect::<Vec<_>>(),
+                    budget,
+                )?);
+                let source = surface_rows::RowSource::shared(self, budget)?;
+                let rank = |fill: &Expanded| -> Result<(f64, f64), Error> {
+                    let gap = surface_rows::layout_gap(fill, &source, budget)?;
+                    let limit =
+                        budget.surface_tolerance * (source.area / fill.input.2.len() as f64).sqrt();
+                    let flow = crate::flow::rank_polygon_input(
+                        &fill.input,
+                        &fill.input,
+                        &outside,
+                        &|| budget.check(),
+                    )?
+                    .0;
+                    let score = crate::candidate_audit::Score::physical(
+                        budget,
+                        None,
+                        &flow,
+                        gap / (source.area / self.faces.len() as f64).sqrt(),
+                        0.,
+                        vec![(gap / limit).max(1.)],
+                    );
+                    let candidate = fill.clone().assessed(budget, "adaptive rows", score, &[]);
+                    Ok((candidate.key()[0], candidate.key()[1]))
+                };
+                Ok(rank(inset)? < rank(row)?)
+            };
+            match choose() {
+                Ok(true) => {
+                    return Ok(AdaptiveRows::Grid(
+                        inset.clone().with_origin("adaptive inset grid"),
+                        *loops,
+                    ));
+                }
+                Ok(false) | Err(Error::Timeout | Error::Solve(..)) => (),
+                Err(e) => return Err(e),
+            }
+        }
+        match (rows, grid) {
+            (Ok(None) | Err(Error::Solve(..) | Error::Timeout), Ok((layout, loops))) => Ok(
+                AdaptiveRows::Grid(layout.with_origin("adaptive inset grid"), loops),
+            ),
+            // Both searches reported a fitted face failure.
+            (Err(Error::Solve(rows, 0)), Err(Error::Solve(grid, 0)))
+                if rows == crate::face_checks::ROWS_FACE_FAILURE
+                    && grid == crate::face_checks::INSET_FACE_FAILURE =>
+            {
+                Err(Error::Solve(crate::face_checks::ADAPTIVE_FACE_FAILURE, 0))
+            }
+            (Ok(None) | Err(Error::Solve(..) | Error::Reflection), Err(Error::Timeout)) => {
+                Err(Error::Timeout)
+            }
+            (rows, Ok(_) | Err(Error::Solve(..) | Error::Reflection | Error::Timeout)) => {
+                rows.map(AdaptiveRows::Rows)
+            }
+            (_, Err(error)) => Err(error),
+        }
     }
     pub(super) fn fit(
         &self,
@@ -321,41 +479,34 @@ impl DiskInput {
             ..Default::default()
         };
         let target = py.detach(|| self.fit_target(goal_name, options, masks, budget))?;
-        let (chart, goal, completion) = match &target {
-            FitTarget::Chart(chart) => (Some(chart), None, None),
-            FitTarget::Goal(pair) => (None, Some(&pair.0), Some(&pair.1)),
-        };
-        let active_surface = goal.and_then(|g| g.surface.as_ref());
-        let projected = goal.is_some_and(|g| {
-            g.surface.is_some()
-                || g.dome.is_some()
-                || g.changes_boundary(self)
-                || !options.axes.is_empty()
-        });
-        let search_goal = completion.filter(|_| projected);
-        let graph = self.construction_graph(py, goal, HashSet::new(), budget.remaining())?;
-        let normal = if chart.is_some() {
-            [0., 0., 1.]
-        } else {
-            self.normal
-        };
-        let working_masks = chart.as_ref().map_or_else(|| masks.to_vec(), |c| c.masks());
+        let (goal, completion) = &target;
+        let active_surface = goal.surface.as_ref();
+        let projected = goal.surface.is_some()
+            || goal.dome.is_some()
+            || goal.changes_boundary(self)
+            || !options.axes.is_empty();
+        let search_goal = projected.then_some(completion);
+        let graph = self.construction_graph(py, goal, budget.remaining())?;
+        let normal = self.normal;
         let mut scored_relaxation = None;
         let mut surface = None;
         let candidate = if let Some((factor, scan)) = options.density {
             let ring: Vec<_> = (0..self.ring.len()).collect();
             let hints = graph.point_hints(ring.clone(), budget.remaining())?;
-            let mut queue = graph.rim_queue(
-                py,
-                ring,
-                None,
-                hints,
-                chart.cloned(),
-                1.,
-                budget.remaining(),
-                !working_masks.is_empty(),
-            )?;
-            let source = crate::density_plan::lattice_fill(&queue.points, normal, budget)?;
+            let mut queue =
+                graph.rim_queue(py, ring, hints, budget.remaining(), !masks.is_empty())?;
+            let outside = crate::flow::OutsideContext::new(crate::material_source::outside(
+                &self.source,
+                &self.ring,
+                &self.faces.iter().copied().collect::<Vec<_>>(),
+                budget,
+            )?);
+            let scoring_source = (goal_name == "ORIGINAL"
+                && !goal.folded
+                && options.guide.is_none()
+                && budget.surface_cost(1.) > 0.)
+                .then(|| py.detach(|| surface_rows::RowSource::shared(self, budget)))
+                .transpose()?;
             if !options.inset {
                 // Alt Density chooses among rectangular and banded layouts by face count
                 // and fitted quality, not by matching the source's face sizes.
@@ -365,27 +516,21 @@ impl DiskInput {
                     .round() as usize)
                     .max(1)
                     .max((self.ring.len() / 2).saturating_sub(1));
-                let plan =
-                    queue.density_plan(py, target, working_masks.clone(), MIRROR_DISTANCE)?;
+                let plan = queue.density_plan(py, target, masks.to_vec(), MIRROR_DISTANCE)?;
                 let (candidate, limited) = crate::density_plan::run(
                     &plan,
+                    &outside,
                     py,
                     normal,
-                    working_masks.clone(),
+                    masks.to_vec(),
                     MIRROR_DISTANCE,
                     reference,
                     options.trial_factor,
                     target,
-                    source,
                     search_goal,
-                    chart,
-                    1.,
+                    scoring_source.as_deref(),
                     budget.remaining(),
                 )?;
-                // Without a refinement window an unfinished comparison is not an answer.
-                if limited && crate::budget::refinement_left(1.).is_none() {
-                    return Err(Error::Timeout.into());
-                }
                 status.limited = limited;
                 candidate
             } else {
@@ -394,12 +539,14 @@ impl DiskInput {
                 let sizes = if let Some(&saved) = baseline.get() {
                     saved
                 } else {
-                    let sizes = crate::density_inset::region_sizes(
-                        &self.source,
-                        &rows,
-                        &HashMap::new(),
-                        factor < 1.,
-                    )?;
+                    let sizes = py.detach(|| {
+                        crate::density_inset::region_sizes(
+                            &self.source,
+                            &rows,
+                            &HashMap::new(),
+                            factor < 1.,
+                        )
+                    })?;
                     let _ = baseline.set(sizes);
                     sizes
                 };
@@ -407,7 +554,7 @@ impl DiskInput {
                     && goal_name == "ORIGINAL"
                     && options.guide.is_none()
                     && !options.partial
-                    && !goal.is_some_and(|g| g.folded)
+                    && !goal.folded
                 {
                     let keys: BTreeSet<_> = rows
                         .iter()
@@ -430,15 +577,12 @@ impl DiskInput {
                 }
                 let (candidate, scored) = crate::density_inset::inset_owned(
                     py,
+                    &outside,
                     &mut queue,
-                    source,
                     normal,
-                    working_masks.clone(),
+                    masks.to_vec(),
                     MIRROR_DISTANCE,
-                    chart,
-                    1.,
                     search_goal,
-                    factor < 1.,
                     rows.len(),
                     options.trial_factor,
                     scan,
@@ -446,6 +590,7 @@ impl DiskInput {
                     Some(sizes),
                     budget.remaining(),
                     surface.clone(),
+                    scoring_source.as_deref(),
                     cache,
                 )?
                 .ok_or(Error::Solve(
@@ -476,34 +621,28 @@ impl DiskInput {
                     graph.graph.clone(),
                     ring,
                     normal,
-                    working_masks.clone(),
+                    masks.to_vec(),
                     MIRROR_DISTANCE,
                     budget.remaining(),
-                    None,
                 )?;
-                let ((candidate, _, _, limited, _), ..) = crate::mixed_search::run(
-                    &mut ears,
-                    py,
-                    chart.cloned(),
-                    1.,
-                    None,
-                    search_goal.cloned(),
-                )?
-                .ok_or(Error::Solve(
-                    "No valid one-triangle placement was found for this boundary.",
-                    0,
-                ))?;
+                let exterior = crate::region_context::untangle::LayoutBoundary {
+                    source: &self.source,
+                    rim: &self.ring,
+                    replaced: &self.faces,
+                    baseline: &self.source.row_cache.contact_baseline(&self.faces),
+                };
+                let ((candidate, _, _, limited, _), ..) =
+                    crate::mixed_search::run(&mut ears, py, search_goal.cloned(), exterior)?
+                        .ok_or(Error::Solve(
+                            "No valid one-triangle placement was found for this boundary.",
+                            0,
+                        ))?;
                 status.limited = limited;
                 candidate
             }
         } else if options.mode != "ADAPTIVE" {
             let ring: Vec<_> = (0..self.ring.len()).collect();
-            let c = || chart.cloned();
-            let axes = if chart.is_some() {
-                Vec::new()
-            } else {
-                options.axes.clone()
-            };
+            let axes = options.axes.clone();
             let mixed = options.mode == "CONCENTRIC_GRID";
             let hints = graph.point_hints(ring.clone(), budget.remaining())?;
             let fixed = |loops: usize, reference: Option<usize>| -> PyResult<Option<Expanded>> {
@@ -514,12 +653,9 @@ impl DiskInput {
                     Some(graph.rim_queue(
                         py,
                         ring.clone(),
-                        None,
                         hints.clone(),
-                        c(),
-                        1.,
                         budget.remaining(),
-                        !working_masks.is_empty(),
+                        !masks.is_empty(),
                     )?)
                 } else {
                     None
@@ -539,10 +675,8 @@ impl DiskInput {
                     mixed,
                     queue.as_mut(),
                     reference,
-                    working_masks.clone(),
+                    masks.to_vec(),
                     MIRROR_DISTANCE,
-                    chart,
-                    1.,
                     axes.clone(),
                     budget.remaining(),
                     search_goal.filter(|_| !axes.is_empty()),
@@ -550,37 +684,28 @@ impl DiskInput {
                 if layout.is_some() || !mixed || loops == 0 {
                     return Ok(layout);
                 }
-                Ok(crate::concentric_grid::select(
+                crate::concentric_grid::select(
                     &graph,
                     py,
                     ring.clone(),
                     normal,
-                    working_masks.clone(),
+                    masks.to_vec(),
                     MIRROR_DISTANCE,
-                    None,
                     hints.clone(),
-                    c(),
-                    1.,
                     budget.remaining(),
                     crate::work_queue::Seam::new(axes.clone(), MIRROR_DISTANCE)?,
                     Some(loops),
-                )?
-                .1)
+                )
             };
             let simple = || -> PyResult<Option<Expanded>> {
-                Ok(graph
-                    .simple_grid(
-                        py,
-                        ring.clone(),
-                        normal,
-                        working_masks.clone(),
-                        None,
-                        c(),
-                        1.,
-                        budget.remaining(),
-                        axes.clone(),
-                    )?
-                    .1)
+                graph.simple_grid(
+                    py,
+                    ring.clone(),
+                    normal,
+                    masks.to_vec(),
+                    budget.remaining(),
+                    axes.clone(),
+                )
             };
             if options.mode == "GRID" {
                 simple()?.ok_or(Error::Solve("No grid fits this border.", 0))?
@@ -603,16 +728,13 @@ impl DiskInput {
                         py,
                         ring.clone(),
                         normal,
-                        working_masks.clone(),
+                        masks.to_vec(),
                         MIRROR_DISTANCE,
-                        None,
                         hints.clone(),
-                        c(),
-                        1.,
                         budget.remaining(),
                         axes.clone(),
                     ) {
-                        Ok((_, v)) => v,
+                        Ok(v) => v,
                         Err(e) if e.is_instance_of::<crate::errors::SolveError>(py) => None,
                         Err(e) => return Err(e.into()),
                     }
@@ -621,9 +743,7 @@ impl DiskInput {
                         py,
                         ring.clone(),
                         normal,
-                        working_masks.clone(),
-                        c(),
-                        1.,
+                        masks.to_vec(),
                         budget.remaining(),
                     )?
                 };
@@ -656,12 +776,10 @@ impl DiskInput {
                 .adaptive_layout(
                     py,
                     normal,
-                    working_masks.clone(),
+                    masks.to_vec(),
                     options.spacing,
                     options.automatic,
                     search.remaining(),
-                    chart.cloned(),
-                    1.,
                     search_goal.cloned(),
                 )?
                 .ok_or(Error::Solve("No adaptive layout fits this border.", 0))?;
@@ -672,9 +790,7 @@ impl DiskInput {
                     py,
                     &candidate,
                     normal,
-                    working_masks.clone(),
-                    chart,
-                    1.,
+                    masks.to_vec(),
                     search_goal,
                     search.remaining(),
                 ) {
@@ -742,58 +858,57 @@ fn complete_candidate(
         budget.remaining()
     };
     let completion_budget = Budget::start(stop);
-    let layout = match target {
-        FitTarget::Chart(chart) => {
-            status.started = true;
-            chart
-                .map_expansion(candidate, 1., &completion_budget)?
-                .ok_or(Error::Solve("Mapped fill folds.", 0))?
-        }
-        FitTarget::Goal(pair) => {
-            let (goal, projection) = pair.as_ref();
-            let (layout, missed, outside, fraction) = projection
-                .complete_owned(candidate, &completion_budget)?
-                .ok_or(Error::Solve("Projected fill folds.", 0))?;
-            status.missed = missed;
-            status.outside = outside;
-            status.fraction = fraction;
-            status.folded = goal.folded;
-            status.started = goal.surface.as_ref().is_some_and(|s| s.distance() > 0.);
-            layout
-        }
-    };
-    let relaxed = if let Some(guide_mesh) = surface {
-        if let Some((scored, relaxed)) = scored_relaxation
-            && scored.input == layout.input
-        {
-            Some(relaxed)
-        } else {
+    let (goal, projection) = target;
+    let (layout, missed, outside, fraction) = projection
+        .complete_owned(candidate, &completion_budget)?
+        .ok_or(Error::Solve("Projected fill folds.", 0))?;
+    status.missed = missed;
+    status.outside = outside;
+    status.fraction = fraction;
+    status.folded = goal.folded;
+    status.started = goal.surface.as_ref().is_some_and(|s| s.distance() > 0.);
+    let relaxation = (|| {
+        if let Some(guide_mesh) = surface {
+            if let Some((scored, relaxed)) = scored_relaxation
+                && scored.input == layout.input
+            {
+                return Ok(Some(relaxed));
+            }
             let guide = crate::physical_relax::guide(guide_mesh, budget)?;
-            Some(
-                crate::physical_relax::run_guided(
-                    &layout,
-                    masks,
-                    MIRROR_DISTANCE,
-                    &[],
-                    budget,
-                    Some(&guide),
-                )?
-                .map_err(|_| Error::Solve("Source relaxation folded a face.", 0))?,
-            )
-        }
-    } else if options.relax {
-        Some(
-            crate::completed_relax::run_owned(
+            let result = crate::physical_relax::run_guided(
                 &layout,
                 masks,
                 MIRROR_DISTANCE,
-                &Budget::start(stop),
-            )?
-            .1
-            .ok_or(Error::Solve("Relaxed fill folds.", 0))?,
-        )
-    } else {
-        None
+                &[],
+                budget,
+                Some(&guide),
+            )?;
+            Ok(Some(result.map_err(|_| {
+                Error::Solve("Source relaxation folded a face.", 0)
+            })?))
+        } else if options.relax {
+            Ok(Some(
+                crate::completed_relax::run_owned(
+                    &layout,
+                    masks,
+                    MIRROR_DISTANCE,
+                    &Budget::start(stop),
+                )?
+                .1
+                .ok_or(Error::Solve("Relaxed fill folds.", 0))?,
+            ))
+        } else {
+            Ok(None)
+        }
+    })();
+    let relaxed = match relaxation {
+        Ok(result) => result,
+        Err(error @ (Error::Timeout | Error::Solve(..) | Error::Reflection)) => {
+            status.unrelaxed = true;
+            status.limited |= error == Error::Timeout;
+            None
+        }
+        Err(error) => return Err(error),
     };
     Ok((layout, relaxed, status))
 }
@@ -814,6 +929,24 @@ pub(crate) struct Finished {
     pub phase: RegionContext,
     pub moved: Vec<(usize, Point)>,
 }
+impl Finished {
+    pub(crate) fn evidence(
+        &self,
+        stage: &'static str,
+        score: crate::candidate_audit::Score,
+        budget: &Budget,
+        labels: &[i32],
+    ) -> crate::candidate_audit::Link {
+        budget.journal.composition(
+            &self.phase,
+            &self.moved,
+            &self.records,
+            stage,
+            score,
+            labels,
+        )
+    }
+}
 pub(crate) fn finish(
     disk: DiskInput,
     py: Python<'_>,
@@ -831,11 +964,23 @@ pub(crate) fn finish(
     let goal = if flat { "FLAT" } else { &options.goal };
     let (layout, relaxed, status) = disk.fit(py, goal, options, &masks, budget, None)?;
     py.detach(|| {
-        finish_geometry(
-            disk, images, maps, options, goal, &members, layout, relaxed, status, budget,
-        )
+        let mut finished = finish_geometry(
+            disk.clone(),
+            images,
+            maps,
+            options,
+            goal,
+            &members,
+            layout,
+            relaxed,
+            status,
+            budget,
+        )?;
+        if goal == "ORIGINAL" && options.guide.is_none() {
+            measure_surface_fit(&disk, &mut finished, budget)?;
+        }
+        Ok(finished)
     })
-    .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -915,7 +1060,7 @@ fn finish_records(
     original_surface: bool,
     stop: &Budget,
 ) -> Result<(RegionContext, Vec<(usize, Point)>), Problem> {
-    let compose = |records: &[Record]| -> Result<_, Problem> {
+    let compose = |records: &mut [Record]| -> Result<_, Problem> {
         let edits = records
             .iter()
             .map(
@@ -964,6 +1109,11 @@ fn finish_records(
             tangent,
             true,
             original_surface,
+            &records
+                .iter()
+                .map(|r| r.1.iter().copied().collect())
+                .collect::<Vec<_>>(),
+            records,
             stop,
         )?;
         if let Some(failure) = failure {
@@ -979,7 +1129,7 @@ fn finish_records(
         .flatten()
         .map(|&f| f as usize)
         .collect();
-    use crate::region_context::untangle::{exterior_contacts, worsened};
+    use crate::region_context::untangle::{exterior_contacts, worsened_pairs};
     let crossed = exterior_contacts(&phase, &created, &moved, stop)?;
     if crossed.is_empty() {
         return Ok((phase, moved));
@@ -987,11 +1137,28 @@ fn finish_records(
     let replaced = records.iter().flat_map(|r| r.1.iter().copied()).collect();
     let before = exterior_contacts(source, &replaced, &[], stop)?;
     let original_rows = origin.faces.clone();
-    let mut turned = worsened(&before, &crossed, |f| original_rows[f] as usize);
+    let crossings = |crossed: &crate::region_context::untangle::Contacts| {
+        worsened_pairs(&before, crossed, |f| original_rows[f] as usize).collect::<Vec<_>>()
+    };
+    let pairs = crossings(&crossed);
+    let mut turned: BTreeSet<_> = pairs.iter().map(|&(inside, _)| inside).collect();
     if turned.is_empty() {
         return Ok((phase, moved));
     }
-    let refusal = || Problem::message("The replacement would cross an unselected face.");
+    let refusal = |pairs: Vec<(usize, usize)>| {
+        let vertices: BTreeSet<_> = pairs
+            .into_iter()
+            .filter_map(|(_, outside)| usize::try_from(original_rows[outside]).ok())
+            .flat_map(|outside| source.corners(outside).iter().map(|&v| v as usize))
+            .collect();
+        if vertices.is_empty() {
+            return Problem::message("The replacement would cross an unselected face.");
+        }
+        Problem::vertices(
+            "The replacement would cross an unselected face. Show Problem Vertices selects the retained face corners.",
+            vertices,
+        )
+    };
     let masks: Vec<_> = maps.iter().map(|(axis, _)| 1u8 << axis).collect();
     if !crate::region_context::untangle::mirrored_faces(
         &phase,
@@ -1001,7 +1168,7 @@ fn finish_records(
         stop,
     )? || turned.iter().any(|&f| phase.corners(f).len() != 4)
     {
-        return Err(refusal());
+        return Err(refusal(pairs));
     }
     // A cyclic rotation gives a nonplanar quad its other tessellation diagonal.
     // Recompose because publication and attribute transfer use the stored cycles.
@@ -1019,13 +1186,14 @@ fn finish_records(
             for &i in &selected {
                 faces[i].rotate_left(1);
             }
-            *layout = Expanded::mapped(n, points, faces);
+            *layout = layout.remapped(n, points, faces);
         }
     }
     let (phase, moved) = compose(records)?;
     let crossed = exterior_contacts(&phase, &created, &moved, stop)?;
-    if !worsened(&before, &crossed, |f| original_rows[f] as usize).is_empty() {
-        return Err(refusal());
+    let pairs = crossings(&crossed);
+    if !pairs.is_empty() {
+        return Err(refusal(pairs));
     }
     if !crate::region_context::untangle::check_changed_faces(
         &phase, &created, &turned, &moved, stop,
@@ -1078,6 +1246,8 @@ pub(crate) fn surroundings(
         tangent,
         false,
         false,
+        &[],
+        &mut [],
         budget,
     )?;
     Ok((
@@ -1089,21 +1259,24 @@ pub(crate) fn surroundings(
     ))
 }
 
-/// A finished two-rim fill: the spliced mesh, moved surroundings, its records, and for a
-/// Density request the face sizes before and after, followed by the search limit.
+/// A finished two-rim fill: the spliced mesh, moved surroundings, its records, for a
+/// Density request the face sizes before and after, the search limit, the goal shaping
+/// fraction and the layout's choices.
 pub(crate) type BandFill = (
     crate::mesh_input::Composition,
     Vec<(usize, Point)>,
     Vec<Record>,
     Option<((f64, f64), (f64, f64))>,
     bool,
+    f64,
+    BandChoices,
 );
 
 /// Fill the strip between two fixed rims, with its mirrored copies, as one finished result.
 ///
-/// The first band is planned; Relax Interior smooths it against the faces it replaces;
-/// a strip that crosses itself is refused. Each mirrored band receives the reflected
-/// layout. Both rims stay fixed while the surroundings relax.
+/// The first band is planned in its `style`; Relax Interior smooths it against the faces
+/// it replaces; a strip that crosses itself is refused. Each mirrored band receives the
+/// reflected layout. Both rims stay fixed while the surroundings relax.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_band(
     source: &RegionContext,
@@ -1113,17 +1286,21 @@ pub(crate) fn fill_band(
     initial: Vec<(usize, Point)>,
     masks: Vec<u8>,
     density: f64,
+    goal: &str,
+    axes: Vec<usize>,
     allow_tris: bool,
     count_target: bool,
     scan: i32,
     relax: bool,
     layers: usize,
+    move_boundary: bool,
     tangent: bool,
     maps: crate::source_constraints::Maps,
     measure: Option<(bool, f64)>,
+    style: &BandStyle,
     budget: &Budget,
 ) -> PyResult<BandFill> {
-    let (phase, moved, records, sizes, limited) = band_finished(
+    let (phase, moved, records, sizes, limited, shape_fraction, choices) = band_finished(
         source,
         py,
         band,
@@ -1131,14 +1308,19 @@ pub(crate) fn fill_band(
         initial,
         masks,
         density,
+        goal,
+        axes,
         allow_tris,
         count_target,
         scan,
+        true,
         relax,
         layers,
+        move_boundary,
         tangent,
         maps,
         measure,
+        style,
         budget,
     )?;
     Ok((
@@ -1147,18 +1329,160 @@ pub(crate) fn fill_band(
         records,
         sizes,
         limited,
+        shape_fraction,
+        choices,
     ))
 }
 
 /// A finished two-rim fill before it is exported: the spliced phase, moved surroundings,
-/// records, Density sizes and the search limit.
+/// records, Density sizes, the search limit, the goal shaping fraction and the layout's
+/// choices.
 pub(crate) type BandFinished = (
     RegionContext,
     Vec<(usize, Point)>,
     Vec<Record>,
     Option<((f64, f64), (f64, f64))>,
     bool,
+    f64,
+    BandChoices,
 );
+
+/// What a band fill decided beyond its geometry: the Concentric row count it fitted, and
+/// the face slots every band copy takes when it keeps the material borders.
+pub(crate) type BandChoices = (Option<usize>, Option<Vec<i32>>);
+
+/// How a two-rim fill chooses its layout beyond the density target.
+#[derive(Clone, Default)]
+pub(crate) struct BandStyle {
+    /// The interior mode: Concentric modes fill a band with collar rows.
+    pub mode: String,
+    /// An explicit Concentric loop count.
+    pub loops: Option<usize>,
+    /// The first band's face slots, in face order, when the fill keeps material borders.
+    pub slots: Option<Vec<i32>>,
+}
+
+impl BandStyle {
+    fn concentric(&self) -> bool {
+        matches!(self.mode.as_str(), "CONCENTRIC" | "CONCENTRIC_GRID")
+    }
+
+    /// The rows a Concentric band is asked for: its loops plus one, or two collar rows on
+    /// a band with more than two rims.
+    fn collar_rows(&self, rims: usize) -> Option<usize> {
+        (self.concentric() && (rims > 2 || self.loops.is_some()))
+            .then(|| self.loops.map_or(2, |loops| loops + 1))
+    }
+}
+
+/// Vertices on an edge whose two faces carry different slots.
+pub(crate) fn seam_vertices(faces: &[Vec<usize>], slots: &[i32]) -> Vec<usize> {
+    let mut owners: HashMap<(usize, usize), i32> = HashMap::new();
+    let mut fixed = BTreeSet::new();
+    for (face, &slot) in faces.iter().zip(slots) {
+        for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+            if *owners.entry((a.min(b), a.max(b))).or_insert(slot) != slot {
+                fixed.extend([a, b]);
+            }
+        }
+    }
+    fixed.into_iter().collect()
+}
+
+/// The band layout for `style`: material domains joined across the band, or rows,
+/// with a Concentric band retried without collar rows when no count was requested.
+#[allow(clippy::too_many_arguments)]
+fn band_plan(
+    source: &RegionContext,
+    py: Python<'_>,
+    rings: &[Vec<usize>],
+    faces: &[usize],
+    initial: &[(usize, Point)],
+    masks: &[u8],
+    density: f64,
+    allow_tris: bool,
+    count_target: bool,
+    scan: i32,
+    axes: &[usize],
+    widen: bool,
+    style: &BandStyle,
+    maps: &crate::source_constraints::Maps,
+    budget: &Budget,
+) -> PyResult<(crate::band_build::BandPlan, BandChoices)> {
+    if let Some(slots) = &style.slots {
+        let current = py.detach(|| source.with_mesh(&source.mesh.updated(initial)?))?;
+        let mut ordered: Vec<_> = faces.iter().copied().zip(slots.iter().copied()).collect();
+        ordered.sort_unstable();
+        let (layout, materials, limited) = crate::disk_input::fit_band_materials(
+            &current,
+            py,
+            rings.to_vec(),
+            ordered.iter().map(|&(f, _)| f).collect(),
+            ordered.iter().map(|&(_, s)| s).collect(),
+            style.mode.clone(),
+            style.loops.filter(|_| style.concentric()),
+            density,
+            allow_tris,
+            count_target,
+            masks.to_vec(),
+            axes.to_vec(),
+            maps.clone(),
+            budget,
+        )?;
+        let record = report(
+            py,
+            py.detach(|| {
+                crate::band_build::source_record(&current, rings, faces, &Budget::start(None))
+            }),
+        )?;
+        let plan = crate::band_build::BandPlan {
+            layout,
+            record,
+            limited,
+            fitted_rows: None,
+        };
+        return Ok((plan, (None, Some(materials))));
+    }
+    let collar = style.collar_rows(rings.len());
+    let prepare = |rows: Option<usize>| {
+        crate::band_build::prepare(
+            source,
+            py,
+            rings.to_vec(),
+            faces.to_vec(),
+            initial.to_vec(),
+            masks.to_vec(),
+            density,
+            allow_tris,
+            count_target,
+            scan,
+            None,
+            axes.to_vec(),
+            rows,
+            rows.is_some(),
+            widen,
+            true,
+            budget.remaining(),
+        )
+    };
+    let Some(rows) = collar else {
+        return Ok((prepare(None)?, (None, None)));
+    };
+    let plan = match prepare(Some(rows)) {
+        Ok(plan) => plan,
+        // Without a requested count, a band that cannot take collar rows uses plain rows.
+        Err(error)
+            if style.loops.is_none()
+                && (error.is_instance_of::<crate::errors::SolveError>(py)
+                    || error.is_instance_of::<crate::errors::ReflectionError>(py)) =>
+        {
+            prepare(None)?
+        }
+        Err(error) => return Err(error),
+    };
+    let fitted = plan.fitted_rows.unwrap_or(1);
+    Ok((plan, (Some(fitted), None)))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn band_finished(
@@ -1169,33 +1493,48 @@ pub(crate) fn band_finished(
     initial: Vec<(usize, Point)>,
     masks: Vec<u8>,
     density: f64,
+    goal: &str,
+    axes: Vec<usize>,
     allow_tris: bool,
     count_target: bool,
     scan: i32,
+    widen: bool,
     relax: bool,
     layers: usize,
+    move_boundary: bool,
     tangent: bool,
     maps: crate::source_constraints::Maps,
     measure: Option<(bool, f64)>,
+    style: &BandStyle,
     budget: &Budget,
 ) -> PyResult<BandFinished> {
     let (rings, faces) = band;
-    let plan = crate::band_build::prepare(
+    let rims = crate::band_goal::local_rings(&rings);
+    let (mut plan, choices) = band_plan(
         source,
         py,
-        rings,
-        faces.clone(),
-        initial.clone(),
-        masks.clone(),
+        &rings,
+        &faces,
+        &initial,
+        &masks,
         density,
         allow_tris,
         count_target,
         scan,
-        None,
-        budget.remaining(),
+        &axes,
+        widen,
+        style,
+        &maps,
+        budget,
     )?;
-    let limited = plan.limited;
-    let relaxed = if relax {
+    // Relax Interior keeps the material interfaces where the layout put them.
+    let fixed = choices
+        .1
+        .as_ref()
+        .map_or_else(Vec::new, |slots| seam_vertices(&plan.layout.input.2, slots));
+    let mut limited = plan.limited;
+    let mut relaxed = if relax {
+        let relax_stop = budget.fraction(0.5);
         let smoothed = py.detach(|| -> Result<_, Error> {
             let guide = if faces.is_empty() {
                 None
@@ -1218,21 +1557,76 @@ pub(crate) fn band_finished(
                         })
                         .collect(),
                 );
-                Some(crate::physical_relax::guide(&mesh, budget)?)
+                Some(crate::physical_relax::guide(&mesh, &relax_stop)?)
             };
             crate::physical_relax::run_guided(
                 &plan.layout,
                 &masks,
                 MIRROR_DISTANCE,
-                &[],
-                budget,
+                &fixed,
+                &relax_stop,
                 guide.as_ref(),
             )
-        })?;
-        Some(smoothed.map_err(|refusal| refusal.error())?)
+        });
+        match smoothed {
+            Ok(Ok(candidate)) => {
+                let current = py.detach(|| source.with_mesh(&source.mesh.updated(&initial)?))?;
+                let replaced = faces.iter().copied().collect();
+                let baseline = std::sync::OnceLock::new();
+                let exterior = crate::region_context::untangle::LayoutBoundary {
+                    source: &current,
+                    rim: &plan.record.0,
+                    replaced: &replaced,
+                    baseline: &baseline,
+                };
+                let (_, points, cycles) = candidate.input.as_ref();
+                let clear = py.detach(|| -> Result<bool, Error> {
+                    Ok(
+                        crate::band_intersection::valid(points, cycles, &relax_stop)?
+                            && exterior.clear(points, cycles, &relax_stop)?,
+                    )
+                });
+                match clear {
+                    Ok(true) => Some(candidate),
+                    Ok(false) => None,
+                    Err(Error::Timeout) => {
+                        limited = true;
+                        None
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(Err(_)) => None,
+            Err(Error::Timeout) => {
+                limited = true;
+                None
+            }
+            Err(e) => return Err(e.into()),
+        }
     } else {
         None
     };
+    // Search has returned a layout. As for an Adaptive disk (`finish_geometry`), its goal
+    // shaping, checks, reflected copies and Surrounding Relaxation finish even if comparing
+    // later offers used up the search time. Only an enclosing search's stop, when one
+    // exists (a Density walk), still cancels them.
+    let budget = &Budget::start(None);
+    let mut shape_fraction = 1.;
+    if goal != "ORIGINAL" {
+        let fitted = relaxed.as_mut().unwrap_or(&mut plan.layout);
+        (*fitted, shape_fraction) = py.detach(|| {
+            let current = source.with_mesh(&source.mesh.updated(&initial)?)?;
+            crate::band_goal::shape(
+                fitted,
+                &rims,
+                &current,
+                &plan.record.0,
+                &faces,
+                goal,
+                budget,
+            )
+        })?;
+    }
     let layout = relaxed.as_ref().unwrap_or(&plan.layout).clone();
     let clear =
         py.detach(|| crate::band_intersection::valid(&layout.input.1, &layout.input.2, budget))?;
@@ -1279,6 +1673,11 @@ pub(crate) fn band_finished(
             count_target,
             scan,
             Some((mask, layout.input.as_ref().clone())),
+            axes.clone(),
+            None,
+            false,
+            false,
+            false,
             budget.remaining(),
         )?;
         records.push(record(copy, None, selected));
@@ -1291,44 +1690,66 @@ pub(crate) fn band_finished(
                 &mut records,
                 maps,
                 layers,
-                false,
+                move_boundary,
                 tangent,
-                true,
+                goal == "ORIGINAL",
                 budget,
             )
         }),
     )?;
-    let sizes = measure
-        .map(|(fine_end, _)| -> Result<_, Error> {
-            let replaced: Vec<_> = records.iter().flat_map(|r| r.1.iter().copied()).collect();
-            let created: Vec<_> = phase
-                .origin
-                .as_ref()
-                .unwrap()
-                .created
-                .iter()
-                .flatten()
-                .map(|&f| f as usize)
-                .collect();
-            let finished;
-            let scored = if moved.is_empty() {
-                &phase
-            } else {
-                finished = phase.with_mesh(&phase.mesh.updated(&moved)?)?;
-                &finished
-            };
-            Ok((
-                crate::density_inset::region_sizes(source, &replaced, &HashMap::new(), fine_end)?,
-                crate::density_inset::region_sizes(scored, &created, &HashMap::new(), fine_end)?,
-            ))
-        })
-        .transpose()?;
+    let (phase_ref, moved_ref, records_ref) = (&phase, &moved, &records);
+    let sizes = py.detach(|| {
+        let (phase, moved, records) = (phase_ref, moved_ref, records_ref);
+        measure
+            .map(|(fine_end, _)| -> Result<_, Error> {
+                let replaced: Vec<_> = records.iter().flat_map(|r| r.1.iter().copied()).collect();
+                let created: Vec<_> = phase
+                    .origin
+                    .as_ref()
+                    .unwrap()
+                    .created
+                    .iter()
+                    .flatten()
+                    .map(|&f| f as usize)
+                    .collect();
+                let finished;
+                let scored = if moved.is_empty() {
+                    phase
+                } else {
+                    finished = phase.with_mesh(&phase.mesh.updated(moved)?)?;
+                    &finished
+                };
+                Ok((
+                    crate::density_inset::region_sizes(
+                        source,
+                        &replaced,
+                        &HashMap::new(),
+                        fine_end,
+                    )?,
+                    crate::density_inset::region_sizes(
+                        scored,
+                        &created,
+                        &HashMap::new(),
+                        fine_end,
+                    )?,
+                ))
+            })
+            .transpose()
+    })?;
     if let Some(((before, after), (_, factor))) = sizes.zip(measure)
         && let Some(reason) = crate::density_inset::coarsening(count_target, factor, before, after)
     {
         return Err(crate::errors::SolveError::new_err(reason));
     }
-    Ok((phase, moved, records, sizes, limited))
+    Ok((
+        phase,
+        moved,
+        records,
+        sizes,
+        limited,
+        shape_fraction,
+        choices,
+    ))
 }
 
 /// How one ordinary Original Surface disk gets its layout.
@@ -1336,56 +1757,15 @@ pub(crate) fn band_finished(
 pub(crate) enum Family {
     /// Rows constructed directly on the selected 3D triangles.
     Rows,
-    /// Flat connectivity planned in the rim plane and fitted to the surface.
-    Plane,
-    /// Flat connectivity planned on the developed outline and transferred.
-    Developed,
-    /// A layout planned in the disk chart or the working plane and mapped back.
-    Planned,
 }
 
 const ROWS_REFUSED: &str =
-    "The 3D planner could not fit this Original Surface patch. Please report this as a bug.";
-const ASYMMETRIC: &str = "The fitted rim layout does not preserve mesh symmetry.";
-/// Prefix of a refusal that lists the reason each layout family gave.
-const NO_LAYOUT: &str = "No tested layout passed its checks. ";
+    "The search found no usable fill for this patch with Goal Shape set to Original Surface.";
 
-/// The Flat layout a transfer family fits to the surface, planned on `ctx`'s coordinates.
 #[allow(clippy::too_many_arguments)]
-fn template(
-    ctx: &RegionContext,
-    py: Python<'_>,
-    ring: &[usize],
-    faces: &BTreeSet<usize>,
-    masks: &[u8],
-    options: &Options,
-    budget: &Budget,
-) -> Result<(Expanded, FitStatus), FitFailure> {
-    let flat = super::prepare_owned(
-        ctx,
-        ring.to_vec(),
-        faces.iter().copied().collect(),
-        Vec::new(),
-        masks.to_vec(),
-        "FLAT",
-        false,
-        Some(faces.iter().copied().collect()),
-        budget.remaining(),
-        Some(false),
-        &options.axes,
-        None,
-        false,
-        None,
-        false,
-        None,
-    )?;
-    let (layout, _, status) = flat.fit(py, "FLAT", options, masks, budget, None)?;
-    Ok((layout, status))
-}
-
 impl DiskInput {
     /// The selected faces as the guide mesh Relax Interior smooths a fitted layout on.
-    fn source_surface(&self) -> crate::physical_relax::GuideMesh {
+    pub(super) fn source_surface(&self) -> crate::physical_relax::GuideMesh {
         let keys: BTreeSet<_> = self
             .faces
             .iter()
@@ -1406,269 +1786,12 @@ impl DiskInput {
                 .collect(),
         )
     }
-
-    /// One family's layout for this disk, with its smoothed form when requested.
-    #[allow(clippy::too_many_arguments)]
-    fn family_layout(
-        &self,
-        py: Python<'_>,
-        family: Family,
-        level: Option<i32>,
-        masks: &[u8],
-        mirrors: &[(usize, &[i32])],
-        options: &Options,
-        budget: &Budget,
-    ) -> Result<Fitted, FitFailure> {
-        let unrelaxed = Options {
-            relax: false,
-            ..options.clone()
-        };
-        // A source comparison plans its templates at a stated coarseness: a level, or
-        // the automatic choice for a negative one. Density does not apply to them.
-        let unrelaxed = match level {
-            Some(level) => Options {
-                automatic: level < 0,
-                spacing: usize::try_from(level).unwrap_or(AUTOMATIC_COARSE_START),
-                density: None,
-                ..unrelaxed
-            },
-            None => unrelaxed,
-        };
-        let (layout, mut status) = match family {
-            // Simple Fill's rows are the grid inset on the source faces with no rings.
-            Family::Rows if options.mode == "GRID" => {
-                let (layout, loops) = py.detach(|| {
-                    surface_rows::inset(
-                        self,
-                        true,
-                        Some(0),
-                        masks,
-                        &options.axes,
-                        options.relax,
-                        options.allow_tris,
-                        budget,
-                    )
-                })?;
-                let status = FitStatus {
-                    fraction: 1.,
-                    started: true,
-                    loops: Some(loops),
-                    ..Default::default()
-                };
-                return Ok((layout, None, status));
-            }
-            Family::Rows => {
-                let fitted = py
-                    .detach(|| self.prepared_fit("ORIGINAL", options, masks, budget))?
-                    .ok_or(Error::Solve(ROWS_REFUSED, 0))?;
-                return Ok(fitted);
-            }
-            Family::Planned => {
-                let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
-                let mut concave_chart = false;
-                return loop {
-                    let started = trace.then(std::time::Instant::now);
-                    let mut disk = super::prepare_owned(
-                        &self.source,
-                        self.ring.clone(),
-                        self.faces.iter().copied().collect(),
-                        Vec::new(),
-                        masks.to_vec(),
-                        "ORIGINAL",
-                        false,
-                        Some(self.faces.iter().copied().collect()),
-                        budget.remaining(),
-                        Some(false),
-                        &options.axes,
-                        None,
-                        false,
-                        None,
-                        false,
-                        Some(concave_chart),
-                    )?;
-                    // Surface rows are their own family; this one plans in working coordinates.
-                    disk.row_probe = options.row_request("ORIGINAL");
-                    trace_duration(started, "planned input");
-                    let started = trace.then(std::time::Instant::now);
-                    let fit = disk.fit(py, "ORIGINAL", options, masks, budget, None);
-                    trace_duration(started, "planned fit");
-                    match fit {
-                        Err(e) if e.refused(py) && disk.planar_concave && !concave_chart => {
-                            concave_chart = true
-                        }
-                        result => break result,
-                    }
-                };
-            }
-            Family::Plane => {
-                let (flat, status) = template(
-                    &self.source,
-                    py,
-                    &self.ring,
-                    &self.faces,
-                    masks,
-                    &unrelaxed,
-                    budget,
-                )?;
-                let layout = py.detach(|| {
-                    fit_connectivity(
-                        &self.source,
-                        self.ring.clone(),
-                        self.faces.clone(),
-                        flat.input.2.clone(),
-                        flat.input.1.clone(),
-                        budget,
-                    )
-                })?;
-                (layout, status)
-            }
-            Family::Developed => {
-                let chart = py.detach(|| Developed::shared(self, budget))?;
-                let (coordinates, axes) = py.detach(|| -> Result<_, Error> {
-                    let raw = chart.chart(budget)?;
-                    if !mirrors.is_empty()
-                        && let Some(aligned) = chart.aligned_all(&raw, mirrors, budget)?
-                    {
-                        return Ok((aligned, mirrors.iter().map(|&(a, _)| a).collect()));
-                    }
-                    Ok((raw, Vec::new()))
-                })?;
-                let developed = self
-                    .source
-                    .with_mesh(&self.source.mesh.updated(&coordinates)?)?;
-                // The chart supplies connectivity. An edge rotation scored on this
-                // artificial plane can make the same cells miss the physical surface.
-                let planning = Options {
-                    guided: false,
-                    axes: Vec::new(),
-                    ..unrelaxed
-                };
-                let chart_masks = if axes.is_empty() { &[] } else { masks };
-                let mut targets = vec![planning.trial_factor];
-                if planning
-                    .density
-                    .is_some_and(|(f, scan)| f > 1. && scan == 0)
-                    && planning.trial_factor > 1.
-                {
-                    targets.extend(
-                        crate::density_inset::density_neighborhoods(planning.trial_factor, -1)?
-                            .into_iter()
-                            .map(|(_, anchor, _)| anchor)
-                            .filter(|&f| f > 1. && f < planning.trial_factor)
-                            .take(5),
-                    );
-                }
-                let mut first = None;
-                let mut result = None;
-                for trial_factor in targets {
-                    budget.check()?;
-                    let planning = Options {
-                        trial_factor,
-                        ..planning.clone()
-                    };
-                    let trial = (|| {
-                        // Charting can use up the comparison window. A Flat plan that
-                        // inherited it would discard its provisional template.
-                        let (flat, status) = crate::budget::with_fresh_refinement(|| {
-                            template(
-                                &developed,
-                                py,
-                                &self.ring,
-                                &self.faces,
-                                chart_masks,
-                                &planning,
-                                budget,
-                            )
-                        })?;
-                        let layout = py.detach(|| {
-                            chart.transfer(
-                                flat.input.1.clone(),
-                                flat.input.2.clone(),
-                                &axes,
-                                budget,
-                            )
-                        })?;
-                        Ok::<_, FitFailure>((layout, status))
-                    })();
-                    match trial {
-                        Ok((layout, status)) => {
-                            let advances = layout.input.2.len() > self.faces.len();
-                            if result.is_none() || advances {
-                                result = Some((layout, status));
-                            }
-                            if advances {
-                                break;
-                            }
-                        }
-                        Err(e) if e.skip_candidate(py) => {
-                            first.get_or_insert(e);
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                result.ok_or_else(|| {
-                    first.unwrap_or_else(|| {
-                        Error::Solve("No developed layout fits the selected surface.", 0).into()
-                    })
-                })?
-            }
-        };
-        py.detach(|| -> Result<Fitted, Error> {
-            if !masks.is_empty()
-                && matches!(
-                    crate::circle_construction::correspondence(&layout, masks, budget, false),
-                    Err(Error::Solve(..) | Error::Reflection)
-                )
-            {
-                return Err(Error::Solve(ASYMMETRIC, 0));
-            }
-            if !crate::work_queue::preserves_seam(
-                &layout.input.1,
-                &layout.input.2,
-                &options.axes,
-                MIRROR_DISTANCE,
-            ) {
-                return Err(Error::Solve(ASYMMETRIC, 0));
-            }
-            status.started = true;
-            if !options.relax {
-                return Ok((layout, None, status));
-            }
-            // Relax Interior applies to a transferred layout as it does to surface rows.
-            // A refused smoothing step keeps the checked, unsmoothed fit.
-            let guide = crate::physical_relax::guide(&self.source_surface(), budget)?;
-            let relaxed = crate::physical_relax::run_guided(
-                &layout,
-                masks,
-                MIRROR_DISTANCE,
-                &[],
-                budget,
-                Some(&guide),
-            )?
-            .ok();
-            status.unrelaxed = relaxed.is_none();
-            Ok((layout, relaxed, status))
-        })
-        .map_err(Into::into)
-    }
-}
-
-/// Finish one family's layout for `disk` into a composed, border-finished phase.
-fn trace_duration(start: Option<std::time::Instant>, stage: &str) {
-    if let Some(start) = start {
-        eprintln!(
-            "fill {stage} elapsed_ms={:.3}",
-            start.elapsed().as_secs_f64() * 1000.
-        );
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finish_family(
     disk: &DiskInput,
     py: Python<'_>,
-    family: Family,
-    level: Option<i32>,
     images: &[Image],
     maps: &crate::source_constraints::Maps,
     options: &Options,
@@ -1679,86 +1802,60 @@ fn finish_family(
         .iter()
         .filter_map(|(r, _, m, _)| (*m != 0 && r.iter().all(|v| members.contains(v))).then_some(*m))
         .collect();
-    // A developed chart keeps a single mirror as a reflection of one chart axis.
-    let axes: BTreeSet<usize> = masks
-        .iter()
-        .flat_map(|&m| (0..3usize).filter(move |a| m & (1 << a) != 0))
-        .collect();
-    // A developed chart can keep one or two perpendicular mirrors as reflections.
-    let mut mirrors = Vec::new();
-    if (1..=2).contains(&axes.len()) {
-        for &axis in &axes {
-            if let Some((_, map)) = maps.iter().find(|(a, _)| *a == axis) {
-                mirrors.push((axis, &map[..]));
-            }
-        }
-        if mirrors.len() != axes.len() {
-            mirrors.clear();
-        }
-    }
-    let (layout, relaxed, status) =
-        disk.family_layout(py, family, level, &masks, &mirrors, options, budget)?;
-    let started = (family == Family::Planned
-        && std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some())
-    .then(std::time::Instant::now);
-    let result = py
-        .detach(|| {
-            finish_geometry(
-                disk.clone(),
-                images.to_vec(),
-                maps.clone(),
-                options,
-                "ORIGINAL",
-                &members,
-                layout,
-                relaxed,
-                status,
+    let (layout, relaxed, status) = if options.mode == "GRID" {
+        let (layout, loops) = py.detach(|| {
+            surface_rows::inset(
+                disk,
+                true,
+                Some(0),
+                &masks,
+                &options.axes,
+                options.relax,
+                options.allow_tris,
                 budget,
             )
-        })
-        .map_err(Into::into);
-    trace_duration(started, "planned finish");
-    result
-}
-
-/// A working-coordinate layout must cover the same physical surface as rows.
-fn check_planned_coverage(
-    disk: &DiskInput,
-    finished: &Finished,
-    budget: &Budget,
-) -> Result<(), FitFailure> {
-    let record = &finished.records[0];
-    if !surface_rows::covers_disk(disk, record.6.as_ref().unwrap_or(&record.5), budget)? {
-        return Err(Error::Solve(
-            crate::errors::reason::SPANS_TOO_FAR,
-            crate::errors::reason::SURFACE_MISS,
+        })?;
+        let status = FitStatus {
+            fraction: 1.,
+            started: true,
+            loops: Some(loops),
+            ..Default::default()
+        };
+        (layout, None, status)
+    } else {
+        py.detach(|| disk.prepared_fit("ORIGINAL", options, &masks, budget))?
+            .ok_or(Error::Solve(ROWS_REFUSED, 0))?
+    };
+    py.detach(|| {
+        finish_geometry(
+            disk.clone(),
+            images.to_vec(),
+            maps.clone(),
+            options,
+            "ORIGINAL",
+            &members,
+            layout,
+            relaxed,
+            status,
+            budget,
         )
-        .into());
-    }
-    Ok(())
+    })
+    .map_err(Into::into)
 }
 
-#[derive(Default)]
-struct DensityDistribution {
-    reversed: bool,
-    concentrated: bool,
-    uneven: bool,
-    deviation: Option<f64>,
-}
-
-fn density_distribution(
+fn concentrated_density(
     disk: &DiskInput,
     finished: &Finished,
     options: &Options,
     area: Option<f64>,
     budget: &Budget,
-) -> Result<DensityDistribution, Error> {
-    use crate::density_inset::{physical_fit, region_sizes, reversed_spacing};
+) -> Result<bool, Error> {
+    use crate::density_inset::{physical_fit, region_sizes};
     let Some((factor, scan)) = options.density else {
-        return Ok(DensityDistribution::default());
+        return Ok(false);
     };
     if factor == 1. {
-        return Ok(DensityDistribution::default());
+        return Ok(false);
     }
     let replaced: Vec<_> = finished
         .records
@@ -1798,7 +1895,6 @@ fn density_distribution(
         })
         .transpose()?
         .flatten();
-    let uneven = factor >= 1.5 && physical.is_some_and(|(_, error)| error > 2.);
     let concentrated = ratio >= 1.5
         && physical.is_some_and(|(relative, error)| {
             relative < 0.5
@@ -1807,25 +1903,15 @@ fn density_distribution(
                     && after.0 > 0.
                     && before.0 / after.0 < ratio.sqrt())
         });
-    Ok(DensityDistribution {
-        reversed: reversed_spacing(factor, before, after),
-        concentrated,
-        uneven,
-        deviation: physical.map(|(_, error)| error),
-    })
+    Ok(concentrated)
 }
 
-/// Compare the layout families of one ordinary Original Surface disk and finish the best.
-///
-/// Surface rows are preferred for a Density request, a surface that is not a single
-/// sheet under its rim plane, and a manual coarseness above one; a single sheet also
-/// tries Flat connectivity. Every disk then tries the developed transfer. Numeric
-/// Density with a surrounding reference compares physical spacing and count error.
-/// Count and measured layout decide other comparisons. A manual coarseness is
-/// defined by surface rows, so their count is the reference. The first success opens
-/// the refinement window for the rest. When every fitted family refuses, planning in working
-/// coordinates follows with a fresh window, because one the refusals used up would make
-/// its search keep the first improvement over the source.
+/// Measures a fill as the border search measures its winner; alternatives call it on
+/// the threads that fitted them.
+pub(crate) type Score<'a> =
+    &'a (dyn Fn(Python<'_>, &Finished) -> PyResult<crate::result_quality::Quality> + Sync);
+
+/// Rebuild and validate an Original Surface disk using 3D rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn contest(
     disk: &DiskInput,
@@ -1834,7 +1920,7 @@ pub(crate) fn contest(
     maps: &crate::source_constraints::Maps,
     options: &Options,
     density_area: Option<f64>,
-    score: &mut dyn FnMut(&Finished) -> PyResult<crate::result_quality::Quality>,
+    score: Score<'_>,
     tried: &mut Vec<(Family, Option<usize>)>,
     budget: &Budget,
 ) -> Result<(Finished, Family), FitFailure> {
@@ -1872,13 +1958,52 @@ pub(crate) fn contest(
     // A moved rim changes the cells Relax Interior was fitted against. Score the
     // completed patch so a worse interior cannot replace the checked fill.
     match smoothed(disk, py, images, maps, options, &finished, budget) {
-        Ok(relaxed) => {
-            if !options.move_boundary
-                || score(&relaxed)?
-                    .improved_cost(Some(score(&finished)?.cost()))
-                    .is_some()
-            {
+        Ok(mut relaxed) => {
+            let baseline = finished
+                .status
+                .surface_gap
+                .map_or(0., |(gap, target)| gap - target);
+            match py.detach(|| surface_rows::fit_excess(disk, &relaxed, budget)) {
+                Ok((gap, target, source_gap)) if gap - target <= baseline => {
+                    relaxed.status.source_gap = source_gap;
+                    relaxed.status.surface_gap = (gap > target).then_some((gap, target));
+                    relaxed.status.surface_unmeasured = false;
+                }
+                result @ (Ok(_) | Err(Error::Timeout)) => {
+                    finished.status.limited |= result == Err(Error::Timeout);
+                    finished.status.unrelaxed = true;
+                    return Ok((finished, family));
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if !options.move_boundary {
                 return Ok((relaxed, family));
+            }
+            if !finished.status.surface_unmeasured {
+                let rate = |fit: &mut Finished,
+                            parent: Option<crate::candidate_audit::Link>|
+                 -> PyResult<_> {
+                    let q = score(py, fit)?;
+                    let rank = q.placement(fit.status.source_gap, budget);
+                    let evidence = crate::candidate_audit::Score::ranked(rank);
+                    let record = &mut fit.records[0];
+                    let layout = record.6.as_mut().unwrap_or(&mut record.5);
+                    let link = budget.journal.placement(
+                        &fit.phase,
+                        &fit.moved,
+                        "relaxation comparison",
+                        evidence,
+                        &[],
+                        layout.candidate.clone().into_iter().chain(parent),
+                    );
+                    layout.candidate = Some(link.clone());
+                    Ok((rank.cost, link))
+                };
+                let (old, parent) = rate(&mut finished, None)?;
+                let (new, _) = rate(&mut relaxed, Some(parent))?;
+                if crate::result_quality::Quality::improved_cost(new, Some(old)).is_some() {
+                    return Ok((relaxed, family));
+                }
             }
             finished.status.unrelaxed = true;
             Ok((finished, family))
@@ -1949,46 +2074,14 @@ fn smoothed(
 fn prepare_family(
     disk: &DiskInput,
     py: Python<'_>,
-    family: Family,
     images: &[Image],
     maps: &crate::source_constraints::Maps,
     options: &Options,
     density_area: Option<f64>,
     attempt: &Budget,
     stop: &Budget,
-) -> Result<(Finished, DensityDistribution), FitFailure> {
-    let corrected = if family == Family::Developed
-        && options.inset
-        && let (Some((factor, 0)), Some(area)) = (options.density, density_area)
-        && options.trial_factor > 1.
-        && let Some((physical, _)) = py.detach(|| {
-            crate::density_inset::physical_fit(
-                &disk.source,
-                disk.faces.iter().copied(),
-                area / factor,
-                |v| disk.source.point(v),
-                attempt,
-            )
-        })? {
-        // A template can only realize discrete counts. Use the gap in
-        // measured spacing as well as the area-derived count estimate.
-        Some(Options {
-            trial_factor: (options.trial_factor / physical).sqrt(),
-            ..options.clone()
-        })
-    } else {
-        None
-    };
-    let finished = finish_family(
-        disk,
-        py,
-        family,
-        None,
-        images,
-        maps,
-        corrected.as_ref().unwrap_or(options),
-        attempt,
-    )?;
+) -> Result<Finished, FitFailure> {
+    let mut finished = finish_family(disk, py, images, maps, options, attempt)?;
     if options.density.is_some() {
         let replaced = finished.records.iter().map(|record| record.1.len()).sum();
         let made = finished
@@ -2003,24 +2096,187 @@ fn prepare_family(
             .into());
         }
     }
-    if family == Family::Planned && (options.density.is_some() || options.mode == "ADAPTIVE") {
-        let started = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW")
-            .is_some()
-            .then(std::time::Instant::now);
-        check_planned_coverage(disk, &finished, attempt)?;
-        trace_duration(started, "planned coverage");
-    }
-    let spacing = if options.inset {
-        py.detach(|| density_distribution(disk, &finished, options, density_area, stop))?
-    } else {
-        DensityDistribution::default()
-    };
-    if spacing.concentrated {
+    let concentrated = options.inset
+        && options.density.is_some_and(|(_, scan)| scan != 0)
+        && py.detach(|| concentrated_density(disk, &finished, options, density_area, stop))?;
+    py.detach(|| measure_surface_fit(disk, &mut finished, attempt))?;
+    if concentrated {
         return Err(Problem::message(
             "The fill would concentrate the extra faces in too little of the patch to achieve the requested density across it."
         ).into());
     }
-    Ok((finished, spacing))
+    Ok(finished)
+}
+
+fn measure_surface_fit(
+    disk: &DiskInput,
+    finished: &mut Finished,
+    budget: &Budget,
+) -> Result<(), Error> {
+    match surface_rows::fit_excess(disk, finished, budget) {
+        Ok((gap, target, source_gap)) => {
+            finished.status.source_gap = source_gap;
+            finished.status.surface_gap = (gap > target).then_some((gap, target));
+            finished.status.surface_unmeasured = false;
+        }
+        Err(Error::Timeout) => {
+            finished.status.limited = true;
+            finished.status.surface_unmeasured = true;
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn balance_density(
+    disk: &DiskInput,
+    images: &[Image],
+    maps: &crate::source_constraints::Maps,
+    options: &Options,
+    target_area: f64,
+    original: &mut Finished,
+    budget: &Budget,
+) -> Result<Option<Finished>, FitFailure> {
+    let measure = |finished: &mut Finished| -> Result<Option<(f64, f64)>, Error> {
+        let phase = &finished.phase;
+        let moved: HashMap<_, _> = finished.moved.iter().copied().collect();
+        let faces = phase.origin.as_ref().unwrap().created.iter().flatten();
+        let value = crate::density_inset::physical_fit(
+            phase,
+            faces.map(|&f| f as usize),
+            target_area,
+            |v| moved.get(&v).copied().unwrap_or_else(|| phase.point(v)),
+            budget,
+        )?;
+        if let Some((relative, deviation)) = value {
+            let loss = relative.ln().abs() + deviation.ln();
+            let score = crate::candidate_audit::Score::new(
+                budget,
+                None,
+                vec![
+                    ("target_area", target_area),
+                    ("relative", relative),
+                    ("deviation", deviation),
+                    ("base", loss),
+                    ("total", loss),
+                ],
+                [loss],
+            );
+            let link = finished.evidence("density balance", score, budget, &[]);
+            if let Some(record) = finished.records.first_mut() {
+                record.6.as_mut().unwrap_or(&mut record.5).candidate = Some(link);
+            }
+        }
+        Ok(value)
+    };
+    let Some(start) = measure(original)? else {
+        return Ok(None);
+    };
+    let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
+    if trace {
+        eprintln!(
+            "physical density before balance {start:?} left={:?}",
+            budget.remaining()
+        );
+    }
+    // A near-target grid with modest spread need not trade path continuity
+    // for more uniform cells. A good mean alone can hide extreme variation.
+    if start.1 <= 1.25 || (start.0.ln().abs() <= 1.1f64.ln() && start.1 <= 1.25 * 1.1) {
+        return Ok(None);
+    }
+    let members: BTreeSet<_> = disk.ring.iter().copied().collect();
+    let masks: Vec<_> = images
+        .iter()
+        .filter_map(|(r, _, m, _)| (*m != 0 && r.iter().all(|v| members.contains(v))).then_some(*m))
+        .collect();
+    let record = &original.records[0];
+    let balance = |layout: &Expanded, variant: &Options| -> Result<Option<Finished>, FitFailure> {
+        let Some(balanced) =
+            surface_rows::balance_area(disk, layout, &masks, &options.axes, 200, budget)?
+        else {
+            return Ok(None);
+        };
+        let mut fitted = finish_geometry(
+            disk.clone(),
+            images.to_vec(),
+            maps.clone(),
+            variant,
+            "ORIGINAL",
+            &members,
+            balanced.with_origins_from(layout),
+            None,
+            original.status.clone(),
+            budget,
+        )?;
+        measure_surface_fit(disk, &mut fitted, budget)?;
+        Ok((fitted.status.fit_error() == 0.).then_some(fitted))
+    };
+    let rank = |(relative, deviation): (f64, f64)| relative.ln().abs() + deviation.ln();
+    let mut best = balance(record.6.as_ref().unwrap_or(&record.5), options)?;
+    let measured = match &mut best {
+        Some(fit) => measure(fit)?.unwrap_or(start),
+        None => start,
+    };
+    if trace {
+        eprintln!(
+            "physical density after balance {measured:?} left={:?}",
+            budget.remaining()
+        );
+    }
+    let mut best_measure = measured;
+    let nominal = options.trial_factor;
+    if (0.95..=1.05).contains(&nominal)
+        && measured.0.ln().abs() > crate::fill_score::DENSITY_BAND.ln()
+    {
+        let nearby = nominal / measured.0.clamp(0.9, 1.1).sqrt();
+        let expected = disk.faces.len() as f64;
+        if (nearby - nominal).abs() * expected >= 1. {
+            let variant = Options {
+                trial_factor: nearby,
+                ..options.clone()
+            };
+            let alternate = || -> Result<_, FitFailure> {
+                let Some((layout, _)) = surface_rows::build(
+                    disk,
+                    &[],
+                    &masks,
+                    &options.axes,
+                    Some(nearby),
+                    options.row_spacing(),
+                    false,
+                    budget,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(mut candidate) = balance(&layout, &variant)? else {
+                    return Ok(None);
+                };
+                let measured = measure(&mut candidate)?.unwrap_or(start);
+                Ok(Some((candidate, measured)))
+            };
+            // A timed-out or rejected attempt leaves the completed fit eligible.
+            match alternate() {
+                Ok(Some((candidate, measured))) if rank(measured) < rank(best_measure) => {
+                    if trace {
+                        eprintln!(
+                            "physical density after a nearby layout {measured:?} left={:?}",
+                            budget.remaining()
+                        );
+                    }
+                    best = Some(candidate);
+                    best_measure = measured;
+                }
+                Ok(_)
+                | Err(FitFailure::Native(Problem::Calculation(
+                    Error::Timeout | Error::Solve(..) | Error::Reflection,
+                ))) => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok((rank(best_measure) < rank(start)).then_some(best).flatten())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2031,361 +2287,172 @@ fn compare(
     maps: &crate::source_constraints::Maps,
     options: &Options,
     density_area: Option<f64>,
-    score: &mut dyn FnMut(&Finished) -> PyResult<crate::result_quality::Quality>,
+    score: Score<'_>,
     tried: &mut Vec<(Family, Option<usize>)>,
     budget: &Budget,
 ) -> Result<(Finished, Family), FitFailure> {
-    let single =
-        py.detach(|| single_sheet(&disk.source, disk.ring.clone(), disk.faces.clone(), budget))?;
-    let manual = options.mode == "ADAPTIVE"
-        && options.density.is_none()
-        && !options.automatic
-        && options.spacing > 1;
-    let mut families = if (options.density.is_some() || manual) && single {
-        vec![Family::Rows, Family::Plane]
-    } else if single {
-        vec![Family::Plane]
+    let adaptive = options.density.is_none() && options.mode == "ADAPTIVE";
+    // An odd rim with Allow Tris fills the same triangle and grid inset at every level.
+    let same_at_every_level = options.allow_tris
+        && !disk.ring.len().is_multiple_of(2)
+        && options.row_request(&options.goal).is_some()
+        && disk.complete_rim
+        && !disk.faces.is_empty();
+    // Alternatives from coarsest to finest. Auto fits every coarseness level and the
+    // requested automatic fill last; a manual level falls back to finer levels.
+    let variants: Vec<Options> = if !adaptive || disk.ring.len() <= 4 || same_at_every_level {
+        vec![options.clone()]
+    } else if options.automatic {
+        (2..=options.spacing.min(disk.ring.len() / 4))
+            .rev()
+            .map(|spacing| Options {
+                spacing,
+                automatic: false,
+                inset_grid_fallback: false,
+                ..options.clone()
+            })
+            .chain([options.clone()])
+            .collect()
     } else {
-        vec![Family::Rows]
+        std::iter::once(options.clone())
+            .chain(
+                options
+                    .finer_spacing(disk.ring.len())
+                    .map(|spacing| Options {
+                        spacing,
+                        inset_grid_fallback: false,
+                        ..options.clone()
+                    }),
+            )
+            .collect()
     };
-    families.push(Family::Developed);
-    families.push(Family::Planned);
-    let family_order = |family| match family {
-        Family::Rows => 0,
-        Family::Plane => 1,
-        Family::Developed => 2,
-        Family::Planned => 5,
+    let requested = if options.automatic {
+        variants.len() - 1
+    } else {
+        0
     };
-    let made = |finished: &Finished| {
-        finished
-            .phase
-            .origin
-            .as_ref()
-            .map_or(0, |o| o.created.iter().map(Vec::len).sum::<usize>())
+    // Auto ranks the levels that meet the Surface Fit Target by layout quality, so each
+    // such level is measured where it was fitted.
+    let ranked = options.automatic && variants.len() > 1;
+    type Level = Result<(Finished, Option<f64>), FitFailure>;
+    let clean = |fit: &Level| {
+        fit.as_ref()
+            .is_ok_and(|(fit, _)| fit.status.fit_error() == 0.)
     };
-    let counts = |finished: &Finished, count: usize| {
-        let replaced = finished.records.iter().map(|record| record.1.len()).sum();
-        options.density_counts(replaced, count)
-    };
-    let progresses = |count: usize, finished: &Finished| {
-        options.density.is_none_or(|(factor, _)| {
-            let (original, logical) = counts(finished, count);
-            let target = factor * original;
-            factor == 1. || (logical - target).abs() < (original - target).abs()
-        })
-    };
-    struct RankedFit {
-        finished: Finished,
-        family: Family,
-        rank: (bool, f64, f64, bool),
-        cost: f64,
-    }
-    let mut best: Option<RankedFit> = None;
-    let mut row_count = None;
-    // Keep refusal output stable across worker completion orders.
-    let mut refusals: Vec<(usize, PyErr, String)> = Vec::new();
-    let mut bits = 0;
-    let mut stop = budget.clone();
-    let worker_stop = budget.nested_stop();
-    let mut pending: std::collections::VecDeque<_> = families.into_iter().collect();
-    let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
-    if trace {
-        eprintln!("fill contest families={pending:?}");
-    }
-    #[cfg(test)]
-    let fail_worker = fit_tests::FAIL_WORKER.get();
-    std::thread::scope(|scope| {
-        let (send, mut receive) = std::sync::mpsc::channel();
-        let mut workers = crate::budget::PythonWorkers::new(py, &worker_stop);
-        // Every family gets the whole remaining time; the refinement window, not a share
-        // of the deadline, ends the families still running once one makes progress.
-        let spawn = |family, attempt: Budget| {
-            // Only Planned restarts the window.
-            let refinement = if family == Family::Planned {
-                crate::budget::fresh_refinement()
-            } else {
-                crate::budget::current_refinement()
-            };
-            let send = send.clone();
-            let worker_stop = worker_stop.clone();
-            let attempt = attempt.with_stop(&worker_stop);
-            scope.spawn(move || {
-                let start = std::time::Instant::now();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    #[cfg(test)]
-                    if fail_worker == Some(family) {
-                        return Err(Error::Panicked.into());
-                    }
+    let fits: Vec<Level> = if variants.len() == 1 {
+        vec![
+            prepare_family(
+                disk,
+                py,
+                images,
+                maps,
+                options,
+                density_area,
+                budget,
+                budget,
+            )
+            .map(|fit| (fit, None)),
+        ]
+    } else {
+        let jobs: Vec<crate::budget::Job<'_, Level>> = variants
+            .into_iter()
+            .map(|variant| {
+                Box::new(move |trial: &Budget| {
                     Python::attach(|py| {
-                        crate::budget::with_search_stop(worker_stop, || {
-                            crate::budget::with_surface_tolerance(attempt.surface_tolerance, || {
-                                crate::budget::with_refinement(refinement, || {
-                                    prepare_family(
-                                        disk,
-                                        py,
-                                        family,
-                                        images,
-                                        maps,
-                                        options,
-                                        density_area,
-                                        &attempt,
-                                        &attempt,
-                                    )
+                        let fit = prepare_family(
+                            disk,
+                            py,
+                            images,
+                            maps,
+                            &variant,
+                            density_area,
+                            trial,
+                            trial,
+                        )?;
+                        let cost = (ranked && fit.status.fit_error() == 0.)
+                            .then(|| {
+                                score(py, &fit).map(|quality| {
+                                    quality.cost() + trial.surface_cost(fit.status.source_gap)
                                 })
                             })
-                        })
+                            .transpose()?;
+                        Ok((fit, cost))
                     })
-                }))
-                .unwrap_or(Err(Error::Panicked.into()));
-                if trace {
-                    let reason = match &result {
-                        Ok(_) => String::new(),
-                        Err(error) => {
-                            Python::attach(|py| format!(" reason={}", error.describe(py)))
-                        }
-                    };
-                    eprintln!(
-                        "fill family={family:?} checked={} elapsed_ms={:.3}{reason}",
-                        result.is_ok(),
-                        start.elapsed().as_secs_f64() * 1000.
-                    );
-                }
-                let _ = send.send((family, result));
+                }) as crate::budget::Job<'_, Level>
             })
-        };
-        // First attempts still running. A finished family is ranked only after every family
-        // before it in the serial order, so which families compete does not depend on
-        // which worker finished first.
-        let mut in_flight: Vec<Family> = Vec::new();
-        type Prepared = Result<(Finished, DensityDistribution), FitFailure>;
-        let mut held: Vec<(Family, Prepared)> = Vec::new();
-        // At most one family per Rayon thread runs at once; the coordinators wait for inner
-        // Rayon jobs, so they run outside that pool. The serial switch is for experiments.
-        let slots = if std::env::var_os("TOPOPATCH_SERIAL_FILL_WORKFLOW").is_some() {
-            1
+            .collect();
+        if options.automatic {
+            crate::budget::compete(py, budget, jobs, clean)
         } else {
-            rayon::current_num_threads()
-        };
-        if let Some(preferred) = pending.pop_front() {
-            let mut first = vec![preferred];
-            if slots > 1 {
-                pending.retain(|family| *family != Family::Developed);
-                first.push(Family::Developed);
-            }
-            if slots >= 3 && single && pending.contains(&Family::Plane) {
-                pending.retain(|family| *family != Family::Plane);
-                first.push(Family::Plane);
-            }
-            for family in first {
-                in_flight.push(family);
-                workers.handles.push(spawn(family, stop.clone()));
-            }
+            // The requested level is preferred whenever it meets the target.
+            crate::budget::in_order(py, budget, jobs, |fit| clean(fit).then_some(0.))
         }
-        let mut running = workers.handles.len();
-        let mut received_any = false;
-        let result = (|| {
-            let mut unfinished = false;
-            let mut expired = None;
-            loop {
-                let can_start = !stop.expired();
-                let released = held
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, (family, ..))| family_order(*family))
-                    .filter(|(_, (family, ..))| {
-                        in_flight
-                            .iter()
-                            .copied()
-                            // An unstarted family can take precedence only while it can run.
-                            .chain(pending.iter().copied().filter(|_| can_start))
-                            .all(|other| family_order(other) > family_order(*family))
-                    })
-                    .map(|(index, _)| index);
-                // Rank an eligible completion before admitting more work, so earlier
-                // progress can make a later family unnecessary before it starts.
-                while released.is_none()
-                    && (received_any || running == 0)
-                    && running < slots
-                    && can_start
+    };
+    // The fill that meets the Surface Fit Target with the best layout, otherwise the one
+    // closest to it. Auto's ties go to the finer level, listed later; a manual level's to
+    // the requested level, listed first.
+    let mut chosen: Option<(Finished, (bool, f64, f64))> = None;
+    let mut refusal = None;
+    let mut timed_out = false;
+    for (index, fit) in fits.into_iter().enumerate() {
+        match fit {
+            Ok((fit, cost)) => {
+                let error = fit.status.fit_error();
+                let key = (error > 0., error, cost.unwrap_or(0.));
+                if chosen
+                    .as_ref()
+                    .is_none_or(|(_, old)| key < *old || options.automatic && key == *old)
                 {
-                    let Some(family) = pending.pop_front() else {
-                        break;
-                    };
-                    workers.handles.push(spawn(family, stop.clone()));
-                    running += 1;
-                    in_flight.push(family);
-                }
-                let (family, prepared) = if let Some(index) = released {
-                    held.swap_remove(index)
-                } else if running != 0 {
-                    let (family, prepared) = py
-                        .detach(|| {
-                            let receiver = &mut receive;
-                            receiver.recv()
-                        })
-                        .map_err(|_| Error::Disconnected)?;
-                    running -= 1;
-                    received_any = true;
-                    if let Some(index) = in_flight.iter().position(|&f| f == family) {
-                        in_flight.swap_remove(index);
-                    }
-                    held.push((family, prepared));
-                    continue;
-                } else {
-                    break;
-                };
-                let started = std::time::Instant::now();
-                let result = prepared
-                    .and_then(|(finished, spacing)| Ok((score(&finished)?, finished, spacing)));
-                if trace {
-                    eprintln!(
-                        "fill comparison family={family:?} checked={} elapsed_ms={:.3}",
-                        result.is_ok(),
-                        started.elapsed().as_secs_f64() * 1000.
-                    );
-                }
-                match result {
-                    Ok((quality, finished, spacing)) => {
-                        let count = made(&finished);
-                        let density = options.density;
-                        let (original, logical) = counts(&finished, count);
-                        let target = density.map_or(0., |(factor, _)| factor * original);
-                        let mut error = density.map_or_else(
-                            || {
-                                if options.mode == "GRID" {
-                                    count as f64
-                                } else {
-                                    0.
-                                }
-                            },
-                            |_| (logical - target).abs(),
-                        );
-                        if family == Family::Rows && manual {
-                            row_count = Some(count);
-                        }
-                        if let Some(rows) = row_count {
-                            error = (count as f64 - rows as f64).abs();
-                        }
-                        tried.push((family, Some(finished.records[0].5.input.2.len())));
-                        let physical = density
-                            .filter(|&(_, scan)| scan == 0)
-                            .zip(spacing.deviation)
-                            .map_or(0., |(_, deviation)| {
-                                deviation.ln() + (logical / target).ln().abs()
-                            });
-                        let rank = (spacing.uneven, physical, error, spacing.reversed);
-                        let cost = quality.cost();
-                        if trace {
-                            eprintln!(
-                                "fill rank family={family:?} faces={count} rank={rank:?} cost={cost:.6}"
-                            );
-                        }
-                        let wins = best.as_ref().is_none_or(|fit| {
-                            rank < fit.rank
-                                || rank == fit.rank
-                                    && (quality.improved_cost(Some(fit.cost)).is_some()
-                                        || cost == fit.cost
-                                            && family_order(family) < family_order(fit.family))
-                        });
-                        if wins {
-                            let advances = !spacing.uneven && progresses(count, &finished);
-                            best = Some(RankedFit {
-                                finished,
-                                family,
-                                rank,
-                                cost,
-                            });
-                            if advances {
-                                let window = crate::budget::refinement_window(quality.worst_cell);
-                                let window = stop.remaining().map_or(window, |s| s.min(window));
-                                stop = Budget::start(Some(window));
-                                worker_stop.shorten(window);
-                            }
-                        }
-                    }
-                    Err(e) if e.timed_out(py) => {
-                        // Families still running may yet finish within the time left.
-                        tried.push((family, None));
-                        expired = Some(e);
-                    }
-                    Err(e) if e.skip_candidate(py) => {
-                        tried.push((family, None));
-                        let error = e.exception(py);
-                        bits |= crate::errors::reasons(py, &error);
-                        let text = error.value(py).to_string();
-                        refusals.push((family_order(family), error, text));
-                    }
-                    Err(e) if best.is_some() => {
-                        if trace {
-                            eprintln!(
-                                "fill comparison stopped after a checked result: {}",
-                                e.exception(py)
-                            );
-                        }
-                        unfinished = true;
-                        break;
-                    }
-                    Err(e) => return Err(e),
+                    chosen = Some((fit, key));
                 }
             }
-            if let Some(mut fit) = best {
-                unfinished |= expired.is_some();
-                fit.finished.status.limited |= unfinished;
-                return Ok((fit.finished, fit.family));
+            Err(error) if error.skip_candidate(py) => {
+                timed_out |= error.timed_out(py);
+                if index == requested || refusal.is_none() {
+                    refusal = Some(error);
+                }
             }
-            if let Some(error) = expired {
-                return Err(error);
-            }
-            // Surface rows are the last resort where they were not among the compared families,
-            // and their refusal then stands alone.
-            if !tried.iter().any(|(family, _)| *family == Family::Rows) {
-                return match finish_family(
-                    disk,
-                    py,
-                    Family::Rows,
-                    None,
-                    images,
-                    maps,
-                    options,
-                    budget,
-                ) {
-                    Ok(finished) => {
-                        tried.push((Family::Rows, Some(finished.records[0].5.input.2.len())));
-                        Ok((finished, Family::Rows))
-                    }
-                    Err(e) => {
-                        tried.push((Family::Rows, None));
-                        Err(e)
-                    }
-                };
-            }
-            refusals.sort_by_key(|(order, _, _)| *order);
-            let mut distinct = BTreeSet::new();
-            refusals.retain(|(_, _, reason)| distinct.insert(reason.clone()));
-            if refusals.len() == 1 {
-                return Err(FitFailure::Search(crate::errors::tagged(
-                    py,
-                    refusals.remove(0).1,
-                    bits,
-                )));
-            }
-            let reasons: Vec<_> = refusals.iter().map(|(_, _, text)| text.as_str()).collect();
-            let listed = bits | crate::errors::reason::LISTS_LAYOUTS;
-            let refused =
-                Problem::Refused(format!("{NO_LAYOUT}{}", reasons.join(" ")), None).exception(py);
-            Err(FitFailure::Search(crate::errors::tagged(
-                py, refused, listed,
-            )))
-        })();
-        // A scoring error or expiry can leave another coordinator attached to Python.
-        let joining = trace.then(std::time::Instant::now);
-        drop(workers);
-        trace_duration(joining, "family worker shutdown");
-        result
-    })
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((mut finished, _)) = chosen else {
+        tried.push((Family::Rows, None));
+        return Err(refusal.expect("every alternative returns a fill or a failure"));
+    };
+    // A level ended by the refinement window was not needed; one ended by the deadline was.
+    finished.status.limited |= timed_out && budget.expired();
+    if !crate::budget::current_refinement().1
+        && !budget.project_rows
+        && options.inset
+        && options
+            .density_footprint
+            .is_none_or(|(_, offset)| offset == 0)
+        && finished.status.fit_error() == 0.
+        && let Some(((factor, 0), area)) = options.density.zip(density_area)
+    {
+        let improved = py.detach(|| {
+            balance_density(
+                disk,
+                images,
+                maps,
+                options,
+                area / factor,
+                &mut finished,
+                budget,
+            )
+        });
+        match improved {
+            Ok(Some(fit)) => finished = fit,
+            Ok(None) => (),
+            Err(error) if error.skip_candidate(py) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    score(py, &finished)?;
+    tried.push((Family::Rows, Some(finished.records[0].5.input.2.len())));
+    Ok((finished, Family::Rows))
 }
 
-/// A finished mixed-material fill, its face slots and what it used.
 type MaterialFill = (Finished, Vec<i32>, material::Used);
 
 /// Fill a disk holding several materials through the material contest and finish it.
@@ -2400,7 +2467,307 @@ pub(crate) fn finish_materials(
     maps: &crate::source_constraints::Maps,
     slots: Vec<i32>,
     options: &Options,
+    goal: &str,
     allow_tris: bool,
+    retry_density: bool,
+    density_area: Option<f64>,
+    score: Score<'_>,
+    budget: &Budget,
+) -> Result<MaterialFill, FitFailure> {
+    let generate = |py: Python<'_>, variant: &Options, trial: &Budget| {
+        fit_materials(
+            disk,
+            py,
+            images,
+            maps,
+            slots.clone(),
+            variant,
+            goal,
+            allow_tris,
+            score,
+            trial,
+        )
+    };
+    type Fit = Result<MaterialFill, FitFailure>;
+    let first = crate::budget::current_refinement().1;
+    let target = options
+        .density
+        .map(|_| disk.faces.len() as f64 * options.trial_factor);
+    let rank = |py: Python<'_>, fit: &mut MaterialFill| -> Result<_, FitFailure> {
+        let finished = &fit.0;
+        let mut rank = crate::fill_score::Rank::measured(
+            finished.status.fit_error(),
+            target,
+            finished.records[0].5.input.2.len(),
+            score(py, finished)?.cost(),
+            finished.status.source_gap,
+            budget,
+        );
+        // A fit retry must not displace an admissible stop with a fill
+        // outside the interval just because that fill costs less.
+        // Different material domains can absorb very different numbers of
+        // tiny quads. Compare the actual area distribution of completed joins.
+        let spacing = if let Some(((factor, 0), area)) = options.density.zip(density_area)
+            && options.inset
+            && options.walk.is_none()
+            && factor > 0.
+        {
+            let phase = &finished.phase;
+            let moved: HashMap<_, _> = finished.moved.iter().copied().collect();
+            let faces = phase.origin.as_ref().unwrap().created.iter().flatten();
+            crate::density_inset::physical_fit(
+                phase,
+                faces.map(|&f| f as usize),
+                area / factor,
+                |v| moved.get(&v).copied().unwrap_or_else(|| phase.point(v)),
+                budget,
+            )?
+            .map(|(ratio, deviation)| (area / factor, ratio, deviation))
+        } else {
+            None
+        };
+        if let Some((_, ratio, deviation)) = spacing {
+            rank = rank.with_spacing(ratio, deviation);
+        }
+        let mut evidence = crate::candidate_audit::Score::ranked(rank);
+        if let Some((area, ratio, deviation)) = spacing {
+            evidence = evidence
+                .term("target_area", area)
+                .term("area_ratio", ratio)
+                .term("area_deviation", deviation);
+        }
+        // As in the concentration check, less than half of the physical
+        // target is a miss. Keep such a seed as a reserve, so an unfinished
+        // tighter-fit retry cannot beat a completed join on pole count alone.
+        let mut outside = 0.;
+        if let Some((_, ratio, _)) = spacing {
+            outside = f64::from(ratio < 0.5);
+            evidence = evidence
+                .term("minimum_ratio", 0.5)
+                .ordered([rank.excess, outside, rank.cost])
+                .tie(rank.density);
+        }
+        if let Some(walk) = options.walk {
+            let [lo, hi] = walk.bounds;
+            let ratio = finished.records[0].5.input.2.len() as f64 / disk.faces.len() as f64;
+            outside = f64::from(!(lo <= ratio && ratio < hi));
+            evidence = evidence
+                .term("lower", lo)
+                .term("upper", hi)
+                .term("ratio", ratio)
+                .ordered([rank.excess, outside, rank.cost])
+                .tie(rank.density);
+        }
+        let key = [rank.excess, outside, rank.cost, rank.density];
+        let link = finished.evidence("material recovery", evidence, budget, &fit.1);
+        let record = &mut fit.0.records[0];
+        record.6.as_mut().unwrap_or(&mut record.5).candidate = Some(link);
+        Ok(key)
+    };
+    let run = |py: Python<'_>, variant: &Options, trial: &Budget| -> Fit {
+        let mut best = generate(py, variant, trial)?;
+        if first || variant.mode != "ADAPTIVE" || goal != "ORIGINAL" || trial.expired() {
+            return Ok(best);
+        }
+        // A coarse domain can pass in isolation yet miss the smaller face width
+        // of the joined fill. Rebuild all domains under a tighter local limit,
+        // then measure the completed geometry against the original request.
+        let status = &best.0.status;
+        let gap = status.source_gap;
+        // The walk refines the existing join directly. Retry its topology
+        // only when the original surface or interval constraint failed.
+        let count = best.0.records[0].5.input.2.len();
+        let ratio = count as f64 / disk.faces.len() as f64;
+        let in_range = options
+            .walk
+            .is_some_and(|w| w.bounds[0] <= ratio && ratio < w.bounds[1]);
+        let explore =
+            !in_range && gap > 16. * f64::from(f32::EPSILON) && trial.surface_cost(gap) > 0.;
+        if !status.surface_unmeasured && (status.surface_gap.is_some() || explore) {
+            let attained = gap * (count as f64 / disk.faces.len() as f64).sqrt();
+            let mut tighter = if status.surface_gap.is_none() {
+                crate::budget::refined_budget(trial.clone(), score(py, &best.0)?.worst_cell)
+            } else {
+                trial.clone()
+            };
+            tighter.retry_surface(attained.min(trial.surface_tolerance) / std::f64::consts::SQRT_2);
+            let retry = crate::budget::with_surface_fit(tighter.surface_fit(), || {
+                generate(py, variant, &tighter)
+            });
+            match retry {
+                Ok(mut other) => {
+                    py.detach(|| measure_surface_fit(disk, &mut other.0, trial))?;
+                    if rank(py, &mut other)? < rank(py, &mut best)? {
+                        best = other;
+                    }
+                }
+                Err(error) if error.skip_candidate(py) => {
+                    best.0.status.limited |= error.timed_out(py)
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(best)
+    };
+    let variant_job = |variant: Options| {
+        let run = &run;
+        Box::new(move |trial: &Budget| Python::attach(|py| run(py, &variant, trial)))
+            as crate::budget::Job<'_, Fit>
+    };
+    let finer: Vec<_> = if options.mode == "ADAPTIVE"
+        && goal == "ORIGINAL"
+        && options.density.is_none()
+        && !options.automatic
+        && options.spacing > 1
+        && !crate::budget::current_refinement().1
+    {
+        options.finer_spacing(disk.ring.len()).collect()
+    } else {
+        Vec::new()
+    };
+    if !finer.is_empty() {
+        // The requested spacing and the finer ones are fitted together. The requested
+        // one ends the others once it settles the choice: a clean fit, or a failure
+        // other than a deadline.
+        type Spacings = (Option<f64>, Vec<Fit>);
+        let own = options.clone();
+        let run = &run;
+        let requested: crate::budget::Job<'_, Spacings> = Box::new(move |trial: &Budget| {
+            Python::attach(|py| {
+                let fit = run(py, &own, trial);
+                let settled = match &fit {
+                    Ok(fit) => fit.0.status.fit_error() == 0.,
+                    Err(error) => !error.timed_out(py),
+                };
+                (settled.then_some(0.), vec![fit])
+            })
+        });
+        let jobs: Vec<_> = finer
+            .into_iter()
+            .map(|spacing| {
+                variant_job(Options {
+                    spacing,
+                    inset_grid_fallback: false,
+                    ..options.clone()
+                })
+            })
+            .collect();
+        let others: crate::budget::Job<'_, Spacings> = Box::new(move |trial: &Budget| {
+            let fits = Python::attach(|py| {
+                crate::budget::together_in_window(
+                    py,
+                    trial,
+                    jobs,
+                    |fit: &Fit| fit.as_ref().is_ok_and(|fit| fit.0.status.fit_error() == 0.),
+                    |_| Some(0.05),
+                )
+            });
+            (None, fits)
+        });
+        let mut fits =
+            crate::budget::in_order(py, budget, vec![requested, others], |(limit, _)| *limit)
+                .into_iter()
+                .flat_map(|(_, fits)| fits);
+        let requested = fits.next().expect("the requested spacing is fitted first");
+        let mut fits: Vec<_> = fits.collect();
+        let mut limited = false;
+        let mut best = match requested {
+            Ok(fit) => fit,
+            Err(error) => {
+                // A deadline on the requested spacing keeps a finer fit that finished.
+                let ready = fits
+                    .iter()
+                    .position(Result::is_ok)
+                    .filter(|_| error.timed_out(py));
+                let Some(Ok(fit)) = ready.map(|index| fits.remove(index)) else {
+                    return Err(error);
+                };
+                limited = true;
+                fit
+            }
+        };
+        // Spacings the requested fit ended early are not candidates.
+        if limited || best.0.status.fit_error() > 0. {
+            for fit in fits {
+                match fit {
+                    Ok(fit) if fit.0.status.fit_error() < best.0.status.fit_error() => best = fit,
+                    Ok(_) => (),
+                    Err(error) if error.skip_candidate(py) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        best.0.status.limited |= limited;
+        return Ok(best);
+    }
+    if !retry_density || !options.inset || !options.density.is_some_and(|(_, scan)| scan == 0) {
+        return run(py, options, budget);
+    }
+    // Nearby counts are proposals for the same request. Only an admissible
+    // result opens the refinement window, and completion order never breaks ties.
+    // A completed trial must already own its score when a sibling
+    // shortens the search window. Never measure the winner after expiry.
+    type Rated = Result<([f64; 4], MaterialFill), FitFailure>;
+    let jobs = [1., 1.1, 1. / 1.1, 1.25, 1. / 1.25]
+        .into_iter()
+        .map(|scale| {
+            let variant = Options {
+                trial_factor: options.trial_factor * scale,
+                ..options.clone()
+            };
+            let (run, rank) = (&run, &rank);
+            Box::new(move |trial: &Budget| {
+                Python::attach(|py| {
+                    let mut fit = run(py, &variant, trial)?;
+                    if fit.0.status.surface_unmeasured && !first {
+                        py.detach(|| measure_surface_fit(disk, &mut fit.0, trial))?;
+                    }
+                    Ok((rank(py, &mut fit)?, fit))
+                })
+            }) as crate::budget::Job<'_, Rated>
+        })
+        .collect();
+    let mut best = None;
+    let mut failure = None;
+    let results = if first {
+        crate::budget::in_order(py, budget, jobs, |fit| fit.is_ok().then_some(0.))
+    } else {
+        crate::budget::together(py, budget, jobs, |fit| {
+            fit.as_ref()
+                .is_ok_and(|(_, f)| f.0.status.fit_error() == 0.)
+        })
+    };
+    for result in results {
+        match result {
+            Ok((rating, fit)) => {
+                // First Found cancels later scales on success. A later
+                // scale that beat cancellation must not displace that same
+                // success. All joins within each scale compete on cost.
+                if best.as_ref().is_none_or(|(old, _)| !first && rating < *old) {
+                    best = Some((rating, fit));
+                }
+            }
+            Err(error) if error.skip_candidate(py) => {
+                failure.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    best.map(|(_, fit)| fit)
+        .ok_or_else(|| failure.expect("the nominal count was attempted"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_materials(
+    disk: &DiskInput,
+    py: Python<'_>,
+    images: &[Image],
+    maps: &crate::source_constraints::Maps,
+    slots: Vec<i32>,
+    options: &Options,
+    goal: &str,
+    allow_tris: bool,
+    score: Score<'_>,
     budget: &Budget,
 ) -> Result<MaterialFill, FitFailure> {
     let members: BTreeSet<_> = disk.ring.iter().copied().collect();
@@ -2413,13 +2780,59 @@ pub(crate) fn finish_materials(
         relax: false,
         ..options.clone()
     };
+    let finish_joined = |layout: Expanded, mut status: FitStatus| -> Result<Finished, FitFailure> {
+        let layout = if goal == "ORIGINAL" {
+            layout
+        } else {
+            let (rim, points, _) = layout.input.as_ref();
+            let mut target = points[..*rim].to_vec();
+            let flat = points[*rim..]
+                .iter()
+                .map(|&p| {
+                    let h = crate::vector::mathutils_dot(
+                        crate::vector::sub(p, disk.center),
+                        disk.normal,
+                    ) as f32;
+                    crate::vector::sub(p, disk.normal.map(|n| n * h))
+                })
+                .collect::<Vec<_>>();
+            if goal == "DOME" {
+                let prepared = disk.goal_owned("DOME".into(), 1., false, budget.remaining())?;
+                target.extend(prepared.dome.unwrap().projected(&flat, 1., budget)?);
+            } else {
+                target.extend(flat);
+            }
+            let (shaped, used) = crate::band_goal::fit_positions(
+                &layout,
+                target,
+                &disk.source,
+                &disk.ring,
+                &disk.faces.iter().copied().collect::<Vec<_>>(),
+                budget,
+            )?;
+            status.fraction = used as f32;
+            shaped
+        };
+        Ok(finish_geometry(
+            disk.clone(),
+            images.to_vec(),
+            maps.clone(),
+            &unrelaxed,
+            goal,
+            &members,
+            layout,
+            None,
+            status,
+            budget,
+        )?)
+    };
     // Surface rows that carry the face slots come first: a disk and an adjacent band of
     // another material share their interface vertices by identity. Only when they have
     // no such layout does the material contest refill the domains.
     let spacing = options.row_spacing();
     let factor = options.density.map(|_| options.trial_factor);
     let rows = if options.mode == "ADAPTIVE" {
-        py.detach(|| {
+        match py.detach(|| {
             surface_rows::build(
                 disk,
                 &slots,
@@ -2430,10 +2843,108 @@ pub(crate) fn finish_materials(
                 options.relax,
                 budget,
             )
-        })?
+        }) {
+            Ok(rows) => rows,
+            Err(Error::Solve(..) | Error::Reflection) => None,
+            Err(error) => return Err(error.into()),
+        }
     } else {
         None
     };
+    let checked =
+        |layout: Expanded, labels: Vec<i32>, status: FitStatus| -> Result<_, FitFailure> {
+            let mut finished = py.detach(|| -> Result<_, FitFailure> {
+                let mut finished = finish_joined(layout, status.clone())?;
+                // Flat and Dome leave the source surface by design: only Original
+                // Surface has a Surface Fit Target (as `batch_rebuild.build_disk`).
+                if goal == "ORIGINAL" {
+                    measure_surface_fit(disk, &mut finished, budget)?;
+                }
+                Ok(finished)
+            })?;
+            let gap = finished.status.source_gap;
+            let refine = options.walk.is_some()
+                && options.mode == "ADAPTIVE"
+                && !finished.status.surface_unmeasured
+                && finished.status.surface_gap.is_none()
+                && gap > 16. * f64::from(f32::EPSILON)
+                && budget.surface_cost(gap) > 0.;
+            if goal == "ORIGINAL"
+                && (finished.status.surface_gap.is_some() || refine)
+                && !crate::budget::current_refinement().1
+            {
+                let mut coverage = budget.clone();
+                if refine {
+                    let ratio = labels.len() as f64 / disk.faces.len() as f64;
+                    coverage.retry_surface(gap * (ratio / 2.).sqrt());
+                }
+                let corrected = || -> Result<Option<(Finished, Vec<i32>)>, FitFailure> {
+                    let Some((layout, slots)) = surface_rows::fit_material_coverage(
+                        disk,
+                        &finished.records[0].5,
+                        &labels,
+                        &masks,
+                        &options.axes,
+                        !refine && density && options.inset,
+                        &coverage,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let mut result = finish_joined(layout, status)?;
+                    measure_surface_fit(disk, &mut result, budget)?;
+                    Ok(Some((result, slots)))
+                };
+                match py.detach(corrected) {
+                    Ok(Some((mut result, slots))) => {
+                        // A passing walk probe can improve placement without
+                        // regenerating its join. Compare the same connectivity.
+                        let assess = |fill: &Finished, labels: &[i32]| -> Result<_, FitFailure> {
+                            let rank = crate::fill_score::Rank::measured(
+                                fill.status.fit_error(),
+                                factor.map(|f| f * disk.faces.len() as f64),
+                                labels.len(),
+                                score(py, fill)?.cost(),
+                                fill.status.source_gap,
+                                budget,
+                            );
+                            let evidence = crate::candidate_audit::Score::ranked(rank)
+                                .term("coverage_limit", coverage.surface_tolerance);
+                            Ok((
+                                rank,
+                                fill.evidence("material coverage", evidence, budget, labels),
+                            ))
+                        };
+                        let (before, original) = assess(&finished, &labels)?;
+                        finished.records[0].5.candidate = Some(original.clone());
+                        result.records[0].5.candidate = Some(original);
+                        let (after, corrected) = assess(&result, &slots)?;
+                        result.records[0].5.candidate = Some(corrected);
+                        if std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some() {
+                            eprintln!(
+                                "material coverage measured {:?} before {:?}",
+                                result.status.surface_gap, finished.status.surface_gap
+                            );
+                        }
+                        if after < before {
+                            return Ok((result, slots));
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(error) if error.skip_candidate(py) => {
+                        finished.status.limited |= error.timed_out(py);
+                        if std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some() {
+                            // Formatting the exception runs Python, which may switch to a
+                            // thread waiting for stderr: never format inside the print.
+                            let message = error.exception(py).to_string();
+                            eprintln!("material coverage refused {message}");
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok((finished, labels))
+        };
     if let Some((layout, labels)) = rows {
         let status = FitStatus {
             fraction: 1.,
@@ -2441,21 +2952,11 @@ pub(crate) fn finish_materials(
             level: (!density).then_some(spacing),
             ..Default::default()
         };
-        let finished = py.detach(|| {
-            finish_geometry(
-                disk.clone(),
-                images.to_vec(),
-                maps.clone(),
-                &unrelaxed,
-                "ORIGINAL",
-                &members,
-                layout,
-                None,
-                status,
-                budget,
-            )
-        })?;
-        return Ok((finished, labels, (Vec::new(), true, None)));
+        match checked(layout, labels, status) {
+            Ok((finished, labels)) => return Ok((finished, labels, Vec::new())),
+            Err(error) if error.skip_candidate(py) && !error.timed_out(py) => (),
+            Err(error) => return Err(error),
+        }
     }
     // Adaptive and Simple Fill smooth the joined fill; an Inset smooths each domain.
     let joint_relax =
@@ -2463,6 +2964,7 @@ pub(crate) fn finish_materials(
     let fit = material::Options {
         fit: Options {
             relax: options.relax && !joint_relax,
+            goal: "ORIGINAL".into(),
             ..options.clone()
         },
         joint_relax,
@@ -2470,7 +2972,7 @@ pub(crate) fn finish_materials(
     let (layout, materials, limited, used) = disk.contest(
         py,
         slots,
-        masks,
+        masks.clone(),
         maps,
         Some(disk.faces.iter().copied().collect()),
         &fit,
@@ -2483,25 +2985,9 @@ pub(crate) fn finish_materials(
         limited,
         ..Default::default()
     };
-    let finished = py.detach(|| {
-        finish_geometry(
-            disk.clone(),
-            images.to_vec(),
-            maps.clone(),
-            &unrelaxed,
-            "ORIGINAL",
-            &members,
-            layout,
-            None,
-            status,
-            budget,
-        )
-    })?;
+    let (finished, materials) = checked(layout, materials, status)?;
     Ok((finished, materials, used))
 }
-
-/// Highest level automatic coarseness tries, before rim capping.
-const AUTOMATIC_COARSE_START: usize = 20;
 
 #[cfg(test)]
 #[path = "../../tests/native_recovery_fit.rs"]

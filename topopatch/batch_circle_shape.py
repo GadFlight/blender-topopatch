@@ -1,14 +1,16 @@
 """Coordinate Circle shaping, projection and mandatory repair from owned BTR inputs."""
 import numpy as np
+from typing import Never
 from mathutils import Vector
-from .geometry_core import remaining_seconds
 from .batch_data import MeshData, integer_list, placed
 from .batch_constraints import Constraints
 from .batch_diffusion import Context as Diffusion
 from .batch_repair import Context as RepairContext
-from .analysis_engine import failure_details, NativeCircleCoordinates,current_engine, using_native
-from .exact_patch import ExactPatch, fit_area, proposed_area, verify_area
-from .surface import DomeGuide, GoalShape, ProjectionStatus, SurfaceGuide, SHAPE_ADVICE
+from .analysis_engine import (failure_details, NativeCircleCoordinates, NativeSourceMaps,
+                              current_engine, using_native)
+from .exact_patch import (ExactPatch, Resolution, circle_request, fit_area, native_circle,
+                          proposed_area, selected_patch, take_patch, verify_area)
+from .surface import DomeGuide, GoalShape, ProjectionStatus, SurfaceGuide
 from .symmetric_regions import project_correspondence
 from . import batch_inner as inner
 from . import batch_adapt as adapt
@@ -22,26 +24,13 @@ from . import batch_circle_fill as circle_fill
 from . import batch_surroundings as surroundings
 
 
-def prepared(data: MeshData, patch: ExactPatch, goal_shape: GoalShape,
-             status: ProjectionStatus, smooth: bool,
-             constraints: Constraints | None, diffusion: Diffusion | None, deadline: float | None,
-             relax: bool, layers: int) -> NativeCircleCoordinates:
-    diffusion=diffusion or Diffusion(positions=data.source.positions,source_edges=data.source.edges,
-                                   repair=RepairContext(data))
+def shape_failure(failure: BaseException, data: MeshData, constraints: Constraints | None,
+                  diffusion: Diffusion | None, status: ProjectionStatus) -> Never:
+    """Report the Rust helper's refusal of a Circle shape, as the stage's caller reports it."""
     engine = current_engine()
-    assert engine is not None and patch.native is not None
-    context = data.native_regions(deadline)
-    assert context is not None
-    reflecting = constraints if constraints is not None and constraints.maps else None
-    planner = adapt.Planner(data,diffusion,source_constraints=reflecting)
+    assert engine is not None
     try:
-        owned = context.circle_coordinates(patch.native,
-            goal_shape,smooth,
-            # Constraints without mirror maps describe an unmirrored mesh, as on the Python path.
-            () if reflecting is None else reflecting.native_maps(),reflecting is not None,
-            (patch.center.x,patch.center.y,patch.center.z),patch.area,
-            relax,layers,goal_shape!='FLAT',
-            remaining_seconds(deadline))
+        raise failure
     except TimeoutError as error:
         raise geometry.CalculationLimit('shaping the circle') from error
     except (engine.ReflectionError,engine.SolveError) as error:
@@ -50,43 +39,69 @@ def prepared(data: MeshData, patch: ExactPatch, goal_shape: GoalShape,
         if previous is not None:
             status.missed,status.outside = previous
             status.projection_started |= details.projection_started
-        repair.failure(error,planner,deadline,details)
+        diffusion=diffusion or Diffusion(positions=data.source.positions,
+                                         source_edges=data.source.edges,repair=RepairContext(data))
+        reflecting = constraints if constraints is not None and constraints.maps else None
+        repair.failure(error,adapt.Planner(data,diffusion,source_constraints=reflecting),details)
+
+
+def native_maps(constraints: Constraints | None) -> NativeSourceMaps:
+    """Constraints without mirror maps describe an unmirrored mesh, as on the Python path."""
+    return () if constraints is None or not constraints.maps else constraints.native_maps()
+
+
+def prepared(data: MeshData, goal_shape: GoalShape,
+             status: ProjectionStatus, smooth: bool,
+             constraints: Constraints | None, diffusion: Diffusion | None, deadline: float | None,
+             relax: bool, layers: int, exact: bool = False, *,
+             resolution: Resolution | None = None) -> NativeCircleCoordinates:
+    """Shape a coordinate Circle in one Rust helper call, resolving the patch from the
+    selection; `resolution` receives the patch it resolved."""
+    context = data.native_regions(deadline)
+    assert context is not None
+    circled = native_circle(context, circle_request(
+        'SMOOTH' if smooth else 'CIRCULARIZE', goal_shape,
+        constrained=bool(constraints is not None and constraints.maps), relax=relax,
+        layers=layers, tangent=goal_shape!='FLAT', exact=exact), native_maps(constraints), deadline)
+    _ = take_patch(circled, resolution)
+    if circled.failure is not None:
+        shape_failure(circled.failure,data,constraints,diffusion,status)
+    owned = circled.coordinates
+    assert owned is not None
     status.missed,status.outside = owned.missed,owned.outside
     status.projection_started |= owned.started
+    status.optional_relaxation_notes += tuple(owned.relaxation_notes)
+    status.search_limited |= owned.relaxation_limited
     return owned
 
 
-def retained(data: MeshData, patch: ExactPatch, goal_shape: GoalShape,
-             status: ProjectionStatus, smooth: bool,
-             constraints: Constraints | None, diffusion: Diffusion, deadline: float | None,
-             relax: bool, layers: int, exact: bool) -> adapt.Result:
-    owned=prepared(data,patch,goal_shape,status,smooth,
-                   constraints,diffusion,deadline,relax,layers)
-    if exact and not relax:
-        with geometry.native_call('checking the final circle area', retry=True):
-            verify_area(owned.area(remaining_seconds(deadline)), patch.area)
-    return adapt.Result({v:Vector(p) for v,p in owned.positions()},owned.layers,owned.worst)
-
-
-def plan(data: MeshData, patch: ExactPatch, goal_shape: GoalShape,
+def plan(data: MeshData, patch: ExactPatch | None, goal_shape: GoalShape,
          status: ProjectionStatus, *, smooth: bool,
          constraints: Constraints | None, diffusion: Diffusion | None,
          deadline: float | None, relax: bool = False, layers: int = 0,
-         exact: bool = False) -> adapt.Result:
+         exact: bool = False, resolution: Resolution | None = None) -> adapt.Result:
+    """Plan a coordinate Circle. With the Rust helper `patch` is always None: the same call
+    resolves it (`resolution` receives it). Python Code Only resolves it first when missing."""
     geometry.check_deadline(deadline, 'preparing the circle')
+    if using_native():
+        assert patch is None, 'With the Rust helper the circle call resolves its own patch'
+        owned=prepared(data,goal_shape,status,smooth,constraints,diffusion,deadline,relax,
+                       layers,exact,resolution=resolution)
+        return adapt.Result({v:Vector(p) for v,p in owned.positions()},owned.layers,owned.worst)
+    if patch is None:
+        patch = selected_patch(data, () if constraints is None else constraints.maps,
+                               deadline=deadline)
+        if resolution is not None:
+            resolution.patch = patch
     diffusion = diffusion or Diffusion(positions=data.source.positions,
                                        source_edges=data.source.edges, repair=RepairContext(data))
-    if using_native() and patch.native is not None:
-        return retained(data,patch,goal_shape,status,smooth,
-                        constraints,diffusion,deadline,relax,layers,exact)
     ring = patch.ring_indices
     source = data.source.positions
     flat = {i: p.copy() for i, p in patch.targets.items()}
     guide = ((DomeGuide.capture(flat, Vector(
         tuple( source.item(patch.seed, axis) for axis in range(3)))) if goal_shape == 'DOME' else
               SurfaceGuide.from_source(data.source, tuple(patch.face_indices), list(flat.values()),
-                                       1., deadline=deadline,
-                                       native_mesh=data.native_input()))
+                                       1.))
              if goal_shape != 'FLAT' else None)
     normal = (flat[ring[1]]-flat[ring[0]]).cross(flat[ring[2]]-flat[ring[1]]).normalized()
     data.index()
@@ -125,20 +140,56 @@ def plan(data: MeshData, patch: ExactPatch, goal_shape: GoalShape,
                             source_orbit=None if reflecting is None else reflecting.orbit,
                             source_constraints=reflecting)
     result = repair.plan(planner, tuple(ring), tuple(patch.face_indices), shaped, normal, deadline)
-    if not repair.valid_surface(planner, result.positions, list(patch.face_indices), deadline):
-        raise geometry.CircleRetry('The attempted surface made part of a face turn backward '
-            + 'relative to the rest of that face, or gave it zero area.'
-            + (' '+SHAPE_ADVICE if guide is not None else ''))
+    selected_faces = list(patch.face_indices)
+    if not repair.valid_surface(planner,result.positions,selected_faces,deadline):
+        raise repair.surface_refusal(planner,result.positions,selected_faces,deadline)
     if constraints is not None:
         constrain(planner, result.positions, constraints, deadline)
+    geometry.check_deadline(deadline,'finishing the circle repair')
+    def check_area(positions: dict[int, Vector]) -> None:
+        geometry.check_deadline(deadline,'checking the circle area')
+        actual = proposed_area(data, tuple(patch.face_indices), positions)
+        geometry.check_deadline(deadline,'checking the circle area')
+        verify_area(actual, patch.area)
+
+    baseline_error = None
+    if exact:
+        try:
+            check_area(result.positions)
+        except geometry.CircleRetry as error:
+            baseline_error = error
+    relaxed = False
     if relax:
-        relax_interior(data,patch,result.positions,constraints,deadline,status)
+        trial = result.positions.copy()
+        progress = status.snapshot()
+        try:
+            relax_interior(data,patch,trial,constraints,deadline,progress)
+        except (geometry.CircleRetry,geometry.CalculationLimit) as error:
+            skip_relaxation(status,'Relax Interior',error)
+        else:
+            result.positions.update(trial)
+            status.restore(progress)
+            relaxed = True
+    if not relaxed and baseline_error is not None:
+        raise baseline_error
     if layers>0:
-        relax_surroundings(data,patch,result.positions,layers+result.surrounding_layers,
-                           goal_shape!='FLAT',constraints,deadline)
-    if exact and not relax:
-        verify_area(proposed_area(data, tuple(patch.face_indices), result.positions), patch.area)
+        trial = result.positions.copy()
+        try:
+            relax_surroundings(data,patch,trial,layers+result.surrounding_layers,
+                               goal_shape!='FLAT',constraints,deadline)
+            if exact and not relaxed:
+                check_area(trial)
+        except (geometry.CircleRetry,geometry.CalculationLimit) as error:
+            skip_relaxation(status,'Relax Outward',error)
+        else:
+            result.positions.update(trial)
     return result
+
+
+def skip_relaxation(status: ProjectionStatus, label: str, error: geometry.CircleRetry |
+                    geometry.CalculationLimit) -> None:
+    status.search_limited |= isinstance(error,geometry.CalculationLimit)
+    status.optional_relaxation_notes += (f'Skipped {label}. {str(error).rstrip(".")}.',)
 
 
 def constrain(planner: adapt.Planner, positions: dict[int, Vector], constraints: Constraints,
@@ -149,9 +200,10 @@ def constrain(planner: adapt.Planner, positions: dict[int, Vector], constraints:
             [placed(planner, v, positions) for v in record.corners], record.normal,
             record.area, deadline)
         if failure is not None:
-            raise symmetry.SymmetryError(
-                'The complete symmetric deformation failed a face ' + 'check: '+failure.message,
-                failure.diagnostic)
+            error=symmetry.SymmetryError('The mirrored positions would damage a face. '
+                +failure.message+' Show Problem Vertices marks its corners.',failure.diagnostic)
+            error.vertices=tuple(sorted(record.corners))
+            raise error
 
 
 def relax_interior(data: MeshData, patch: ExactPatch, positions: dict[int, Vector],

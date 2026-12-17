@@ -17,6 +17,22 @@ type RegistrationOption = Literal['REGISTER', 'UNDO', 'UNDO_GROUPED', 'BLOCKING'
 type HistoryRecord = tuple[type[BMVert] | type[BMEdge] | type[BMFace], int]
 
 
+def effective_material_slot(index: int, slots: int) -> int:
+    """Match Blender's clamped display slot, including the implicit first slot."""
+    return max(0, min(index, slots-1))
+
+
+@dataclass(frozen=True)
+class CandidateRefusal:
+    border: str
+    stage: str
+    message: str
+    reasons: int
+    vertices: tuple[int, ...]
+    measured: tuple[float, float] | None
+    diagnostic: str = ''
+
+
 class RefusedInput(ValueError):
     """A refusal addressed to the user; the operators report it as a diagnosis.
 
@@ -24,6 +40,8 @@ class RefusedInput(ValueError):
     is a defect and is reported with `INTERNAL_ERROR` instead of as a geometry diagnosis.
     """
     vertices: tuple[int, ...] = ()  # Indices on the original input, when identified.
+    diagnostic: str = ''
+    candidates: tuple[CandidateRefusal, ...] = ()
 
 
 INTERNAL_ERROR = 'Internal Topopatch error: '

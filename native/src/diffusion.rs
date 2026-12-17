@@ -37,6 +37,222 @@ where
         .collect()
 }
 
+impl Diffusion {
+    pub(crate) fn new(mesh: &MeshInput, tolerance: f64) -> PyResult<Self> {
+        if !tolerance.is_finite() || tolerance <= 0.0 {
+            return Err(PyValueError::new_err("Invalid diffusion tolerance"));
+        }
+        Ok(Self {
+            positions: Arc::clone(&mesh.positions),
+            topology: Arc::clone(&mesh.topology),
+            tolerance,
+            rows: HashMap::new(),
+        })
+    }
+
+    /// Ensure stable source-edge rows inside Rust; retries after an interrupted solve
+    /// can reuse rows registered before cancellation without resending their neighbors.
+    pub(crate) fn add_source_rows(&mut self, vertices: Vec<usize>) -> PyResult<()> {
+        if vertices.iter().any(|&v| v >= self.positions.len() / 3)
+            || vertices.iter().collect::<HashSet<_>>().len() != vertices.len()
+        {
+            return Err(PyValueError::new_err("Diffusion vertex outside mesh"));
+        }
+        let vertices: Vec<_> = vertices
+            .into_iter()
+            .filter(|v| !self.rows.contains_key(v))
+            .collect();
+        let edges = vertices
+            .iter()
+            .map(|&v| {
+                self.topology
+                    .vertex_edges()
+                    .at(v)
+                    .iter()
+                    .map(|&e| e as usize)
+                    .collect()
+            })
+            .collect();
+        self.add_rows(vertices, edges)
+    }
+
+    /// Assemble and solve in one detached call. The assembled system is valid by
+    /// construction except that an f32 rhs can overflow, which the solver reports.
+    pub(crate) fn solve(
+        &self,
+        py: Python<'_>,
+        movable: Vec<usize>,
+        fixed: Vec<(usize, [f32; 3])>,
+        seconds: Option<f64>,
+    ) -> PyResult<Vec<Point64>> {
+        let budget = Budget::start(seconds);
+        py.detach(|| {
+            // assemble rejects an invalid budget before the solver starts.
+            let (diagonal, adjacent, rhs) = self.assemble(&movable, &fixed, seconds, None)?;
+            solve(
+                &diagonal,
+                &adjacent,
+                &rhs,
+                self.tolerance,
+                budget.remaining(),
+            )
+            .map_err(PyErr::from)
+        })
+    }
+
+    /// Complete movable reflection groups, in source-vertex indices. Duplicate
+    /// members encode stabilizers (vertices fixed by one or several planes).
+    pub(crate) fn solve_reflected(
+        &self,
+        py: Python<'_>,
+        movable: Vec<usize>,
+        fixed: Vec<(usize, [f32; 3])>,
+        groups: Vec<Vec<(usize, u8)>>,
+        seconds: Option<f64>,
+    ) -> PyResult<Vec<Point64>> {
+        let budget = Budget::start(seconds);
+        py.detach(|| {
+            let system = self.assemble(&movable, &fixed, seconds, None)?;
+            let indices: HashMap<_, _> = movable.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+            let mut layout = vec![(usize::MAX, [0.; 3], [0.; 3]); movable.len()];
+            for (group, members) in groups.iter().enumerate() {
+                budget.check()?;
+                let Some(&(root, mask)) = members.first() else {
+                    return Err(PyValueError::new_err("Empty reflected diffusion group"));
+                };
+                if mask != 0 || !indices.contains_key(&root) {
+                    return Err(PyValueError::new_err("Invalid reflected diffusion root"));
+                }
+                let mut base: Point64 =
+                    std::array::from_fn(|k| f64::from(self.positions[3 * root + k]));
+                let mut planes = 0;
+                for &(v, mask) in members {
+                    if !indices.contains_key(&v) || mask > 7 {
+                        return Err(PyValueError::new_err("Invalid reflected diffusion member"));
+                    }
+                    if v == root {
+                        planes |= mask;
+                    }
+                }
+                // A complete reflection group is a subgroup of the eight axis masks.
+                // Equal member IDs must be exactly the stabilizer's cosets.
+                let masks: HashMap<_, _> = members.iter().map(|&(v, mask)| (mask, v)).collect();
+                if masks.len() != members.len()
+                    || members.len() > 8
+                    || members.iter().any(|&(a, ma)| {
+                        members.iter().any(|&(b, mb)| {
+                            !masks.contains_key(&(ma ^ mb))
+                                || ((a == b) != (masks[&(ma ^ mb)] == root))
+                        })
+                    })
+                {
+                    return Err(PyValueError::new_err(
+                        "Invalid reflected diffusion group action",
+                    ));
+                }
+                for (axis, value) in base.iter_mut().enumerate() {
+                    if planes & (1 << axis) != 0 {
+                        *value = 0.;
+                    }
+                }
+                for &(v, mask) in members {
+                    let row = indices[&v];
+                    if layout[row].0 == group {
+                        continue;
+                    }
+                    if layout[row].0 != usize::MAX {
+                        return Err(PyValueError::new_err(
+                            "Overlapping reflected diffusion groups",
+                        ));
+                    }
+                    let signs = std::array::from_fn(|k| {
+                        if planes & (1 << k) != 0 {
+                            0.
+                        } else if mask & (1 << k) != 0 {
+                            -1.
+                        } else {
+                            1.
+                        }
+                    });
+                    let offset = std::array::from_fn(|k| {
+                        let reflected = if mask & (1 << k) != 0 {
+                            -base[k]
+                        } else {
+                            base[k]
+                        };
+                        reflected - f64::from(self.positions[3 * v + k])
+                    });
+                    layout[row] = (group, signs, offset);
+                }
+            }
+            if layout.iter().any(|row| row.0 == usize::MAX) {
+                return Err(PyValueError::new_err(
+                    "Incomplete reflected diffusion groups",
+                ));
+            }
+            reflected_solve(
+                system,
+                &layout,
+                groups.len(),
+                self.tolerance,
+                budget.remaining(),
+            )
+            .map_err(PyErr::from)
+        })
+    }
+}
+
+impl Diffusion {
+    pub(crate) fn distribute(
+        &mut self,
+        py: Python<'_>,
+        movable: Vec<usize>,
+        fixed: Vec<(usize, [f32; 3])>,
+        seconds: Option<f64>,
+    ) -> PyResult<Vec<[f32; 3]>> {
+        if fixed.is_empty() || !valid_seconds(seconds) {
+            return Err(PyValueError::new_err("Invalid uniform diffusion input"));
+        }
+        let budget = Budget::start(seconds);
+        py.detach(|| {
+            budget.check()?;
+            self.add_source_rows(
+                movable
+                    .iter()
+                    .filter(|v| !self.rows.contains_key(v))
+                    .copied()
+                    .collect(),
+            )?;
+            let mut origin = [0f32; 3];
+            for (_, p) in &fixed {
+                for k in 0..3 {
+                    origin[k] += p[k];
+                }
+            }
+            for value in &mut origin {
+                *value /= fixed.len() as f32;
+            }
+            let anchors: Vec<_> = fixed
+                .into_iter()
+                .map(|(v, p)| (v, std::array::from_fn(|k| p[k] - origin[k])))
+                .collect();
+            let (diagonal, adjacent, rhs) =
+                self.assemble(&movable, &anchors, budget.remaining(), Some(origin))?;
+            let solved = solve(
+                &diagonal,
+                &adjacent,
+                &rhs,
+                self.tolerance,
+                budget.remaining(),
+            )?;
+            Ok(solved
+                .into_iter()
+                .map(|p| std::array::from_fn(|k| origin[k] + p[k] as f32))
+                .collect())
+        })
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/native_diffusion.rs"]
 mod scaling_tests;
@@ -154,38 +370,6 @@ pub(crate) fn solve_checked(
     }
 }
 
-#[pyfunction]
-#[pyo3(signature = (diagonal, adjacent, rhs, tolerance, seconds=None))]
-pub fn solve_diffusion(
-    py: Python<'_>,
-    diagonal: Vec<f64>,
-    adjacent: Neighbors,
-    rhs: Vec<Point64>,
-    tolerance: f64,
-    seconds: Option<f64>,
-) -> PyResult<Vec<Point64>> {
-    // Validation is O(nonzeros), so it runs with the solve after releasing Python.
-    py.detach(move || {
-        let count = diagonal.len();
-        if adjacent.len() != count
-            || rhs.len() != count
-            || !tolerance.is_finite()
-            || tolerance < 0.0
-            || !valid_seconds(seconds)
-            || diagonal.iter().any(|d| !d.is_finite() || *d <= 0.0)
-            || rhs.iter().flatten().any(|v| !v.is_finite())
-            || adjacent
-                .iter()
-                .flatten()
-                .any(|(j, w)| *j >= count || !w.is_finite() || *w < 0.0)
-        {
-            return Err(Error::Invalid("Invalid diffusion system"));
-        }
-        solve(&diagonal, &adjacent, &rhs, tolerance, seconds)
-    })
-    .map_err(PyErr::from)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,7 +414,6 @@ mod tests {
 
 /// Source-weighted rows keep the caller-supplied edge order (production: the owned CSR index in
 /// source-edge order); only newly reached rows cross Python.
-#[pyclass]
 pub struct Diffusion {
     positions: Arc<Vec<f32>>,
     topology: Arc<Topology>,
@@ -401,197 +584,7 @@ impl Diffusion {
     }
 }
 
-#[pymethods]
 impl Diffusion {
-    #[new]
-    pub(crate) fn new(mesh: &MeshInput, tolerance: f64) -> PyResult<Self> {
-        if !tolerance.is_finite() || tolerance <= 0.0 {
-            return Err(PyValueError::new_err("Invalid diffusion tolerance"));
-        }
-        Ok(Self {
-            positions: Arc::clone(&mesh.positions),
-            topology: Arc::clone(&mesh.topology),
-            tolerance,
-            rows: HashMap::new(),
-        })
-    }
-
-    /// Complete movable reflection groups, in source-vertex indices. Duplicate
-    /// members encode stabilizers (vertices fixed by one or several planes).
-    pub(crate) fn solve_reflected(
-        &self,
-        py: Python<'_>,
-        movable: Vec<usize>,
-        fixed: Vec<(usize, [f32; 3])>,
-        groups: Vec<Vec<(usize, u8)>>,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<Point64>> {
-        let budget = Budget::start(seconds);
-        py.detach(|| {
-            let system = self.assemble(&movable, &fixed, seconds, None)?;
-            let indices: HashMap<_, _> = movable.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-            let mut layout = vec![(usize::MAX, [0.; 3], [0.; 3]); movable.len()];
-            for (group, members) in groups.iter().enumerate() {
-                budget.check()?;
-                let Some(&(root, mask)) = members.first() else {
-                    return Err(PyValueError::new_err("Empty reflected diffusion group"));
-                };
-                if mask != 0 || !indices.contains_key(&root) {
-                    return Err(PyValueError::new_err("Invalid reflected diffusion root"));
-                }
-                let mut base: Point64 =
-                    std::array::from_fn(|k| f64::from(self.positions[3 * root + k]));
-                let mut planes = 0;
-                for &(v, mask) in members {
-                    if !indices.contains_key(&v) || mask > 7 {
-                        return Err(PyValueError::new_err("Invalid reflected diffusion member"));
-                    }
-                    if v == root {
-                        planes |= mask;
-                    }
-                }
-                // A complete reflection group is a subgroup of the eight axis masks.
-                // Equal member IDs must be exactly the stabilizer's cosets.
-                let masks: HashMap<_, _> = members.iter().map(|&(v, mask)| (mask, v)).collect();
-                if masks.len() != members.len()
-                    || members.len() > 8
-                    || members.iter().any(|&(a, ma)| {
-                        members.iter().any(|&(b, mb)| {
-                            !masks.contains_key(&(ma ^ mb))
-                                || ((a == b) != (masks[&(ma ^ mb)] == root))
-                        })
-                    })
-                {
-                    return Err(PyValueError::new_err(
-                        "Invalid reflected diffusion group action",
-                    ));
-                }
-                for (axis, value) in base.iter_mut().enumerate() {
-                    if planes & (1 << axis) != 0 {
-                        *value = 0.;
-                    }
-                }
-                for &(v, mask) in members {
-                    let row = indices[&v];
-                    if layout[row].0 == group {
-                        continue;
-                    }
-                    if layout[row].0 != usize::MAX {
-                        return Err(PyValueError::new_err(
-                            "Overlapping reflected diffusion groups",
-                        ));
-                    }
-                    let signs = std::array::from_fn(|k| {
-                        if planes & (1 << k) != 0 {
-                            0.
-                        } else if mask & (1 << k) != 0 {
-                            -1.
-                        } else {
-                            1.
-                        }
-                    });
-                    let offset = std::array::from_fn(|k| {
-                        let reflected = if mask & (1 << k) != 0 {
-                            -base[k]
-                        } else {
-                            base[k]
-                        };
-                        reflected - f64::from(self.positions[3 * v + k])
-                    });
-                    layout[row] = (group, signs, offset);
-                }
-            }
-            if layout.iter().any(|row| row.0 == usize::MAX) {
-                return Err(PyValueError::new_err(
-                    "Incomplete reflected diffusion groups",
-                ));
-            }
-            reflected_solve(
-                system,
-                &layout,
-                groups.len(),
-                self.tolerance,
-                budget.remaining(),
-            )
-            .map_err(PyErr::from)
-        })
-    }
-
-    /// Ensure stable source-edge rows inside Rust; retries after an interrupted solve
-    /// can reuse rows registered before cancellation without resending their neighbors.
-    pub(crate) fn add_source_rows(&mut self, vertices: Vec<usize>) -> PyResult<()> {
-        if vertices.iter().any(|&v| v >= self.positions.len() / 3)
-            || vertices.iter().collect::<HashSet<_>>().len() != vertices.len()
-        {
-            return Err(PyValueError::new_err("Diffusion vertex outside mesh"));
-        }
-        let vertices: Vec<_> = vertices
-            .into_iter()
-            .filter(|v| !self.rows.contains_key(v))
-            .collect();
-        let edges = vertices
-            .iter()
-            .map(|&v| {
-                self.topology
-                    .vertex_edges()
-                    .at(v)
-                    .iter()
-                    .map(|&e| e as usize)
-                    .collect()
-            })
-            .collect();
-        self.add_rows(vertices, edges)
-    }
-
-    pub(crate) fn distribute(
-        &mut self,
-        py: Python<'_>,
-        movable: Vec<usize>,
-        fixed: Vec<(usize, [f32; 3])>,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<[f32; 3]>> {
-        if fixed.is_empty() || !valid_seconds(seconds) {
-            return Err(PyValueError::new_err("Invalid uniform diffusion input"));
-        }
-        let budget = Budget::start(seconds);
-        py.detach(|| {
-            budget.check()?;
-            self.add_source_rows(
-                movable
-                    .iter()
-                    .filter(|v| !self.rows.contains_key(v))
-                    .copied()
-                    .collect(),
-            )?;
-            let mut origin = [0f32; 3];
-            for (_, p) in &fixed {
-                for k in 0..3 {
-                    origin[k] += p[k];
-                }
-            }
-            for value in &mut origin {
-                *value /= fixed.len() as f32;
-            }
-            let anchors: Vec<_> = fixed
-                .into_iter()
-                .map(|(v, p)| (v, std::array::from_fn(|k| p[k] - origin[k])))
-                .collect();
-            let (diagonal, adjacent, rhs) =
-                self.assemble(&movable, &anchors, budget.remaining(), Some(origin))?;
-            let solved = solve(
-                &diagonal,
-                &adjacent,
-                &rhs,
-                self.tolerance,
-                budget.remaining(),
-            )?;
-            Ok(solved
-                .into_iter()
-                .map(|p| std::array::from_fn(|k| origin[k] + p[k] as f32))
-                .collect())
-        })
-    }
-
     /// Register preselected edges without changing their accumulation order.
     pub(crate) fn add_rows(&mut self, rows: Vec<usize>, edges: Vec<Vec<usize>>) -> PyResult<()> {
         if rows.len() != edges.len()
@@ -641,30 +634,6 @@ impl Diffusion {
         }
         self.rows.extend(additions);
         Ok(())
-    }
-
-    /// Assemble and solve in one detached call. The assembled system is valid by
-    /// construction except that an f32 rhs can overflow, which the solver reports.
-    pub(crate) fn solve(
-        &self,
-        py: Python<'_>,
-        movable: Vec<usize>,
-        fixed: Vec<(usize, [f32; 3])>,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<Point64>> {
-        let budget = Budget::start(seconds);
-        py.detach(|| {
-            // assemble rejects an invalid budget before the solver starts.
-            let (diagonal, adjacent, rhs) = self.assemble(&movable, &fixed, seconds, None)?;
-            solve(
-                &diagonal,
-                &adjacent,
-                &rhs,
-                self.tolerance,
-                budget.remaining(),
-            )
-            .map_err(PyErr::from)
-        })
     }
 }
 

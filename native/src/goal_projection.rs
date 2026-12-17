@@ -5,7 +5,6 @@ use crate::{
 };
 use pyo3::prelude::*;
 
-#[pyclass(frozen, from_py_object)]
 #[derive(Clone)]
 pub(crate) struct GoalProjection {
     boundary: std::sync::Arc<Vec<Point>>,
@@ -101,20 +100,7 @@ impl GoalProjection {
         }
     }
 }
-#[pymethods]
 impl GoalProjection {
-    pub(crate) fn complete(
-        &self,
-        py: Python<'_>,
-        candidate: &Expanded,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<(Expanded, usize, usize, f32)>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid goal completion budget").into());
-        }
-        py.detach(|| self.complete_owned(candidate, &Budget::start(seconds)))
-            .map_err(Into::into)
-    }
     /// The same goal, refusing projected layouts with a face across an enabled mirror plane.
     pub(crate) fn with_seam(&self, axes: Vec<usize>, tolerance: f64) -> Result<Self, Error> {
         Ok(Self {
@@ -128,9 +114,6 @@ impl GoalProjection {
             flat_normal: self.flat_normal,
             seam: crate::work_queue::Seam::new(axes, tolerance)?,
         })
-    }
-    fn seam_axes(&self) -> Vec<usize> {
-        self.seam.axes().to_vec()
     }
     pub(crate) fn polish(
         &self,
@@ -184,9 +167,7 @@ impl GoalProjection {
         .map_err(Into::into)
     }
 
-    #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(boundary,strength,masks,tolerance,partial,surface=None,dome=None,flat_normal=None))]
     pub(crate) fn new(
         boundary: Vec<Point>,
         strength: f64,
@@ -231,33 +212,7 @@ impl GoalProjection {
             seam: crate::work_queue::Seam::default(),
         })
     }
-    fn project(
-        &self,
-        py: Python<'_>,
-        candidate: &Expanded,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<(Expanded, usize)>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid goal budget").into());
-        }
-        py.detach(|| self.mapped(candidate, &Budget::start(seconds)))
-            .map_err(Into::into)
-    }
 }
-#[pyfunction]
-pub(crate) fn flat_frame(
-    py: Python<'_>,
-    points: Vec<Point>,
-    ids: Vec<usize>,
-    seconds: Option<f64>,
-) -> PyResult<(Point, Point, bool)> {
-    if points.len() < 3 || points.len() != ids.len() || !crate::budget::valid_seconds(seconds) {
-        return Err(Error::Invalid("Invalid Flat border").into());
-    }
-    let budget = Budget::start(seconds);
-    crate::region_context::report(py, py.detach(|| flat_outline(&points, &ids, &budget)))
-}
-
 pub(crate) fn flat_outline(
     points: &[Point],
     ids: &[usize],

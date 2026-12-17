@@ -17,62 +17,35 @@ pub(crate) struct PolygonShape {
     positions: Vec<(usize, Point)>,
     surface: Option<crate::surface_projector::SurfaceProjector>,
     #[pyo3(get)]
-    pub normal: Point,
-    #[pyo3(get)]
     pub missed: usize,
     #[pyo3(get)]
     pub outside: usize,
     #[pyo3(get)]
     pub started: bool,
-    boundary: Vec<Point>,
 }
 #[pymethods]
 impl PolygonShape {
-    fn prepared(
-        &self,
-        py: Python<'_>,
-        source: &crate::region_context::RegionContext,
-        faces: pyo3::buffer::PyBuffer<i32>,
-        vertex_mode: bool,
-        edge_mode: bool,
-    ) -> PyResult<crate::region_context::Prepared> {
-        if !std::sync::Arc::ptr_eq(&self.source.mesh.positions, &source.mesh.positions)
-            || !std::sync::Arc::ptr_eq(&self.source.mesh.topology, &source.mesh.topology)
-            || !std::sync::Arc::ptr_eq(&self.source.flags, &source.flags)
-        {
-            return Err(
-                Error::Invalid("Polygon preparation belongs to another source phase").into(),
-            );
-        }
-        let supplied = if faces.is_c_contiguous()
-            && faces.shape() == [self.faces.len()]
-            && faces.buf_ptr().cast_const().cast::<i32>() == self.faces.as_ptr()
-        {
-            None
-        } else {
-            Some(crate::mesh_input::read(py, faces, 1)?)
-        };
-        py.detach(|| {
-            self.source.prepared_owned(
-                &self.positions,
-                supplied.as_deref().unwrap_or(&self.faces),
-                vertex_mode,
-                edge_mode,
-            )
-        })
-        .map_err(Into::into)
-    }
+    /// The prepared faces and positions, which a Relax publishes as coordinates.
     fn faces_view(&self) -> crate::mesh_input::IndexBuffer {
         crate::mesh_input::IndexBuffer::shared(self.faces.clone())
     }
     fn positions(&self) -> Vec<(usize, Point)> {
         self.positions.clone()
     }
-    fn surface(&self) -> Option<crate::surface_projector::SurfaceProjector> {
-        self.surface.clone()
+}
+impl PolygonShape {
+    /// The source with the shaped positions and the outline's faces selected.
+    pub(crate) fn prepared_phase(
+        &self,
+        vertex_mode: bool,
+        edge_mode: bool,
+    ) -> Result<crate::region_context::Prepared, Error> {
+        self.source
+            .prepared_owned(&self.positions, &self.faces, vertex_mode, edge_mode)
     }
-    fn boundary(&self) -> Vec<Point> {
-        self.boundary.clone()
+    /// The projector of an Original Surface polygon, which guides its fill.
+    pub(crate) fn guide(&self) -> Option<crate::surface_projector::SurfaceProjector> {
+        self.surface.clone()
     }
 }
 fn mul(p: Point, s: f64) -> Point {
@@ -315,11 +288,9 @@ pub(crate) fn shape(
             faces: std::sync::Arc::new(outline.faces.iter().map(|&f| f as i32).collect()),
             positions: repair.geometry()?,
             surface,
-            normal,
             missed,
             outside,
             started,
-            boundary,
         })
     })();
     result.inspect_err(|error: &PyErr| {

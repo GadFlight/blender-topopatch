@@ -4,21 +4,11 @@ use crate::{Point, budget::Budget, errors::Error, work_queue::Expanded};
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 
-#[pyclass(frozen)]
 pub(crate) struct Relaxed {
     pub(crate) coordinates: Vec<(usize, Point)>,
-    #[pyo3(get)]
     pub(crate) missed: usize,
-    #[pyo3(get)]
     pub(crate) outside: usize,
-    #[pyo3(get)]
     pub(crate) started: bool,
-}
-#[pymethods]
-impl Relaxed {
-    fn positions(&self) -> Vec<(usize, Point)> {
-        self.coordinates.clone()
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -55,6 +45,15 @@ pub(super) fn smooth(
                 )),
             );
         }
+        Err(reason @ crate::physical_relax::Refusal::Intersection(pair)) => {
+            let corners: std::collections::BTreeSet<_> = pair
+                .into_iter()
+                .flat_map(|f| raw.input.2[f].iter().map(|&i| rows[i]))
+                .collect();
+            let error = PyErr::from(reason.error());
+            crate::errors::failure(py, &error)?.vertices(py, corners.into_iter().collect())?;
+            return Err(error);
+        }
         Err(reason) => return Err(reason.error().into()),
     };
     Ok(Relaxed {
@@ -85,34 +84,39 @@ pub(crate) fn run(
         return Err(Error::Invalid("Invalid disk relaxation input").into());
     }
     let source = &input.source;
-    let rows: Vec<_> = input.ring.iter().chain(&input.interior).copied().collect();
-    let indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-    let points: Vec<_> = rows.iter().map(|&v| source.point(v)).collect();
-    let polygons: Vec<Vec<_>> = input
-        .faces
-        .iter()
-        .map(|&f| {
-            source
-                .corners(f)
-                .iter()
-                .map(|&v| indices[&(v as usize)])
-                .collect()
-        })
-        .collect();
-    let repair = source.eligibility(budget)?;
-    let fixed: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| {
-            (i < input.ring.len()
-                || protected
-                    .as_ref()
-                    .map_or_else(|| repair.geometry_hidden(v), |p| p.contains(&v)))
-            .then_some(i)
-        })
-        .collect();
+    // Concurrent searches may be waiting for Python: gather the rows without it.
+    let protected_ref = &protected;
+    let (rows, indices, points, polygons, repair, fixed) = py.detach(|| -> Result<_, Error> {
+        let rows: Vec<_> = input.ring.iter().chain(&input.interior).copied().collect();
+        let indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+        let points: Vec<_> = rows.iter().map(|&v| source.point(v)).collect();
+        let polygons: Vec<Vec<_>> = input
+            .faces
+            .iter()
+            .map(|&f| {
+                source
+                    .corners(f)
+                    .iter()
+                    .map(|&v| indices[&(v as usize)])
+                    .collect()
+            })
+            .collect();
+        let repair = source.eligibility(budget)?;
+        let fixed: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| {
+                (i < input.ring.len()
+                    || protected_ref
+                        .as_ref()
+                        .map_or_else(|| repair.geometry_hidden(v), |p| p.contains(&v)))
+                .then_some(i)
+            })
+            .collect();
+        Ok((rows, indices, points, polygons, repair, fixed))
+    })?;
     let fixed_set: HashSet<_> = fixed.iter().copied().collect();
-    if dome.is_none() && (input.chart.is_some() || surface.is_some_and(|s| s.full_reach())) {
+    if dome.is_none() && surface.is_some_and(|s| s.full_reach()) {
         // Pin exactly the vertices the equilibrium solve below leaves in place.
         let fixed: Vec<_> = rows
             .iter()
@@ -133,21 +137,6 @@ pub(crate) fn run(
             budget,
         );
     }
-    if let Some(chart) = &input.chart {
-        let Some((points, _)) = chart.smooth(py, polygons, fixed, 1., budget.remaining())? else {
-            return Err(Error::Solve(
-                "The relaxed surface contains crossed or collapsed faces.",
-                0,
-            )
-            .into());
-        };
-        return Ok(Relaxed {
-            coordinates: rows.into_iter().zip(points).collect(),
-            missed: 0,
-            outside: 0,
-            started: false,
-        });
-    }
     let moving: Vec<_> = rows
         .iter()
         .enumerate()
@@ -156,26 +145,27 @@ pub(crate) fn run(
         })
         .collect();
     let moving_set: HashSet<_> = moving.iter().copied().collect();
-    let neighbors = rows
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            if !moving_set.contains(&i) {
-                return Vec::new();
-            }
-            source
-                .mesh
-                .topology
-                .vertex_edges()
-                .at(v)
-                .iter()
-                .map(|&e| {
-                    let ends = source.ends(e as usize);
-                    indices[&if ends[0] == v { ends[1] } else { ends[0] }]
-                })
-                .collect()
-        })
-        .collect();
+    let neighbors = py.detach(|| {
+        rows.iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                if !moving_set.contains(&i) {
+                    return Vec::new();
+                }
+                source
+                    .mesh
+                    .topology
+                    .vertex_edges()
+                    .at(v)
+                    .iter()
+                    .map(|&e| {
+                        let ends = source.ends(e as usize);
+                        indices[&if ends[0] == v { ends[1] } else { ends[0] }]
+                    })
+                    .collect()
+            })
+            .collect()
+    });
     let scope = crate::circle_relax::Scope {
         frame: Some((input.center, input.normal)),
         fixed,
@@ -231,8 +221,9 @@ pub(crate) fn run(
     }
     let mapping = moving.iter().enumerate().map(|(i, &v)| (v, i)).collect();
     let order = moving.iter().map(|&v| (v, (flat[v], v as i64))).collect();
-    let projected =
-        crate::area_fit::correspond(&moving, &mapping, &projected, &maps, &order, budget)?;
+    let projected = py.detach(|| {
+        crate::area_fit::correspond(&moving, &mapping, &projected, &maps, &order, budget)
+    })?;
     for (v, p) in moving.into_iter().zip(projected) {
         flat[v] = p;
     }

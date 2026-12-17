@@ -111,14 +111,15 @@ fn cached_exterior_preserves_flows_for_distinct_candidates() {
             p[2] = (i as f64).sin() * 0.1;
         }
         let cached = context.rank(&geometry, &|| Ok(())).unwrap();
-        let ordinary = rank_one(&geometry, &input.0, &input.1, &input.2, &|| Ok(())).unwrap();
+        let ordinary =
+            rank_prepared(&geometry, &input.0, &input.1, &input.2, None, &|| Ok(())).unwrap();
         assert_eq!(cached, ordinary);
         assert!(cached.0.path_cost > 0.);
         geometry.1.pop();
         assert_eq!(context.rank(&geometry, &|| Ok(())).unwrap().0.poles, 4);
         assert_eq!(
             context.rank(&geometry, &|| Ok(())).unwrap(),
-            rank_one(&geometry, &input.0, &input.1, &input.2, &|| Ok(())).unwrap()
+            rank_prepared(&geometry, &input.0, &input.1, &input.2, None, &|| Ok(())).unwrap()
         );
     }
 }
@@ -156,10 +157,18 @@ fn cache_keeps_candidate_validation_and_does_not_cache_timeouts() {
 }
 #[test]
 fn severe_shear_outweighs_clean_exits() {
-    // Unit-edge rhombi have corner condition 1/sin(angle).
-    let square_with_stopped_paths = super::layout_cost(1., 1., 1.25);
-    assert!(super::layout_cost(2., 2., 0.) > square_with_stopped_paths);
-    let modest = 1. / (std::f64::consts::PI / 3.).sin();
-    assert!(super::layout_cost(modest, modest, 0.) < square_with_stopped_paths);
-    assert!(super::layout_cost(modest, modest, 1.15) > square_with_stopped_paths);
+    let rank = |angle: f64, exits, poles, path| {
+        let (y, x) = angle.to_radians().sin_cos();
+        let shape = crate::fill_score::cells(
+            &[[0., 0., 0.], [1., 0., 0.], [1. + x, y, 0.], [x, y, 0.]],
+            &[vec![0, 1, 2, 3]],
+            &|| Ok(()),
+        )
+        .unwrap();
+        crate::fill_score::cost(path, 4, exits, poles, shape.cost)
+    };
+    let stopped = rank(90., 0, 1, 1.25);
+    assert!(rank(30., 4, 0, 0.) > stopped);
+    assert!(rank(60., 4, 0, 0.) < stopped);
+    assert!(rank(60., 3, 1, 1.15) > stopped);
 }

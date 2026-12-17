@@ -17,9 +17,6 @@ use std::time::Duration;
 pub(crate) use crate::errors::Error;
 
 type Message<T = Built> = (usize, Result<T, Error>);
-type ReadyBatch<T> = (Vec<usize>, Option<(usize, T)>);
-type CompletionFailure = (Option<usize>, Error);
-type ValidatedGeometry = (bool, Option<(Vec<Point>, Vec<Vec<usize>>)>);
 
 /// Queue state stays consistent across a worker panic, so a poisoned lock is still usable;
 /// owner calls such as close run in Python `finally` blocks and must not panic instead.
@@ -28,7 +25,6 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Keep speculative trial coordinates native until Blender actually validates them.
-#[pyclass(frozen)]
 pub struct Fitted {
     built: Built,
     owner: Option<Arc<()>>,
@@ -68,6 +64,8 @@ impl Fitted {
             input: Arc::new((ring.len(), points.clone(), self.built.1.clone())),
             valid: true,
             reflections: Arc::new(OnceLock::new()),
+            candidate: None,
+            origins: Vec::new(),
         }))
     }
 }
@@ -94,7 +92,7 @@ impl Expanded {
             Some(normal),
             budget,
         )?;
-        Ok(faces.map(|faces| Self::mapped(self.input.0, points, faces)))
+        Ok(faces.map(|faces| self.remapped(self.input.0, points, faces)))
     }
     pub(crate) fn reflection_maps(
         &self,
@@ -116,9 +114,15 @@ impl Expanded {
             return Ok(cached.maps.clone());
         }
         let points: Vec<_> = self.input.1.iter().map(|p| p.map(f64::from)).collect();
-        let maps =
-            crate::reflection::maps(&points, &self.input.2, masks, tolerance, budget.remaining())?
-                .map(Arc::new);
+        let maps = crate::reflection::generated_maps(
+            self.input.0,
+            &points,
+            &self.input.2,
+            masks,
+            tolerance,
+            budget.remaining(),
+        )?
+        .map(Arc::new);
         // One policy per immutable input; a different policy is evaluated without replacing it.
         let _ = self.reflections.set(CachedReflections {
             masks: masks.to_vec(),
@@ -129,26 +133,42 @@ impl Expanded {
         Ok(maps)
     }
 
-    pub(crate) fn from_python(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        if let Ok(owner) = value.extract::<PyRef<'_, Self>>() {
-            return Ok(owner.clone());
-        }
-        let (count, points, faces) = value.extract()?;
-        Ok(Self::mapped(count, points, faces))
-    }
-
     pub(crate) fn retained(input: Arc<Input>) -> Self {
         Self {
             input,
             valid: true,
             reflections: Arc::new(OnceLock::new()),
+            candidate: None,
+            origins: Vec::new(),
         }
     }
+    pub(crate) fn with_origin(mut self, origin: &'static str) -> Self {
+        self.origins = vec![origin];
+        self
+    }
+
+    pub(crate) fn remapped(
+        &self,
+        boundary: usize,
+        points: Vec<Point>,
+        faces: Vec<Vec<usize>>,
+    ) -> Self {
+        Self::mapped(boundary, points, faces).with_origins_from(self)
+    }
+
+    pub(crate) fn with_origins_from(mut self, source: &Self) -> Self {
+        self.origins.clone_from(&source.origins);
+        self.candidate.clone_from(&source.candidate);
+        self
+    }
+
     pub(crate) fn mapped(boundary: usize, points: Vec<Point>, faces: Vec<Vec<usize>>) -> Self {
         Self {
             input: Arc::new((boundary, points, faces)),
             valid: true,
             reflections: Arc::new(OnceLock::new()),
+            candidate: None,
+            origins: Vec::new(),
         }
     }
 }
@@ -209,95 +229,13 @@ struct CachedReflections {
 pub struct Expanded {
     pub(crate) input: Arc<Input>,
     valid: bool,
+    pub(crate) candidate: Option<crate::candidate_audit::Link>,
+    pub(crate) origins: Vec<&'static str>,
     reflections: Arc<OnceLock<CachedReflections>>,
 }
 
 #[pymethods]
 impl Expanded {
-    fn preserves_seam(&self, axes: Vec<usize>, tolerance: f64) -> PyResult<bool> {
-        if axes.iter().any(|&axis| axis >= 3) || !tolerance.is_finite() || tolerance < 0. {
-            return Err(PyValueError::new_err(
-                "Invalid mirror seam axes or tolerance",
-            ));
-        }
-        Ok(preserves_seam(
-            &self.input.1,
-            &self.input.2,
-            &axes,
-            tolerance,
-        ))
-    }
-
-    fn check_reflections(
-        &self,
-        py: Python<'_>,
-        masks: Vec<u8>,
-        seconds: Option<f64>,
-    ) -> PyResult<()> {
-        if !crate::budget::valid_seconds(seconds) || masks.iter().any(|&m| !(1..=7).contains(&m)) {
-            return Err(Error::Invalid("Invalid retained reflection check").into());
-        }
-        py.detach(|| {
-            crate::circle_construction::correspondence(
-                self,
-                &masks,
-                &crate::budget::Budget::start(seconds),
-                false,
-            )
-        })
-        .map(|_| ())
-        .map_err(Into::into)
-    }
-    fn finish_flat(
-        &self,
-        py: Python<'_>,
-        boundary: Vec<Point>,
-        normal: Point,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<Self>> {
-        if !crate::budget::valid_seconds(seconds)
-            || boundary.len() != self.input.0
-            || boundary
-                .iter()
-                .chain([&normal])
-                .flatten()
-                .any(|v| !v.is_finite())
-        {
-            return Err(crate::errors::Error::Invalid("Invalid fixed-border completion").into());
-        }
-        let budget = crate::budget::Budget::start(seconds);
-        py.detach(|| self.finished_flat(&boundary, normal, &budget))
-            .map_err(Into::into)
-    }
-
-    #[pyo3(signature=(masks, tolerance, seconds))]
-    fn relax_completed(
-        &self,
-        py: Python<'_>,
-        masks: Vec<u8>,
-        tolerance: f64,
-        seconds: Option<f64>,
-    ) -> PyResult<(bool, Option<Self>)> {
-        crate::completed_relax::run(self, py, masks, tolerance, seconds)
-    }
-
-    /// Equal for layouts with the same coordinates and faces, to recognise repeats
-    /// without exporting them.
-    pub(crate) fn geometry_key(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut state = std::collections::hash_map::DefaultHasher::new();
-        self.input.0.hash(&mut state);
-        for point in &self.input.1 {
-            point.map(f32::to_bits).hash(&mut state);
-        }
-        self.input.2.hash(&mut state);
-        state.finish()
-    }
-
-    #[getter]
-    fn face_count(&self) -> usize {
-        self.input.2.len()
-    }
     #[getter]
     fn triangle_count(&self) -> usize {
         self.input.2.iter().filter(|face| face.len() == 3).count()
@@ -317,6 +255,20 @@ impl Expanded {
             return Err(PyIndexError::new_err("Unknown expansion geometry"));
         }
         Ok((self.input.1.clone(), self.input.2.clone()))
+    }
+}
+impl Expanded {
+    /// Equal for layouts with the same coordinates and faces, to recognise repeats
+    /// without exporting them.
+    pub(crate) fn geometry_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut state = std::collections::hash_map::DefaultHasher::new();
+        self.input.0.hash(&mut state);
+        for point in &self.input.1 {
+            point.map(f32::to_bits).hash(&mut state);
+        }
+        self.input.2.hash(&mut state);
+        state.finish()
     }
 }
 
@@ -343,118 +295,8 @@ impl CoarseSpecs {
     }
 }
 
-#[pymethods]
-impl Fitted {
-    #[getter]
-    fn trial_count(&self) -> usize {
-        self.built.2.len()
-    }
-
-    fn validated_geometry(
-        &self,
-        py: Python<'_>,
-        normal: Point,
-        masks: Vec<u8>,
-        tolerance: f64,
-        seconds: Option<f64>,
-    ) -> PyResult<ValidatedGeometry> {
-        if !tolerance.is_finite()
-            || tolerance <= 0.
-            || masks.iter().any(|&m| m == 0 || m > 7)
-            || !crate::budget::valid_seconds(seconds)
-        {
-            return Err(Error::Invalid("Invalid fitting validation input").into());
-        }
-        let budget = Budget::start(seconds);
-        py.detach(|| -> Result<ValidatedGeometry, Error> {
-            budget.check()?;
-            for points in &self.built.2 {
-                if !masks.is_empty() {
-                    let positions: Vec<_> = points.iter().map(|p| p.map(f64::from)).collect();
-                    if crate::reflection::maps(
-                        &positions,
-                        &self.built.1,
-                        &masks,
-                        tolerance,
-                        budget.remaining(),
-                    )?
-                    .is_none()
-                    {
-                        continue;
-                    }
-                }
-                if crate::validation::trial_checks_owned(points, &self.built.1, normal, &|| {
-                    budget.check()
-                })? == Some(true)
-                {
-                    return Ok((true, Some((points.clone(), self.built.1.clone()))));
-                }
-            }
-            Ok((true, None))
-        })
-        .map_err(Into::into)
-    }
-
-    fn geometry(&self) -> (Vec<Point>, Vec<Vec<usize>>) {
-        (self.built.0.clone(), self.built.1.clone())
-    }
-
-    fn trial(&self, index: usize) -> PyResult<Vec<Point>> {
-        self.built
-            .2
-            .get(index)
-            .cloned()
-            .ok_or_else(|| PyIndexError::new_err("Unknown fitting trial"))
-    }
-
-    fn quad_checks(
-        &self,
-        py: Python<'_>,
-        index: usize,
-        normal: Point,
-        masks: Vec<u8>,
-        tolerance: f64,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::validation::QuadChecks> {
-        let points = self
-            .built
-            .2
-            .get(index)
-            .ok_or_else(|| PyIndexError::new_err("Unknown fitting trial"))?;
-        if !tolerance.is_finite()
-            || tolerance <= 0.
-            || masks.iter().any(|&m| m == 0 || m > 7)
-            || seconds.is_some_and(|s| !s.is_finite() || s < 0.)
-        {
-            return Err(Error::Invalid("Invalid fitting validation input").into());
-        }
-        let budget = Budget::start(seconds);
-        py.detach(|| {
-            if self.built.1.iter().any(|face| face.len() != 4) {
-                return Ok(None);
-            }
-            if !masks.is_empty() {
-                let positions: Vec<[f64; 3]> = points.iter().map(|p| p.map(f64::from)).collect();
-                if crate::reflection::maps(
-                    &positions,
-                    &self.built.1,
-                    &masks,
-                    tolerance,
-                    budget.remaining(),
-                )?
-                .is_none()
-                {
-                    return Ok(Some((false, Vec::new())));
-                }
-            }
-            crate::validation::quad_checks_owned(points, &self.built.1, normal, &|| budget.check())
-        })
-        .map_err(Into::into)
-    }
-}
-
 pub(crate) struct Shared<T> {
-    budget: Budget,
+    pub(crate) budget: Budget,
     cancelled: AtomicBool,
     active: Mutex<usize>,
     done: Condvar,
@@ -569,35 +411,22 @@ fn fit_with_topology<T: Send>(
 ) -> Result<Vec<Vec<Point>>, Error> {
     shared.check()?;
     let quad_worker = shared.quad_policy.is_some() && input.2.iter().all(|face| face.len() == 4);
-    // Whether the layout as positioned, before fitting, already lacks a reflection. When
-    // the fully fitted layout lacks one too, the topology has no mirror automorphism: the
-    // fit's solution is unique, so it is symmetric whenever the topology is. Every later
-    // trial blends those two layouts and cannot be symmetric either. A positioned layout
-    // alone is not evidence, since a symmetric topology can be positioned lopsidedly.
-    let mut lopsided = false;
-    if let Some((masks, tolerance)) = &shared.quad_policy
-        && quad_worker
-        && !masks.is_empty()
-    {
-        let positions: Vec<[f64; 3]> = input.1.iter().map(|p| p.map(f64::from)).collect();
-        // The rim is fixed, so its own reflection is the one every trial must extend. A
-        // layout whose connectivity cannot extend it has no symmetric trial: skip its solve.
-        if let Some(rim) = crate::reflection::maps(
-            &positions[..input.0],
-            &[(0..input.0).collect()],
+    let partners = if let Some((masks, tolerance)) = &shared.quad_policy {
+        match crate::reflection::disk_partners(
+            input.0,
+            &input.1,
+            &input.2,
             masks,
             *tolerance,
             shared.remaining(),
-        )? && rim
-            .iter()
-            .any(|map| !crate::reflection::extends(map, positions.len(), &input.2))
-        {
-            return Ok(Vec::new());
+        )? {
+            crate::reflection::DiskPartners::Complete(maps) => Some(maps),
+            crate::reflection::DiskPartners::Inconclusive => None,
+            crate::reflection::DiskPartners::Incompatible => return Ok(Vec::new()),
         }
-        lopsided =
-            crate::reflection::maps(&positions, &input.2, masks, *tolerance, shared.remaining())?
-                .is_none();
-    }
+    } else {
+        None
+    };
     let mut trials = if let Some((topology, start)) = template {
         FitTrials::prepared(
             input,
@@ -610,9 +439,10 @@ fn fit_with_topology<T: Send>(
         FitTrials::new(input, normal, shared.remaining(), &|| shared.check())?
     };
     let mut accepted = Vec::new();
-    let mut first = true;
-    while let Some(trial) = trials.next(&|| shared.check())? {
-        let solved = std::mem::replace(&mut first, false);
+    while let Some(mut trial) = trials.next(&|| shared.check())? {
+        if let (Some(maps), Some((masks, _))) = (&partners, &shared.quad_policy) {
+            crate::reflection::fit_partners(&mut trial, input.0, masks, maps);
+        }
         if screen
             && !quad_worker
             && !crate::validation::possible(&trial, &input.2, normal, &|| shared.check(), false)?
@@ -620,7 +450,7 @@ fn fit_with_topology<T: Send>(
             continue;
         }
         if let Some((masks, tolerance)) = &shared.quad_policy {
-            if !masks.is_empty() {
+            if partners.is_none() && !masks.is_empty() {
                 let positions: Vec<[f64; 3]> = trial.iter().map(|p| p.map(f64::from)).collect();
                 if crate::reflection::maps(
                     &positions,
@@ -631,9 +461,6 @@ fn fit_with_topology<T: Send>(
                 )?
                 .is_none()
                 {
-                    if solved && lopsided {
-                        break;
-                    }
                     continue;
                 }
             }
@@ -781,16 +608,6 @@ impl<T: Send + 'static> Queue<T> {
             }
         }
     }
-    /// Wait without the interpreter for the next completion; its failure keeps the job ID.
-    pub(crate) fn take_ready(&mut self, py: Python<'_>) -> PyResult<(usize, T)> {
-        if self.closed || self.pending.is_empty() {
-            return Err(PyValueError::new_err("Empty/closed native work queue"));
-        }
-        let (id, result) = py.detach(|| self.receive())?;
-        result
-            .map(|built| (id, built))
-            .map_err(|error| crate::errors::failed_job(py, id, error))
-    }
 
     pub(crate) fn close(&mut self) {
         self.closed = true;
@@ -809,10 +626,6 @@ impl<T: Send + 'static> Queue<T> {
         for _ in locked(&self.receiver).try_iter() {}
     }
 
-    pub(crate) fn workers_used(&self) -> usize {
-        locked(&self.shared.workers).len()
-    }
-
     pub(crate) fn active_jobs(&self) -> usize {
         *locked(&self.shared.active)
     }
@@ -829,7 +642,6 @@ struct CoarseTemplate {
     diffusion: OnceLock<Result<crate::adaptive::DiffusionTopology, Error>>,
 }
 
-#[pyclass]
 pub struct LayoutQueue {
     jobs: Queue<Built>,
     screen: bool,
@@ -1014,13 +826,10 @@ impl LayoutQueue {
             .map(|(id, built)| (id, built.map(|built| Fitted { built, owner })))
     }
 
-    pub(crate) fn stats(&self) -> (usize, usize, usize, usize) {
-        (
-            self.jobs.workers_used(),
-            self.jobs.shared.generated.load(Ordering::Relaxed),
-            self.jobs.shared.fitted.load(Ordering::Relaxed),
-            self.jobs.active_jobs(),
-        )
+    /// Fits completed, for tests comparing how much fitting work a screen saves.
+    #[cfg(test)]
+    pub(crate) fn fitted_count(&self) -> usize {
+        self.jobs.shared.fitted.load(Ordering::Relaxed)
     }
 
     pub(crate) fn check(&self) -> Result<(), Error> {
@@ -1029,29 +838,6 @@ impl LayoutQueue {
 
     pub(crate) fn remaining(&self) -> Option<f64> {
         self.jobs.shared.remaining()
-    }
-
-    fn valid_batch(&mut self) -> Result<ReadyBatch<Built>, CompletionFailure> {
-        let mut discarded = Vec::new();
-        while !self.jobs.pending.is_empty() && discarded.len() < self.jobs.capacity {
-            let (id, result) = match self.jobs.receive() {
-                Ok(row) => row,
-                Err(error) if discarded.is_empty() => return Err((None, error)),
-                Err(_) => break,
-            };
-            match result {
-                Ok(built) if built.2.is_empty() => discarded.push(id),
-                Ok(built) => return Ok((discarded, Some((id, built)))),
-                Err(error) if discarded.is_empty() => return Err((Some(id), error)),
-                Err(error) => {
-                    // Return consumed IDs before surfacing the next error; no admission leaks.
-                    self.jobs.pending.insert(id);
-                    self.jobs.ready.insert(id, Err(error));
-                    break;
-                }
-            }
-        }
-        Ok((discarded, None))
     }
 
     fn reserve(&mut self, context: usize) -> PyResult<(Job, Arc<Vec<Point>>, Point)> {
@@ -1065,10 +851,7 @@ impl LayoutQueue {
     }
 }
 
-#[pymethods]
 impl LayoutQueue {
-    #[new]
-    #[pyo3(signature=(seconds=None, capacity=64, screen=false, validate_quads=false, masks=Vec::new(), tolerance=1e-5))]
     pub(crate) fn new(
         seconds: Option<f64>,
         capacity: usize,
@@ -1100,7 +883,6 @@ impl LayoutQueue {
         self.add_boundary(Arc::new(ring), normal)
     }
 
-    #[pyo3(signature=(full_context, starts, spacing, regular_only=false, spec_limit=None))]
     pub(crate) fn add_coarse_context(
         &mut self,
         py: Python<'_>,
@@ -1309,6 +1091,8 @@ impl LayoutQueue {
                 input: Arc::new((coarse.boundary.len(), points, faces)),
                 valid,
                 reflections: Arc::new(OnceLock::new()),
+                candidate: None,
+                origins: Vec::new(),
             }))
         })
         .map_err(PyErr::from)
@@ -1336,23 +1120,6 @@ impl LayoutQueue {
             shared.fitted.fetch_add(1, Ordering::Relaxed);
             Ok((input.1.clone(), input.2.clone(), trials))
         })
-    }
-
-    pub(crate) fn set_ranking(
-        &mut self,
-        py: Python<'_>,
-        context: usize,
-        outside: crate::flow::OutsideInput,
-    ) -> PyResult<()> {
-        let (ring, _) = self
-            .contexts
-            .get(context)
-            .ok_or_else(|| PyValueError::new_err("Unknown ranking context"))?;
-        let geometry = (ring.iter().map(|p| p.map(f64::from)).collect(), Vec::new());
-        let outside = crate::flow::OutsideContext::new(outside);
-        py.detach(|| outside.validate_candidate(&geometry, &|| self.jobs.check()))?;
-        self.ranking = Some(Arc::new(outside));
-        Ok(())
     }
 
     pub(crate) fn rank(
@@ -1418,62 +1185,8 @@ impl LayoutQueue {
         job.run(move |shared| fitted_job((boundary, points, faces), normal, screen, shared));
         Ok(id)
     }
-    fn take_ready(&mut self, py: Python<'_>) -> PyResult<(usize, Fitted)> {
-        let owner = self
-            .jobs
-            .shared
-            .quad_policy
-            .as_ref()
-            .map(|_| self.owner.clone());
-        self.jobs
-            .take_ready(py)
-            .map(|(id, built)| (id, Fitted { built, owner }))
-    }
     pub(crate) fn close(&mut self, py: Python<'_>) {
         py.detach(|| self.jobs.close());
-    }
-
-    fn take_valid_batch(&mut self, py: Python<'_>) -> PyResult<ReadyBatch<Fitted>> {
-        if self.jobs.pending.is_empty() || self.jobs.closed {
-            return Err(PyValueError::new_err("Empty/closed native work queue"));
-        }
-        let owner = self
-            .jobs
-            .shared
-            .quad_policy
-            .as_ref()
-            .map(|_| self.owner.clone());
-        py.detach(|| self.valid_batch())
-            .map(|(discarded, ready)| {
-                (
-                    discarded,
-                    ready.map(|(id, built)| (id, Fitted { built, owner })),
-                )
-            })
-            .map_err(|(id, error)| match id {
-                Some(id) => crate::errors::failed_job(py, id, error),
-                None => error.into(),
-            })
-    }
-    #[getter]
-    fn capacity(&self) -> usize {
-        self.jobs.capacity
-    }
-    #[getter]
-    fn workers_used(&self) -> usize {
-        self.jobs.workers_used()
-    }
-    #[getter]
-    fn active_jobs(&self) -> usize {
-        self.jobs.active_jobs()
-    }
-    #[getter]
-    fn generated(&self) -> usize {
-        self.jobs.shared.generated.load(Ordering::Relaxed)
-    }
-    #[getter]
-    fn fitted(&self) -> usize {
-        self.jobs.shared.fitted.load(Ordering::Relaxed)
     }
 }
 

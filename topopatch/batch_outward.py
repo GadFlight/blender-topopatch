@@ -139,27 +139,12 @@ class PolygonTable:
                     if affected.item(face) for v in integer_list(self.polygons[face])}
         normals, areas = self.face_geometry(reference)
         bad: set[int] = set()
-        wanted = list(range(len(self.polygons)))
-        extra = np.flatnonzero(np.greater(self.sizes, 4)).astype(np.int32)
-        engine = analysis_engine.current_engine() if analysis_engine.using_native() else None
-        if engine is not None and len(wanted) >= 32:
-            normal_rows: list[list[float]] = normals.tolist()
-            # Convert only this table's corners; `positions` may cover the whole mesh.
-            corner_points: Floats = positions[self.corners]
-            rows: list[list[float]] = corner_points.tolist()
-            polygons = [
-                [tuple(rows[c]) for c in range(start, start+size)] for start,
-                size in zip(integer_list(self.starts), integer_list(self.sizes), strict=True)]
-            wanted = engine.suspect_faces([tuple(row) for row in normal_rows], areas.tolist(),
-                                          polygons)
-            wanted = sorted(set(wanted) | set(integer_list(extra)))
-        elif engine is None:
-            accepted = np.zeros(len(self.polygons), dtype=np.bool_)
-            for size in (3, 4):
-                small = np.flatnonzero(np.equal(self.sizes, size)).astype(np.int32)
-                corners = self.corners[self.starts[small, None]+np.arange(size)]
-                accepted[small] = batch_screening.clear(positions[corners], normals[small], areas[small])
-            wanted = integer_list(np.flatnonzero(~accepted).astype(np.int32))
+        accepted = np.zeros(len(self.polygons), dtype=np.bool_)
+        for size in (3, 4):
+            small = np.flatnonzero(np.equal(self.sizes, size)).astype(np.int32)
+            corners = self.corners[self.starts[small, None]+np.arange(size)]
+            accepted[small] = batch_screening.clear(positions[corners], normals[small], areas[small])
+        wanted = integer_list(np.flatnonzero(~accepted).astype(np.int32))
         for index in wanted:
             if not affected.item(index):
                 continue
@@ -211,22 +196,12 @@ def plan(mesh: MeshData, patch: Patch | None, layers: int, move_boundary: bool,
                 remaining_seconds(deadline))
         return CoordinatePlan(np.frombuffer(indices, dtype=np.int32),
                               np.frombuffer(positions, dtype=np.float32).reshape(-1, 3))
+    # The Rust helper plans the whole selection above; a region is Python Code Only input.
+    assert not analysis_engine.using_native(), 'A relaxation region needs Python Code Only'
     rim, interior = set(map(int, patch.rim)), set(map(int, patch.interior))
     if move_boundary and (manifold is None or not np.all(manifold[patch.rim])):
         raise CircleRetry('The boundary touches nonmanifold geometry. '
                           + 'Keep Relax Boundary off, or repair those connections first.')
-    engine = analysis_engine.current_engine() if analysis_engine.using_native() else None
-    native = mesh.native_input() if engine is not None else None
-    if native is not None and engine is not None:
-        with native_call('relaxing the surroundings',
-                         refusal=lambda error: SymmetryError(str(error))):
-            context = mesh.native_repair(deadline)
-            assert context is not None
-            moved = native.relax_outward(context,sorted(rim),interior,layers,move_boundary,
-                mesh.source_map_owner(maps) or maps,
-                remaining_seconds(deadline))
-        return CoordinatePlan(np.array([v for v,_ in moved],dtype=np.int32),
-            np.array([p for _,p in moved],dtype=np.float32).reshape(-1,3))
     mesh.index()
     symmetry = Reflections(maps)
     source = mesh.source

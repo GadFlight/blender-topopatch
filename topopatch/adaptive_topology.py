@@ -4,14 +4,17 @@ The face-disjoint continuation rule follows Edgy's CC0 loop_search implementatio
 Geometry records are immutable Python values; accepted layouts may also retain their
 native computation owner for composition. Candidate evaluation never accesses live meshes.
 """
-from dataclasses import InitVar, dataclass
-from typing import TYPE_CHECKING, override
-from functools import cached_property, lru_cache
+from . import candidate_audit
+from dataclasses import InitVar, dataclass, field
+from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
+from functools import lru_cache
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from math import acos, isfinite, pi, sqrt
 import numpy as np
+from . import fill_score
 
 if TYPE_CHECKING:
     from .analysis_engine import NativeExpansion
@@ -158,44 +161,47 @@ def geometry_values(points: Sequence[Sequence[float]], faces: Sequence[Sequence[
     return tuple((p[0], p[1], p[2]) for p in points), tuple(tuple(face) for face in faces)
 
 
-@dataclass(slots=True)
-class PatchGeometry:
-    """Private lazy cache; its tuple values stay immutable after acquisition."""
-    points: tuple[Point, ...] | None = None
-    faces: tuple[tuple[int, ...], ...] | None = None
-    owner: 'NativeExpansion | None' = None
+type Geometry = tuple[tuple[Point,...],tuple[tuple[int,...],...]]
 
-    def acquire(self) -> None:
-        if self.points is None or self.faces is None:
-            if self.owner is None:
-                raise ValueError('A retained patch lost its geometry owner')
-            self.points, self.faces = geometry_values(*self.owner.geometry())
+
+@dataclass(frozen=True,slots=True,weakref_slot=True,eq=False)
+class Retained:
+    """Share the frozen Rust expansion. Python tuples live only as long as the handle."""
+    owner: 'NativeExpansion'
+
+    def values(self) -> Geometry:
+        values=_materialized.get(self)
+        if values is None:
+            values=geometry_values(*self.owner.geometry())
+            _materialized[self]=values
+        return values
+
+
+_materialized: WeakKeyDictionary[Retained,Geometry] = WeakKeyDictionary()
 
 
 class PatchPoints:
     def __get__(self, instance: 'Patch | None', _owner: type['Patch']) -> tuple[Point, ...]:
         if instance is None:
             return ()
-        instance.geometry_cache.acquire()
-        points = instance.geometry_cache.points
-        assert points is not None
-        return points
+        if instance.retained is not None:
+            return instance.retained.values()[0]
+        return instance.stored_points
 
     def __set__(self, instance: 'Patch', value: tuple[Point, ...]) -> None:
-        instance.geometry_cache.points = value
+        object.__setattr__(instance,'stored_points',value)
 
 
 class PatchFaces:
     def __get__(self, instance: 'Patch | None', _owner: type['Patch']) -> tuple[tuple[int, ...], ...]:
         if instance is None:
             return ()
-        instance.geometry_cache.acquire()
-        faces = instance.geometry_cache.faces
-        assert faces is not None
-        return faces
+        if instance.retained is not None:
+            return instance.retained.values()[1]
+        return instance.stored_faces
 
     def __set__(self, instance: 'Patch', value: tuple[tuple[int, ...], ...]) -> None:
-        instance.geometry_cache.faces = value
+        object.__setattr__(instance,'stored_faces',value)
 
 
 @dataclass(frozen=True)
@@ -204,26 +210,24 @@ class Patch:
     points: PatchPoints = PatchPoints()
     faces: PatchFaces = PatchFaces()
     native: InitVar['NativeExpansion | None'] = None
+    retained: Retained | None = field(default=None,init=False,compare=False,repr=False)
+    stored_points: tuple[Point,...] = field(init=False,compare=False,repr=False)
+    stored_faces: tuple[tuple[int,...],...] = field(init=False,compare=False,repr=False)
+    evidence: candidate_audit.Candidate | None = field(default=None,compare=False,repr=False)
 
-    @cached_property
-    def geometry_cache(self) -> PatchGeometry:
-        return PatchGeometry()
+    def assessed(self, item: candidate_audit.Candidate) -> 'Patch':
+        return Patch(self.boundary,self.points,self.faces,self.owner,item)
 
     def __post_init__(self, native: 'NativeExpansion | None') -> None:
-        # Replacing coordinates/connectivity must drop the old computation owner.
-        self.geometry_cache.owner = native
-
-    @cached_property
-    def _value_hash(self) -> int:
-        return hash((self.boundary, self.points, self.faces))
-
-    @override
-    def __hash__(self) -> int:
-        return self._value_hash
+        if native is not None:
+            handle=Retained(native)
+            if self.stored_points or self.stored_faces:
+                _materialized[handle]=(self.stored_points,self.stored_faces)
+            object.__setattr__(self,'retained',handle)
 
     @property
     def owner(self) -> 'NativeExpansion | None':
-        return self.geometry_cache.owner
+        return self.retained.owner if self.retained is not None else None
 
     @property
     def triangle_count(self) -> int:
@@ -239,9 +243,7 @@ class Patch:
 
     @classmethod
     def from_owned(cls, boundary: int, owner: 'NativeExpansion') -> 'Patch':
-        result = cls(boundary, (), (), native=owner)
-        result.geometry_cache.points = result.geometry_cache.faces = None
-        return result
+        return cls(boundary, (), (), native=owner)
 
 
 def sector_fans(points: tuple[Point, ...]) -> Iterator[Patch]:
@@ -261,39 +263,120 @@ type Coordinates = np.ndarray[tuple[int, int], np.dtype[np.float64]]
 type Rows = np.ndarray[tuple[int], np.dtype[np.intp]]
 
 
-def reflected_partners(points: Coordinates, mask: int, tolerance: float) -> list[int] | None:
-    """Each point's unique match within `tolerance` of its reflection, or None.
+@dataclass(frozen=True, slots=True)
+class _ReflectionLeaf:
+    rows: tuple[int, ...]
 
-    Candidates come from a window along the widest axis; the full distance decides.
-    """
-    count = len(points)
-    if count == 0:
-        return []
-    spans: np.ndarray[tuple[int], np.dtype[np.float64]] = np.asarray(np.ptp(points, axis=0),
-                                                                     dtype=np.float64)
+
+@dataclass(frozen=True, slots=True)
+class _ReflectionSplit:
+    axis: int
+    coordinate: float
+    left: '_ReflectionLeaf | _ReflectionSplit'
+    right: '_ReflectionLeaf | _ReflectionSplit'
+
+
+def _reflection_tree(points: Coordinates, rows: Rows, check: Callable[[], None]
+                     ) -> _ReflectionLeaf | _ReflectionSplit:
+    check()
+    if len(rows) <= 16:
+        return _ReflectionLeaf(tuple(rows.item(i) for i in range(len(rows))))
+    values = points[rows]
+    spans = np.asarray(np.ptp(values, axis=0), dtype=np.float64)
     axis = int(np.argmax(spans))
-    order: Rows = np.asarray(np.argsort(points[:, axis], kind='stable'), dtype=np.intp)
-    along: np.ndarray[tuple[int], np.dtype[np.float64]] = np.asarray(points[order, axis],
-                                                                       dtype=np.float64)
-    signs = np.array([-1. if mask & (1 << k) else 1. for k in range(3)], dtype=np.float64)
-    targets: Coordinates = np.asarray(points * signs, dtype=np.float64)
-    reach = tolerance * (1 + 1e-9)
-    low: Rows = np.asarray(np.searchsorted(along, targets[:, axis] - reach, side='left'),
-                           dtype=np.intp)
-    high: Rows = np.asarray(np.searchsorted(along, targets[:, axis] + reach, side='right'),
-                            dtype=np.intp)
-    counts: Rows = high - low
-    owners: Rows = np.repeat(np.arange(count, dtype=np.intp), counts)
-    first: Rows = np.repeat(low - np.cumsum(counts) + counts, counts)
-    candidates: Rows = order[first + np.arange(len(owners), dtype=np.intp)]
-    gaps: Coordinates = np.asarray(targets[owners] - points[candidates], dtype=np.float64)
-    close = np.asarray(np.sum(gaps * gaps, axis=1) <= tolerance * tolerance, dtype=np.bool_)
-    matches: Rows = np.asarray(np.bincount(owners[close], minlength=count), dtype=np.intp)
-    if bool(np.any(np.not_equal(matches, 1))):
-        return None
-    found: Rows = np.empty(count, dtype=np.intp)
-    found[owners[close]] = candidates[close]
-    return [found.item(i) for i in range(count)]
+    middle = len(rows) // 2
+    order: Rows = np.asarray(np.argpartition(values[:, axis], middle), dtype=np.intp)
+    ordered: Rows = rows[order]
+    return _ReflectionSplit(axis, points.item(ordered.item(middle), axis),
+                            _reflection_tree(points, ordered[:middle], check),
+                            _reflection_tree(points, ordered[middle:], check))
+
+
+class _ReflectionIndex:
+    """Resolve exact partners first and index the 3D points only when needed."""
+
+    points: tuple[Point, ...]
+    exact: dict[Point, int]
+    tree: _ReflectionLeaf | _ReflectionSplit | None
+    check: Callable[[], None]
+
+    def __init__(self, points: tuple[Point, ...], check: Callable[[], None]) -> None:
+        self.points = points
+        self.exact = {}
+        self.tree = None
+        self.check = check
+        for row, point in enumerate(points):
+            if row % 256 == 0:
+                check()
+            self.exact[point] = -1 if point in self.exact else row
+
+    def within(self, target: Point, radius_squared: float) -> int | None:
+        """Return the sole match, stopping as soon as two matches are found."""
+        if self.tree is None:
+            points: Coordinates = np.asarray(self.points, dtype=np.float64).reshape(-1, 3)
+            rows: Rows = np.arange(len(points), dtype=np.intp)
+            self.tree = _reflection_tree(points, rows, self.check)
+        pending = [self.tree]
+        match = None
+        visited = 0
+        while pending:
+            if visited % 256 == 0:
+                self.check()
+            visited += 1
+            node = pending.pop()
+            if isinstance(node, _ReflectionSplit):
+                delta = target[node.axis] - node.coordinate
+                near, far = ((node.left, node.right) if delta < 0
+                             else (node.right, node.left))
+                if delta * delta <= radius_squared:
+                    pending.append(far)
+                pending.append(near)
+                continue
+            x, y, z = target
+            for row in node.rows:
+                a, b, c = self.points[row]
+                dx, dy, dz = x-a, y-b, z-c
+                if dx*dx + dy*dy + dz*dz <= radius_squared:
+                    if match is not None:
+                        return None
+                    match = row
+        return match
+
+    def partners(self, mask: int, tolerance: float) -> list[int] | None:
+        signs = tuple(-1 if mask & (1 << axis) else 1 for axis in range(3))
+        sx, sy, sz = signs
+        radius_squared = tolerance * tolerance
+        found: list[int] = []
+        for row, (x, y, z) in enumerate(self.points):
+            if row % 256 == 0:
+                self.check()
+            target = (sx*x, sy*y, sz*z)
+            match = self.exact.get(target)
+            if match is None and tolerance > 0.:
+                match = self.within(target, radius_squared)
+            if match is None or match < 0:
+                return None
+            found.append(match)
+        self.check()
+        if any(found[partner] != row for row, partner in enumerate(found)):
+            return None
+        return found
+
+
+def same_reflection_maps(points: Coordinates, masks: tuple[int,...], maps: tuple[tuple[int,...],...],
+                         tolerance: float, check: Callable[[], None]) -> bool:
+    """Verify reciprocal partners at moved coordinates, sharing one index across masks."""
+    pairs = tuple(zip(masks, maps, strict=True))
+    if not pairs:
+        return True
+    check()
+    rows: list[Point] = []
+    for i in range(len(points)):
+        if i % 256 == 0:
+            check()
+        rows.append((points.item(i, 0), points.item(i, 1), points.item(i, 2)))
+    search = _ReflectionIndex(tuple(rows), check)
+    return all(search.partners(mask, tolerance) == list(mapping) for mask, mapping in pairs)
 
 
 def reflection_maps(patch: Patch, masks: tuple[int, ...], tolerance: float,
@@ -304,8 +387,7 @@ def reflection_maps(patch: Patch, masks: tuple[int, ...], tolerance: float,
         return ()
     if not isfinite(tolerance) or tolerance < 0:
         raise ValueError('Reflection tolerance must be finite and nonnegative')
-    points: Coordinates = np.asarray(patch.points, dtype=np.float64).reshape(-1, 3)
-    if not bool(np.all(np.isfinite(points))):
+    if not all(isfinite(value) for point in patch.points for value in point):
         raise ValueError('Reflection coordinates must be finite')
     check()
     faces: set[frozenset[int]] = set()
@@ -313,10 +395,11 @@ def reflection_maps(patch: Patch, masks: tuple[int, ...], tolerance: float,
         if index % 256 == 0:
             check()
         faces.add(frozenset(face))
+    search = _ReflectionIndex(patch.points, check)
     maps: list[tuple[int, ...]] = []
     for mask in masks:
         check()
-        mapping = reflected_partners(points, mask, tolerance)
+        mapping = search.partners(mask, tolerance)
         if mapping is None:
             return None
         check()
@@ -351,7 +434,7 @@ class Outside:
         object.__setattr__(self, 'points', MappingProxyType(dict(self.points)))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True,slots=True)
 class FlowScore:
     """How the fill treats the flows that enter it; what happens outside is not scored.
 
@@ -367,6 +450,32 @@ class FlowScore:
     worst_winding: float
     poles: int  # Patch vertices, rim included, that are not regular.
     path_cost: float  # Mean plus quarter worst bounded per-port continuity/turning loss.
+
+    cells: float | None = None
+    triangles: int = 0
+
+    def cost(self, goal: fill_score.Goal | None = None) -> float:
+        if goal is None:
+            goal = fill_score.Goal()
+        return (fill_score.cost(self.path_cost,self.considered,self.exits,self.poles,self.cells or 0.)
+                +goal.penalty(self.triangles))
+
+    def terms(self,expected: int=0) -> candidate_audit.Terms:
+        return (('path',self.path_cost),('exits',self.exits),('considered',self.considered),
+                ('poles',self.poles),('cells',self.cells or 0.),('triangles',self.triangles),('expected',expected))
+
+    def assess(self, layout: Patch, stage: str, tolerance: float, target: float | None,
+               gap: float, prefix: tuple[float,...] = (), extra: float = 0.,
+               terms: candidate_audit.Terms = (), labels: tuple[int,...] = (),
+               parents: tuple[candidate_audit.Candidate | None,...] = (),expected: int=0) -> Patch:
+        parameters = candidate_audit.Parameters(tolerance,fill_score.surface_fit_weight.get(),target)
+        base=self.cost(fill_score.Goal(expected_triangles=expected))
+        surface=parameters.weight*gap
+        total=base+surface+extra
+        values=self.terms(expected)+(
+                ('base',base),('surface',surface),('gap',gap),('extra',extra),('total',total))
+        return layout.assessed(candidate_audit.assess(stage,layout.boundary,layout.points,layout.faces,parameters,values+terms,(*prefix,total),
+                                                      (layout.evidence,*parents),labels))
 
     @property
     def terminated(self) -> float:
@@ -400,6 +509,29 @@ def path_loss(completed: bool, winding: float, mean_bend: float, worst_bend: flo
         return 1.0
     turning = mean_bend + .25*worst_bend + .5*max(0., winding-.5)
     return turning/(1.+turning)
+
+
+def interior_turn(patch: Patch) -> float:
+    """Upper-tail turning angle along opposite edges at regular interior vertices."""
+    fans: dict[int,list[tuple[int,int]]]={}
+    for face in patch.faces:
+        for i,v in enumerate(face):
+            if v>=patch.boundary:
+                fans.setdefault(v,[]).append((face[i-1],face[(i+1)%len(face)]))
+    points=patch.points
+    turns: list[float]=[]
+    for v,fan in fans.items():
+        if len(fan)!=4:
+            continue
+        neighbors={w for corners in fan for w in corners}
+        if len(neighbors)!=4:
+            continue
+        for a in fan[0]:
+            opposite=next((b for b in neighbors if b!=a and (a,b) not in fan and (b,a) not in fan),None)
+            if opposite is not None:
+                turns.append(acos(1.-bend(points[a],points[v],points[opposite])))
+    turns.sort()
+    return turns[9*(len(turns)-1)//10] if turns else pi/2
 
 
 def evaluate(patch: Patch, outside: Outside) -> FlowScore:
@@ -482,4 +614,5 @@ def evaluate(patch: Patch, outside: Outside) -> FlowScore:
                      sum(turns)/max(1, len(turns)), sum(windings)/max(1, len(windings)),
                      max(windings, default=0.0),
                      sum(v not in regular for v in range(len(patch.points))),
-                     sum(losses)/max(1, len(losses)) + .25*max(losses, default=0.))
+                     sum(losses)/max(1, len(losses)) + .25*max(losses, default=0.),
+                     fill_score.cells(patch.points,patch.faces),sum(len(f)==3 for f in patch.faces))

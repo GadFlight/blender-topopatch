@@ -4,12 +4,8 @@
 //! BTR tessellation using Blender-compatible projection and alternating ear selection.
 // Algorithm adapted from Blender's polyfill_2d.cc and mesh_tessellate.cc
 // (Blender Authors, GPL-2.0-or-later). Spatial tests use owned rows instead of Blender's KDTree.
-use crate::mesh_input::{read, valid_polygons};
 use crate::vector::{cross, dot, sub};
 use crate::{Point, errors::Error};
-use pyo3::types::PyBytes;
-use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*};
-use rayon::prelude::*;
 
 fn project(points: &[Point]) -> Vec<[f32; 2]> {
     let mut normal = [0.0; 3];
@@ -237,108 +233,4 @@ pub(crate) fn polyfill_checked(
     }
     result.push([head, next[head], next[next[head]]]);
     Ok(result)
-}
-
-#[pyfunction]
-pub fn tessellate<'py>(
-    py: Python<'py>,
-    positions: PyBuffer<f32>,
-    offsets: PyBuffer<i32>,
-    corners: PyBuffer<i32>,
-) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-    let positions = read(py, positions, 3)?;
-    let offsets = read(py, offsets, 1)?;
-    let corners = read(py, corners, 1)?;
-    if !valid_polygons(&offsets, &corners, positions.len() / 3)
-        || positions.iter().any(|v| !v.is_finite())
-    {
-        return Err(PyValueError::new_err("Invalid tessellation rows"));
-    }
-    let (triangles, owners) = py.detach(|| {
-        let faces: Vec<_> = offsets.windows(2).collect();
-        // Uniform triangles/quads dominate source surfaces. Fill one output allocation
-        // directly instead of allocating and collecting a Vec for every source face.
-        let width = faces.first().map(|face| face[1] - face[0]).unwrap_or(0);
-        if (width == 3 || width == 4) && faces.iter().all(|face| face[1] - face[0] == width) {
-            uniform(&positions, &corners, &faces, width)
-        } else {
-            mixed(&positions, &corners, &faces)
-        }
-    });
-    Ok((PyBytes::new(py, &triangles), PyBytes::new(py, &owners)))
-}
-
-/// Triangle corner rows and their owning face rows, as native-endian int32 bytes.
-type Packed = (Vec<u8>, Vec<u8>);
-
-fn pack(values: impl Iterator<Item = i32>) -> Vec<u8> {
-    values.flat_map(i32::to_ne_bytes).collect()
-}
-
-/// Every face has `width` corners, 3 or 4.
-fn uniform(positions: &[f32], corners: &[i32], faces: &[&[i32]], width: i32) -> Packed {
-    let per_face = width as usize - 2;
-    let mut triangles = vec![[0i32; 3]; faces.len() * per_face];
-    let fill = |(output, face): (&mut [[i32; 3]], &&[i32])| {
-        let ids = &corners[face[0] as usize..face[1] as usize];
-        if width == 3 {
-            output[0] = [ids[0], ids[1], ids[2]];
-        } else {
-            let points: [Point; 4] = std::array::from_fn(|i| {
-                let v = ids[i] as usize * 3;
-                [positions[v], positions[v + 1], positions[v + 2]]
-            });
-            let [a, b, c, d] = points;
-            if dot(cross(sub(b, a), sub(c, a)), cross(sub(d, a), sub(c, a))) > 0.0 {
-                output[0] = [ids[0], ids[1], ids[3]];
-                output[1] = [ids[1], ids[2], ids[3]];
-            } else {
-                output[0] = [ids[0], ids[1], ids[2]];
-                output[1] = [ids[0], ids[2], ids[3]];
-            }
-        }
-    };
-    if faces.len() >= 1024 {
-        triangles
-            .par_chunks_mut(per_face)
-            .zip(faces.par_iter())
-            .with_min_len(512)
-            .for_each(fill);
-    } else {
-        triangles
-            .chunks_mut(per_face)
-            .zip(faces.iter())
-            .for_each(fill);
-    }
-    let owners = pack((0..faces.len()).flat_map(|i| std::iter::repeat_n(i as i32, per_face)));
-    (pack(triangles.into_iter().flatten()), owners)
-}
-
-/// Faces of mixed sizes, each tessellated by `polygon`.
-fn mixed(positions: &[f32], corners: &[i32], faces: &[&[i32]]) -> Packed {
-    let build = |face: &&[i32]| {
-        let corners = &corners[face[0] as usize..face[1] as usize];
-        let points: Vec<Point> = corners
-            .iter()
-            .map(|&v| {
-                let i = v as usize * 3;
-                [positions[i], positions[i + 1], positions[i + 2]]
-            })
-            .collect();
-        polygon(&points)
-            .into_iter()
-            .map(|tri| tri.map(|i| corners[i]))
-            .collect::<Vec<_>>()
-    };
-    let rows: Vec<_> = if faces.len() >= 256 {
-        faces.par_iter().map(build).collect()
-    } else {
-        faces.iter().map(build).collect()
-    };
-    let owners = pack(
-        rows.iter()
-            .enumerate()
-            .flat_map(|(i, rows)| std::iter::repeat_n(i as i32, rows.len())),
-    );
-    (pack(rows.into_iter().flatten().flatten()), owners)
 }

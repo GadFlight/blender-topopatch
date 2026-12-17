@@ -1,11 +1,9 @@
 """Owned repair eligibility and edge-neighborhood queries for an unchanged source phase."""
 from dataclasses import dataclass, field
-from collections.abc import Buffer, Callable, Iterable
-from time import monotonic
+from collections.abc import Iterable
 import numpy as np
 from .batch_data import Flags, Incidence, Integers, MeshData, frozen, integer_list
-from .analysis_engine import NativeRepair
-from .geometry_core import check_deadline, native_call
+from .geometry_core import check_deadline
 
 
 @dataclass
@@ -15,53 +13,25 @@ class Context:
     junction_edges: Flags = field(init=False)
     deadline: float | None = None
 
-    def native(self, deadline: float | None = None) -> NativeRepair | None:
-        stop = self.deadline if deadline is None else deadline
-        check_deadline(stop,'preparing repair neighborhoods')
-        with native_call('preparing repair neighborhoods'):
-            return self.data.native_repair(stop)
-
-    def indices(self, query: Callable[[float | None],Buffer],
-                deadline: float | None = None) -> Integers:
-        stop = self.deadline if deadline is None else deadline
-        with native_call('finding repair neighborhoods'):
-            return np.frombuffer(query(None if stop is None else max(0.,stop-monotonic())),
-                                 dtype=np.int32)
-
     def movable_rows(self, vertices: Iterable[int], fixed: Iterable[int],
                      deadline: float | None = None) -> list[int]:
-        native = self.native(deadline)
-        if native is not None:
-            return integer_list(self.indices(
-                lambda seconds:native.movable( list(vertices), list(fixed), seconds), deadline))
+        check_deadline(self.deadline if deadline is None else deadline, 'finding movable vertices')
         eligible = self.eligibility()
         pinned = set(fixed)
         return sorted(v for v in vertices if v not in pinned and eligible.item(v))
 
     def eligibility(self) -> Flags:
         if self.movable is None:
-            native = self.native()
-            if native is not None:
-                movable,junctions = native.flags()
-                self.movable = np.frombuffer(movable,dtype=np.bool_)
-                self.junction_edges = np.frombuffer(junctions,dtype=np.bool_)
-                return self.movable
             self.data.index()
             self.movable = frozen(~(self.data.hidden | self.data.open_rim))
             self.junction_edges = frozen(np.diff(self.data.edge_faces.offsets) > 2)
         return self.movable
 
     def edges(self, vertices: Integers) -> Integers:
-        native = self.native()
-        if native is not None:
-            return self.indices(lambda seconds:native.edges(vertices,seconds))
         self.data.index()
         return self.data.vertex_edges.gather(vertices)
 
     def faces(self, vertices: Integers, *, pinned: bool = False) -> Integers:
-        native = self.native()
-        if native is not None:
-            return self.indices(lambda seconds:native.faces(vertices,pinned,seconds))
         self.data.index()
         faces = np.unique(self.data.vertex_faces.gather(vertices))
         if not pinned or not len(faces):
@@ -77,9 +47,6 @@ class Context:
         return integer_list(self.faces(np.array(vertices, dtype=np.int32), pinned=pinned))
 
     def layer(self, frontier: Integers, reached: Integers) -> Integers:
-        native = self.native()
-        if native is not None:
-            return self.indices(lambda seconds:native.layer(frontier,reached,seconds))
         edges = self.edges(frontier)
         source = self.data.source
         offsets = self.data.vertex_edges.offsets
@@ -93,9 +60,6 @@ class Context:
         return candidates[movable[candidates] & ~np.isin(candidates, reached)]
 
     def junctions(self, vertices: Integers) -> Integers:
-        native = self.native()
-        if native is not None:
-            return self.indices(lambda seconds:native.junctions(vertices,seconds))
         _ = self.eligibility()
         edges = self.edges(vertices)
         return np.unique(self.data.source.edges[edges[self.junction_edges[edges]]].reshape(-1))

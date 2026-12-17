@@ -8,7 +8,6 @@ use crate::{
 };
 use pyo3::prelude::*;
 
-#[pyclass(frozen, from_py_object)]
 #[derive(Clone)]
 pub(crate) struct DomeProjector {
     center: Point,
@@ -146,24 +145,8 @@ impl DomeProjector {
         Ok(result)
     }
 }
-#[pymethods]
-impl DomeProjector {
-    fn project(
-        &self,
-        py: Python<'_>,
-        points: Vec<Point>,
-        strength: f64,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<Point>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid dome projection budget").into());
-        }
-        py.detach(|| self.projected(&points, strength, &Budget::start(seconds)))
-            .map_err(Into::into)
-    }
 
-    #[new]
-    #[pyo3(signature=(center,normal,radius_squared,height,boundary=Vec::new(),seconds=None))]
+impl DomeProjector {
     pub(crate) fn new(
         py: Python<'_>,
         center: Point,
@@ -175,36 +158,5 @@ impl DomeProjector {
     ) -> PyResult<Self> {
         py.detach(|| Self::prepare(center, normal, radius_squared, height, boundary, seconds))
             .map_err(Into::into)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn project_expansion(
-        &self,
-        py: Python<'_>,
-        candidate: &Expanded,
-        boundary: Vec<Point>,
-        strength: f64,
-        masks: Vec<u8>,
-        tolerance: f64,
-        partial: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<(Expanded, usize)>> {
-        if !crate::budget::valid_seconds(seconds)
-            || candidate.input.0 != boundary.len()
-            || boundary.iter().flatten().any(|v| !v.is_finite())
-        {
-            return Err(Error::Invalid("Invalid dome candidate").into());
-        }
-        py.detach(|| {
-            self.mapped(
-                candidate,
-                &boundary,
-                strength,
-                &masks,
-                tolerance,
-                partial,
-                &Budget::start(seconds),
-            )
-        })
-        .map_err(Into::into)
     }
 }

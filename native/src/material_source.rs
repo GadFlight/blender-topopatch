@@ -13,6 +13,16 @@ pub(crate) fn outside(
     faces: &[usize],
     budget: &Budget,
 ) -> Result<OutsideInput, Error> {
+    outside_rings(ctx, ring, &[ring], faces, budget)
+}
+
+pub(crate) fn outside_rings(
+    ctx: &RegionContext,
+    ring: &[usize],
+    rings: &[&[usize]],
+    faces: &[usize],
+    budget: &Budget,
+) -> Result<OutsideInput, Error> {
     let count = ctx.flags.hidden_vertices.len();
     let face_count = ctx.flags.hidden_faces.len();
     if ring.iter().any(|&v| v >= count) || faces.iter().any(|&f| f >= face_count) {
@@ -24,9 +34,9 @@ pub(crate) fn outside(
         .enumerate()
         .map(|(i, &v)| (v, i as i64))
         .collect();
-    let border: HashSet<_> = ring
+    let border: HashSet<_> = rings
         .iter()
-        .zip(ring.iter().cycle().skip(1))
+        .flat_map(|r| r.iter().zip(r.iter().cycle().skip(1)))
         .map(|(&a, &b)| (a.min(b), a.max(b)))
         .collect();
     let exterior: BTreeSet<usize> = ring
@@ -77,6 +87,85 @@ pub(crate) enum Mismatch {
 /// Reflected triangles and quads with no whole image face, each with its slot and the
 /// vertices to show if no surface in that slot covers it.
 pub(crate) type Uncovered = (Vec<(Vec<usize>, i32)>, Vec<Vec<usize>>);
+
+/// A mirrored region's faces and its mask; the first is the region planned from.
+pub(crate) type MirroredFaces<'a> = (&'a [usize], u8);
+
+/// Whether reflected `images` carry several materials, refusing one that cannot match
+/// (Python Code Only: `batch_rebuild.check_mirrored_materials`).
+///
+/// Uniform regions use their own donors. A region with an interface needs a matching
+/// source surface in each reflected face's material slot.
+pub(crate) fn check_images(
+    ctx: &RegionContext,
+    images: &[MirroredFaces<'_>],
+    slots: &[i32],
+    maps: &[(usize, Vec<i32>)],
+    budget: &Budget,
+) -> Result<bool, crate::region_context::Problem> {
+    use crate::region_context::Problem;
+    if images.len() < 2
+        || !images.iter().any(|(faces, _)| {
+            faces
+                .first()
+                .is_some_and(|&first| faces.iter().any(|&f| slots[f] != slots[first]))
+        })
+    {
+        return Ok(false);
+    }
+    let refused =
+        |message: String, vertices: Vec<usize>| Err(Problem::SymmetryEvidence(message, vertices));
+    let region = images[0].0;
+    for &(image, mask) in &images[1..] {
+        match mirror(ctx, region, image, slots, maps, mask, budget)? {
+            Err(Mismatch::Unmapped(vertices)) => {
+                return refused(
+                    "Input is not symmetric: a material face has no mirror vertex correspondence."
+                        .into(),
+                    vertices,
+                );
+            }
+            Err(Mismatch::NoFace(vertices)) => {
+                return refused(
+                    "Input is not symmetric: the reflected vertices do not form a matching source face."
+                        .into(),
+                    vertices,
+                );
+            }
+            Err(Mismatch::Slots(vertices, own, other)) => {
+                return refused(
+                    format!(
+                        "Input is not symmetric: matching source faces use material slots {own} and {other}."
+                    ),
+                    vertices,
+                );
+            }
+            Ok((missing, shown)) if !missing.is_empty() => {
+                let target = image
+                    .iter()
+                    .map(|&f| {
+                        (
+                            ctx.corners(f).iter().map(|&v| v as usize).collect(),
+                            slots[f],
+                        )
+                    })
+                    .collect();
+                let point = |v: usize| ctx.point(v).map(f64::from);
+                if let Some(failed) =
+                    crate::material_layout::material_diagonals(target, missing, point)
+                {
+                    return refused(
+                        "Input is not symmetric: a reflected face has no matching surface in its material slot."
+                            .into(),
+                        shown[failed].clone(),
+                    );
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(true)
+}
 
 /// Check every face of `region`, in ascending order, against the faces of its image under
 /// `mask`. A reflected face that is only split differently is returned for a surface check.

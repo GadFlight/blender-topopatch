@@ -9,7 +9,7 @@ pub(crate) struct Flags<'a> {
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub(crate) type QualityRows = (f64, f64, usize, usize, usize, f64, f64, f64, f64, f64);
+pub(crate) type QualityRows = (f64, f64, usize, usize, usize, f64, f64, f64, f64, f64, f64);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Quality {
@@ -23,15 +23,29 @@ pub(crate) struct Quality {
     pub mean_winding: f64,
     pub worst_winding: f64,
     pub path_cost: f64,
+    pub shape_cost: f64,
 }
 
 impl Quality {
     pub(crate) fn cost(self) -> f64 {
-        crate::flow::layout_cost(self.mean_cell, self.worst_cell, self.path_cost)
+        crate::fill_score::cost(
+            self.path_cost,
+            self.considered,
+            self.exits,
+            self.poles,
+            self.shape_cost,
+        )
     }
 
-    pub(crate) fn improved_cost(self, previous: Option<f64>) -> Option<f64> {
-        let cost = self.cost();
+    pub(crate) fn placement(
+        self,
+        gap: f64,
+        budget: &crate::budget::Budget,
+    ) -> crate::fill_score::Rank {
+        crate::fill_score::Rank::measured(0., None, 0, self.cost(), gap, budget)
+    }
+
+    pub(crate) fn improved_cost(cost: f64, previous: Option<f64>) -> Option<f64> {
         (cost.is_finite() && previous.is_none_or(|old| cost < old - 1e-5 * old.abs().max(1.)))
             .then_some(cost)
     }
@@ -48,6 +62,7 @@ impl Quality {
             self.mean_winding,
             self.worst_winding,
             self.path_cost,
+            self.shape_cost,
         )
     }
 }
@@ -286,6 +301,47 @@ pub(crate) fn measure(
     score(mesh, regions, flags, false, &budget).map(Some)
 }
 
+/// Gather paths in the retained exterior of the replacement's fixed rims.
+pub(crate) fn replacement_exterior(
+    mesh: &MeshInput,
+    rims: &[Vec<usize>],
+    faces: &[usize],
+    face_flags: &[u8],
+    band: bool,
+    budget: &Budget,
+) -> Result<crate::flow::OutsideInput, Error> {
+    let t = &mesh.topology;
+    let ring: Vec<_> = rims.iter().flatten().copied().collect();
+    let indices = ring.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    let included: HashSet<_> = faces.iter().copied().collect();
+    let edges: HashSet<_> = faces
+        .iter()
+        .flat_map(|&f| t.face_edges(f).iter().map(|&e| e as usize))
+        .collect();
+    let removed_edges: HashSet<_> = edges
+        .into_iter()
+        .filter(|&e| {
+            t.edge_faces()
+                .at(e)
+                .iter()
+                .all(|&f| included.contains(&(f as usize)))
+        })
+        .map(|e| e as i64)
+        .collect();
+    let rows = crate::neighborhood::build(mesh, &ring, face_flags, budget.remaining())?;
+    let graph = crate::virtual_graph::prepared(
+        crate::virtual_graph::Graph::captured(rows),
+        ring.len(),
+        (
+            included.iter().map(|&f| f as i64).collect(),
+            removed_edges,
+            HashSet::new(),
+        ),
+        HashMap::new(),
+    )?;
+    outside(graph, rims, &indices, band, budget)
+}
+
 pub(crate) fn score(
     mesh: &MeshInput,
     regions: Vec<(Vec<Vec<usize>>, Vec<usize>)>,
@@ -297,21 +353,6 @@ pub(crate) fn score(
     let mut scores = Vec::new();
     for (rims, faces) in regions {
         let ring: Vec<_> = rims.iter().flatten().copied().collect();
-        let included: HashSet<_> = faces.iter().copied().collect();
-        let edges: HashSet<_> = faces
-            .iter()
-            .flat_map(|&f| t.face_edges(f).iter().map(|&e| e as usize))
-            .collect();
-        let removed_edges: HashSet<_> = edges
-            .into_iter()
-            .filter(|&e| {
-                t.edge_faces()
-                    .at(e)
-                    .iter()
-                    .all(|&f| included.contains(&(f as usize)))
-            })
-            .map(|e| e as i64)
-            .collect();
         let mut vertices = ring.clone();
         let rim: HashSet<_> = ring.iter().copied().collect();
         let interior: BTreeSet<_> = faces
@@ -335,18 +376,8 @@ pub(crate) fn score(
             })
             .collect();
         let input = (points, polygons);
-        let rows = crate::neighborhood::build(mesh, &ring, flags.faces, budget.remaining())?;
-        let graph = crate::virtual_graph::prepared(
-            crate::virtual_graph::Graph::captured(rows),
-            ring.len(),
-            (
-                included.iter().map(|&f| f as i64).collect(),
-                removed_edges,
-                HashSet::new(),
-            ),
-            HashMap::new(),
-        )?;
-        let (outside, outside_faces, ports) = outside(graph, &rims, &indices, band, budget)?;
+        let (outside, outside_faces, ports) =
+            replacement_exterior(mesh, &rims, &faces, flags.faces, band, budget)?;
         crate::flow::validate(
             std::slice::from_ref(&input),
             &outside,
@@ -361,7 +392,10 @@ pub(crate) fn score(
     }
     let considered = scores.iter().map(|(f, _)| f.considered).sum::<usize>();
     let count = scores.len() as f64;
+    let triangles = scores.iter().map(|(f, _)| f.cells.triangles).sum();
     Ok(Quality {
+        shape_cost: scores.iter().map(|(f, _)| f.cells.cost).sum::<f64>() / count
+            + crate::fill_score::Goal::default().penalty(triangles),
         worst_cell: scores.iter().map(|(_, s)| s[1]).fold(0., f64::max),
         worst_bend: scores.iter().map(|(f, _)| f.worst_bend).fold(0., f64::max),
         considered,

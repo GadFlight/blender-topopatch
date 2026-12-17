@@ -72,6 +72,7 @@ pub(super) fn capture(
         table: Polygons { faces },
         reflection: None,
         reference: None,
+        slides: Vec::new(),
     })
 }
 
@@ -124,13 +125,15 @@ pub(super) fn reference(
         .enumerate()
         .filter_map(|(i, v)| rows.get(v).map(|&r| (r, i)))
         .collect();
+    let table = Polygons {
+        faces: faces
+            .into_iter()
+            .map(|f| corners(f).iter().map(|&v| rows[&(v as usize)]).collect())
+            .collect(),
+    };
     owner.reference = Some(Reference {
-        table: Polygons {
-            faces: faces
-                .into_iter()
-                .map(|f| corners(f).iter().map(|&v| rows[&(v as usize)]).collect())
-                .collect(),
-        },
+        geometry: table.geometry(&source, budget)?,
+        table,
         source,
         points,
         mapping,
@@ -210,7 +213,7 @@ pub(super) fn check(
         }
         if !crate::face_checks::valid(&polygon) {
             return Err(Error::Solve(
-                "The attempted surface made part of a face turn backward relative to the rest of that face, or gave it zero area. Fewer surrounding layers may avoid it.",
+                "The attempted surface made part of a face turn backward relative to the rest of that face, or gave it zero area. A lower Relax Outward setting may avoid it.",
                 0,
             ));
         }

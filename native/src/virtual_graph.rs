@@ -242,8 +242,9 @@ pub(crate) fn prepared(
         .iter()
         .any(|&v| removed_vertices.contains(&vertex_keys[v]))
     {
-        return Err(Error::Invalid(
+        return Err(Error::Solve(
             "A removed patch vertex still has exterior attachments",
+            0,
         ));
     }
     let pairs: HashSet<_> = kept_edges
@@ -337,28 +338,6 @@ pub(crate) fn with_face(
     face_keys.push(-1);
     vertex_keys.resize(points.len(), -1);
     Ok(graph)
-}
-
-#[pyfunction]
-pub fn graph_prepared(
-    py: Python<'_>,
-    graph: Graph,
-    count: usize,
-    removed: Removed,
-    positions: HashMap<i64, PointTuple64>,
-) -> PyResult<Graph> {
-    py.detach(|| prepared(graph, count, removed, positions).map_err(PyErr::from))
-}
-
-#[pyfunction]
-pub fn graph_with_face(
-    py: Python<'_>,
-    graph: Graph,
-    face: Vec<usize>,
-    remove_face: Option<usize>,
-    remove_edge: Option<HashSet<usize>>,
-) -> PyResult<Graph> {
-    py.detach(|| with_face(graph, face, remove_face, remove_edge).map_err(PyErr::from))
 }
 
 #[cfg(test)]

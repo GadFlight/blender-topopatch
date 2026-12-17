@@ -2,14 +2,14 @@
 from dataclasses import dataclass, replace
 import numpy as np
 from mathutils import Vector
-from .geometry_core import remaining_seconds
 from .batch_data import MeshData, integer_list
 from .analysis_engine import (failure_details, NativeCircleFinished, NativeExpansion,
-                              current_engine, using_native)
+                              NativeFinish, current_engine, using_native)
 from .batch_constraints import Constraints, PhaseConstraints
 from .batch_diffusion import Context as Diffusion
 from .attributes import FacePhase
-from .exact_patch import ExactPatch, verify_area
+from .exact_patch import (ExactPatch, Resolution, circle_request, native_circle, selected_patch,
+                          take_patch, verify_area)
 from .patch_application import Region
 from .adaptive_topology import Patch
 from .surface import DomeGuide, GoalShape, ProjectionStatus, SurfaceGuide
@@ -35,6 +35,8 @@ class Plan:
     positions: dict[int, Vector]
     seed: tuple[int, int, int]  # Local canonical vertex, adjacent vertex and face for history.
     phase: splice.Phase | None = None
+    # The Rust helper's finishing stage of the replaced circle (`region_finish.rs`).
+    finish: NativeFinish | None = None
 
     def free(self) -> None:
         for record in self.records:
@@ -70,18 +72,27 @@ def bind_finished(data: MeshData, attributes: FacePhase, records: list[Region], 
     return Plan(records,selected,initial,finished.seed,phase)
 
 
-def retained(data: MeshData, patch: ExactPatch, mode: construction.Interior, attributes: FacePhase,
-             surrounding_layers: int, goal: GoalShape,
+def retained(data: MeshData, mode: construction.Interior,
+             attributes: FacePhase, surrounding_layers: int, goal: GoalShape,
              status: ProjectionStatus, constraints: Constraints | None, relax: bool,
-             allow_tris: bool, deadline: float | None) -> Plan:
+             allow_tris: bool, deadline: float | None, resolution: Resolution | None,
+             finish: dict[str, object] | None) -> Plan:
+    """Finish a Concentric Circle in one Rust helper call, resolving the patch from the
+    selection; `resolution` receives the patch it resolved. `finish` asks the call to
+    finish the published circle as well."""
     engine = current_engine()
     context = data.native_regions(deadline)
-    assert engine is not None and context is not None and patch.native is not None
+    assert engine is not None and context is not None
+    circled = native_circle(context, circle_request(
+        mode, goal, constrained=constraints is not None, replacement=True,
+        relax=relax, layers=surrounding_layers, allow_tris=allow_tris, finish=finish),
+        () if constraints is None else constraints.native_maps(), deadline)
+    patch = take_patch(circled, resolution)
     try:
-        finished = context.circle_replace(patch.native,mode,goal,
-            () if constraints is None else constraints.native_maps(),constraints is not None,
-            surrounding_layers,relax,allow_tris,(patch.center.x,patch.center.y,patch.center.z),
-            patch.area,remaining_seconds(deadline))
+        if circled.failure is not None:
+            raise circled.failure
+        finished = circled.finished
+        assert finished is not None
     except TimeoutError as error:
         raise geometry.CalculationLimit('finishing the circle') from error
     except (engine.ReflectionError,engine.SolveError) as error:
@@ -99,7 +110,7 @@ def retained(data: MeshData, patch: ExactPatch, mode: construction.Interior, att
         if previous is not None:
             status.missed,status.outside = previous
             status.projection_started |= details.projection_started
-        circle_repair.failure(error,planner,deadline,details)
+        circle_repair.failure(error,planner,details)
     metadata = finished.source_record()
     assert metadata is not None
     ring,faces,edges,vertices,counts = metadata
@@ -114,22 +125,32 @@ def retained(data: MeshData, patch: ExactPatch, mode: construction.Interior, att
         raise
     status.missed,status.outside = finished.missed,finished.outside
     status.projection_started |= finished.started
+    result.finish = circled.finish
     return result
 
 
-def plan(data: MeshData, patch: ExactPatch, mode: construction.Interior, attributes: FacePhase,
-         surrounding_layers: int, goal: GoalShape,
+def plan(data: MeshData, patch: ExactPatch | None, mode: construction.Interior,
+         attributes: FacePhase, surrounding_layers: int, goal: GoalShape,
          status: ProjectionStatus, constraints: Constraints | None, relax_interior: bool,
-         deadline: float | None, *, allow_tris: bool = False) -> Plan:
+         deadline: float | None, *, allow_tris: bool = False,
+         resolution: Resolution | None = None, finish: dict[str, object] | None = None) -> Plan:
     """Complete geometry, repair, reflected layouts and finishing before publication.
 
     Only pure Concentric's central fan is exempt from the Allow Tris limit; a grid core on an
-    odd ring needs one triangle and is refused unless Allow Tris permits it.
+    odd ring needs one triangle and is refused unless Allow Tris permits it. With the Rust
+    helper `patch` is always None and is resolved in the same call (`resolution` receives it), and
+    `finish` finishes the published circle there (`Plan.finish`).
     """
     geometry.check_deadline(deadline, 'preparing the circle replacement')
-    if using_native() and patch.native is not None:
-        return retained(data,patch,mode,attributes,surrounding_layers,goal,
-                        status,constraints,relax_interior,allow_tris,deadline)
+    if using_native():
+        assert patch is None, 'With the Rust helper the circle call resolves its own patch'
+        return retained(data,mode,attributes,surrounding_layers,goal,
+                        status,constraints,relax_interior,allow_tris,deadline,resolution,finish)
+    if patch is None:
+        patch = selected_patch(data, () if constraints is None else constraints.maps,
+                               deadline=deadline, replacement=True)
+        if resolution is not None:
+            resolution.patch = patch
     data.index()
     source = data.source
     ring, faces = list(patch.ring_indices), set(patch.face_indices)
@@ -165,9 +186,7 @@ def plan(data: MeshData, patch: ExactPatch, mode: construction.Interior, attribu
     seed = data.point(patch.seed)
     guide = ((DomeGuide.capture(targets, seed) if goal == 'DOME' else
               SurfaceGuide.from_source(
-                  source, tuple(faces), list(targets.values()), 1.,
-                  deadline=deadline,
-                  native_mesh=data.native_input())) if goal != 'FLAT'
+                  source, tuple(faces), list(targets.values()), 1.)) if goal != 'FLAT'
              else None)
     result = Region(tuple(ring), tuple(sorted(faces)), tuple(sorted(facts.edges-edges)),
                     tuple(sorted(interior)), tuple((e, len(data.edge_faces.at(e))) for e in edges),
@@ -205,7 +224,7 @@ def plan(data: MeshData, patch: ExactPatch, mode: construction.Interior, attribu
         planner = adapt.Planner(phase.data, diffusion,
                                 projection=None if reflected is None else reflected.capture,
                                 phase_constraints=reflected)
-        repaired = circle_fill.repair(planner,rim,phase.created_faces[0],flat,shaped,rows,
+        repaired = circle_fill.repair(planner,rim,phase.created_faces[0],flat,shaped,rows,phase.originals,
                                       deadline)
         polygons = flat.faces
         positions = repaired.positions
@@ -226,7 +245,7 @@ def plan(data: MeshData, patch: ExactPatch, mode: construction.Interior, attribu
                       Vector(completed.points[2])-Vector(completed.points[1])).normalized())
         result.layout = circle_fill.diagonals(completed, normal)
         if relax_interior:
-            result.relaxed = physical_relax.relax(result.layout, masks, deadline)
+            result.relaxed = physical_relax.smooth(result.layout, masks, deadline)
         initial = {old: p for row, p in positions.items()
             if (old := phase.originals.item(row)) >= 0 and old not in excluded
             and (data.point(old)-p).length > 1e-10}

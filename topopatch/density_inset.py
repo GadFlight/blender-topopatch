@@ -9,13 +9,12 @@ from mathutils import Vector
 from .patch_intersections import triangles_clear
 from . import fill_refinement, density_policy
 from . import adaptive_grid, batch_area, batch_patch, density_minimum, geometry, physical_relax
-from .adaptive_topology import Patch, template
-from .candidate_symmetry import invariant, reflection_maps
+from .adaptive_topology import Outside, Patch, evaluate, template
+from .fill_score import DENSITY_BAND
+from .candidate_symmetry import invariant
 from .batch_rings import fan_center
-from .grid_quality import GridHints, Rim, native_queue, ranked_points
-from .analysis_engine import NativeExpansion, current_engine, using_native
-from .geometry_core import native_call, remaining_seconds
-from .surface import MappedProjection, ProjectionStatus, RetainedProjection, density_target_count
+from .grid_quality import GridHints, Rim, ranked_points
+from .surface import FitSurface, ProjectionStatus, density_target_count, weighted
 from .symmetry import MIRROR_DISTANCE
 
 @dataclass(frozen=True)
@@ -26,8 +25,6 @@ class GridCore:
     height: int
 
 
-# A candidate layout: plain geometry from the Python route, retained by the engine otherwise.
-type Layout = Patch | NativeExpansion
 # A candidate's job index, working and physical layouts, and its median and tail face sizes.
 type Measured = tuple[int,Patch,Patch,float,float]
 
@@ -68,9 +65,9 @@ def sizes(patch: Patch, fine_end: bool = False) -> tuple[float,float]:
     return area.size_percentiles(points,fine_end)
 
 
-def search(rim: Rim, hints: GridHints, source: Layout | None, normal: Vector, reference: int,
+def search(rim: Rim, hints: GridHints, normal: Vector, reference: int,
            factor: float, deadline: float | None, status: ProjectionStatus,
-           masks: tuple[int,...]) -> Layout:
+           masks: tuple[int,...], outside: Outside, scoring: FitSurface | None) -> Patch:
     status.scored_relaxation = None
     n = len(rim)
     target = max(n//2-1,reference*factor)
@@ -86,42 +83,8 @@ def search(rim: Rim, hints: GridHints, source: Layout | None, normal: Vector, re
         return mapped.patch if mapped.validated else batch_patch.checked(mapped.patch,normal,deadline)
 
     fine_end = status.measures_fine_end()
-    # The engine wraps, fits, maps and measures a core's candidates together when it can
-    # also apply the projection: none, a Rust chart, or a retained Rust goal.
-    engine = current_engine() if using_native() else None
-    chart = project.chart if isinstance(project,MappedProjection) else None
-    goal = project.native if isinstance(project,RetainedProjection) else None
-    strength = project.strength if isinstance(project,MappedProjection) else 1.
-    if project is not None and chart is None and goal is None:
-        engine = None
     baseline = status.inset_reference
-    queue = native_queue(rim,deadline,hints,relax=bool(masks)) if engine is not None else None
-    if engine is not None and queue is not None:
-        original_layout = (source if not isinstance(source,Patch) else source.owner
-                           if source.owner is not None else (source.boundary,source.points,source.faces))
-        with native_call('fitting whole-region insets',failure=True):
-            history = density_policy.visited_intervals.get()
-            if history is not None and history.inset is None:
-                history.inset = engine.InsetCache()
-            found = engine.inset_search(queue,original_layout,(normal.x,normal.y,normal.z),
-                masks,MIRROR_DISTANCE,chart,strength,goal,fine_end,reference,factor,
-                status.density_scan,status.inset_relax,baseline,
-                remaining_seconds(deadline),None if status.original_disabled else status.relax_surface,
-                None if history is None else history.inset)
-        if found is None:
-            raise no_fit(status.density_scan)
-        chosen,finished = found
-        if finished is not None:
-            scored,smoothed = finished
-            status.scored_relaxation = masks,Patch.from_owned(n,scored),Patch.from_owned(n,smoothed)
-        return chosen
-    if source is not None and not isinstance(source,Patch):
-        source = Patch.from_owned(n,source)
-    if baseline is None and source is not None and (original := physical(source)) is not None:
-        baseline = sizes(original,fine_end)
     def cores() -> Iterator[Patch | GridCore]:
-        if source is not None:
-            yield source
         pairs = list(islice(ranked_points(rim,deadline,hints,relax=bool(masks)),12))
         if factor<1.:
             pairs.extend(pair for pair in ranked_points(rim,deadline,hints,relax=bool(masks),
@@ -157,17 +120,6 @@ def search(rim: Rim, hints: GridHints, source: Layout | None, normal: Vector, re
                 layout=template(w,h,edits)
                 if len(layout.faces)<=min(65536,reference+n):
                     yield adaptive_grid.position_points(layout,rim.points,start)
-        if len(masks)==1 and source is not None:
-            maps = reflection_maps(source,masks,MIRROR_DISTANCE,deadline)
-            original = physical(source)
-            if maps and original is not None:
-                mirror = maps[0]
-                if masks[0] in (1,2,4) and (factor<1 or factor==1 and status.density_scan<0):
-                    yield from density_minimum.strip_ends(source,original,mirror,masks[0].bit_length()-1,
-                                                          reference,factor,status.density_scan,deadline)
-                fixed = [i for i in range(n) if mirror[i]==i]
-                if len(fixed)==2:
-                    yield from density_minimum.mirrored_halves(source,original,mirror,fixed,deadline)
         low = density_minimum.minimum(rim.points,normal,deadline)
         if low is not None:
             yield low
@@ -181,7 +133,7 @@ def search(rim: Rim, hints: GridHints, source: Layout | None, normal: Vector, re
                                       for i in range(phase,n,2)))
 
     scans: list[tuple[float,int,float,int,Patch,Patch]] = []
-    best: tuple[tuple[float,int,float,int],Patch,float] | None = None
+    best: tuple[tuple[float,float,int,int],Patch,float] | None = None
     measures = baseline is not None and min(baseline)>0
 
     def fitted(core: Patch | GridCore, rows: list[int], radial: list[int]) -> Iterator[Measured]:
@@ -230,10 +182,10 @@ def search(rim: Rim, hints: GridHints, source: Layout | None, normal: Vector, re
             cost = density_policy.distance(station,factor,status.density_scan)
             if cost is not None:
                 error = abs(log(median/baseline[0]*station)) if measures and baseline else 0.
-                yield cost,made,error,index,fit,mapped,station
+                yield max(0.,cost-log(DENSITY_BAND)),made,error,index,fit,mapped,station
 
-    def finish_relaxation(current: tuple[tuple[float,int,float,int],Patch,float] | None
-                          ) -> tuple[tuple[float,int,float,int],Patch,float] | None:
+    def finish_relaxation(current: tuple[tuple[float,float,int,int],Patch,float] | None
+                          ) -> tuple[tuple[float,float,int,int],Patch,float] | None:
         chosen = current
         if scans and baseline is not None:
             chosen = None
@@ -242,23 +194,27 @@ def search(rim: Rim, hints: GridHints, source: Layout | None, normal: Vector, re
                 station = made/reference
                 seen: set[Patch] = set()
                 for cost,_,_,index,fit,mapped in group:
+                    if chosen is not None and cost>chosen[0][0]:
+                        return chosen
                     if fit in seen:
                         continue
                     seen.add(fit)
                     try:
-                        relaxed = physical_relax.relax(mapped,masks,deadline,source_surface=
+                        relaxed = physical_relax.smooth(mapped,masks,deadline,source_surface=
                             None if status.original_disabled else status.relax_surface)
                         median,_ = sizes(relaxed,fine_end)
                     except geometry.CircleRetry:
                         continue
                     if median>0 and triangles_clear(relaxed,deadline):
-                        rank = cost,made,abs(log(median/baseline[0]*station)),index
+                        quality,relaxed = weighted(scoring,relaxed,evaluate(relaxed,outside),deadline,
+                            'density inset',factor*reference,cost,abs(log(median/baseline[0]*station)))
+                        assert relaxed.evidence is not None
+                        fit=fit.assessed(relaxed.evidence)
+                        rank = cost,quality,made,index
                         if chosen is None or rank<chosen[0]:
                             chosen = rank,fit,station
                             if status.relax_surface is not None and not status.original_disabled:
                                 status.scored_relaxation = masks,mapped,relaxed
-                if chosen is not None:
-                    break
         return chosen
 
     for core in cores():
@@ -266,7 +222,14 @@ def search(rim: Rim, hints: GridHints, source: Layout | None, normal: Vector, re
         for cost,made,error,index,fit,mapped,station in ranked_core(core):
             if status.inset_relax and measures:
                 scans.append((cost,made,error,index,fit,mapped))
-            rank = cost,made,error,index
+            elif best is not None and cost>best[0][0]:
+                continue
+            else:
+                error,rated=weighted(scoring,mapped,evaluate(mapped,outside),deadline,
+                                     'density inset',factor*reference,cost,error)
+                assert rated.evidence is not None
+                fit=fit.assessed(rated.evidence)
+            rank = cost,error,made,index
             if (best is None or rank<best[0]) and (status.inset_relax and measures or triangles_clear(mapped,deadline)):
                 best = rank,fit,station
         if best is not None and fill_refinement.started.get() is not None:
@@ -279,7 +242,7 @@ def search(rim: Rim, hints: GridHints, source: Layout | None, normal: Vector, re
                     return count==adjacent
                 error = abs(count-requested)
                 return error<=.005*count or (elapsed and error<abs(reference-requested))
-            if ready_count(best[0][1]):
+            if ready_count(best[0][2]):
                 pending = [row for row in scans if not ready_count(row[1])]
                 scans[:] = [row for row in scans if ready_count(row[1])]
                 best = finish_relaxation(best)
@@ -294,5 +257,6 @@ def search(rim: Rim, hints: GridHints, source: Layout | None, normal: Vector, re
 
 def no_fit(scan: int) -> geometry.CircleRetry:
     if scan:
-        return geometry.CircleRetry('No further valid inset density found in this scan.')
-    return geometry.CircleRetry('No valid whole-region inset fits this rim and surface.')
+        direction = 'lower' if scan<0 else 'higher'
+        return geometry.CircleRetry(f'None of the inset layouts tried gave a usable fill with a {direction} density.')
+    return geometry.CircleRetry('None of the inset layouts tried fit the surface while keeping the border.')

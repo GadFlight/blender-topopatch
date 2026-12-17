@@ -1,32 +1,18 @@
-"""Native-compatible edge-mode contraction for inner Circle rings on owned topology."""
+"""Edge-mode contraction for inner Circle rings on owned topology."""
 from dataclasses import dataclass
 from collections.abc import Callable
 from math import atan2, cos, sin, tau
 from mathutils import Vector
 import numpy as np
-from .geometry_core import remaining_seconds
 from .batch_data import MeshData, Flags, integer_list
 from .batch_diffusion import Context as Diffusion
 from . import geometry
-from .analysis_engine import current_engine, using_native
 
 
 def targets(data: MeshData, faces: list[int], ring: list[int], positions: dict[int, Vector],
             deadline: float | None, diffusion: Diffusion) -> int:
     """Space concentric rings and solve the remaining interior using retained source rows."""
     geometry.check_deadline(deadline, 'distributing inner rings')
-    mesh = data.native_input()
-    engine = current_engine() if using_native() else None
-    if engine is not None and mesh is not None:
-        flags = data.source.flags
-        with geometry.native_call('distributing inner rings', failure=True):
-            moved,count = mesh.inner_targets(
-                faces, ring, [(v,(p.x,p.y,p.z)) for v,p in positions.items()],
-                flags['.hide_vert'].view(np.uint8), flags['.hide_edge'].view(np.uint8),
-                flags['.hide_poly'].view(np.uint8),
-                remaining_seconds(deadline))
-        positions.update((v,Vector(p)) for v,p in moved)
-        return count
     contraction = Contraction.capture(data, faces)
     rows = integer_list(
         np.unique( data.source.corner_vertices[ contraction.faces[data.corner_faces]]))

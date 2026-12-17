@@ -1,7 +1,4 @@
 //! Least-squares regular polygon fit from owned ordered boundary coordinates.
-use crate::errors::SolveError;
-use crate::mesh_input::read;
-use pyo3::{buffer::PyBuffer, prelude::*};
 
 pub(crate) fn fit(points: &[f32], radius: f64) -> Result<Vec<[f64; 3]>, &'static str> {
     let count = points.len() / 3;
@@ -41,7 +38,9 @@ pub(crate) fn fit(points: &[f32], radius: f64) -> Result<Vec<[f64; 3]>, &'static
     });
     let determinant: f64 = cross.iter().map(|value| value * value).sum();
     if determinant <= (a + c).powi(2) * 1e-12 || a + c <= 1e-24 {
-        return Err("The boundary does not define a usable circle plane");
+        return Err(
+            "Topopatch could not fit a stable plane for the circle. Check that the selected border encloses a patch with area.",
+        );
     }
     let root = determinant.sqrt();
     let trace = (a + c + 2.0 * root).sqrt();
@@ -64,17 +63,6 @@ pub(crate) fn fit(points: &[f32], radius: f64) -> Result<Vec<[f64; 3]>, &'static
             })
         })
         .collect())
-}
-
-#[pyfunction]
-pub fn circle_fit(
-    py: Python<'_>,
-    positions: PyBuffer<f32>,
-    radius: f64,
-) -> PyResult<Vec<[f64; 3]>> {
-    let positions = read(py, positions, 3)?;
-    py.detach(|| fit(&positions, radius))
-        .map_err(SolveError::new_err)
 }
 
 #[cfg(test)]

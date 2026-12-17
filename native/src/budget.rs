@@ -12,7 +12,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 thread_local! {
-    static SURFACE_TOLERANCE: std::cell::Cell<f64> = const { std::cell::Cell::new(0.35) };
+    static SURFACE_FIT: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((1., 8.)) };
     static FIRST_VALID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FILL_STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static SEARCH_STOP: std::cell::RefCell<Option<Arc<SearchStop>>> = const { std::cell::RefCell::new(None) };
@@ -25,6 +25,7 @@ pub(crate) struct SearchStop {
     start: Instant,
     deadline_ns: AtomicU64,
     parent: Option<Arc<SearchStop>>,
+    project_rows: bool,
 }
 
 impl SearchStop {
@@ -36,6 +37,19 @@ impl SearchStop {
 
     pub(crate) fn cancel(&self) {
         self.deadline_ns.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether this stop or any stop it inherits has passed its deadline at `now`, which
+    /// is when [`Self::remaining`] reaches zero. Cheaper: a cancelled stop needs no clock.
+    fn expired_at(&self, now: Instant) -> bool {
+        let deadline = self.deadline_ns.load(Ordering::Relaxed);
+        deadline == 0
+            || deadline != u64::MAX
+                && deadline as f64 * 1e-9 <= now.duration_since(self.start).as_secs_f64()
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|stop| stop.expired_at(now))
     }
 
     fn remaining(&self) -> Option<f64> {
@@ -61,13 +75,16 @@ pub(crate) fn with_search_stop<T>(stop: Arc<SearchStop>, work: impl FnOnce() -> 
     work()
 }
 
-/// Set the current operation's maximum sampled deviation in fitted face widths.
+/// Set the acceptance target and scoring weight together for the operation.
 #[pyo3::pyfunction]
-pub(crate) fn set_surface_tolerance(value: f64) -> PyResult<f64> {
-    if !value.is_finite() || value <= 0. {
+pub(crate) fn set_surface_fit(target: f64, weight: f64) -> PyResult<(f64, f64)> {
+    if !target.is_finite() || target <= 0. {
         return Err(Error::Invalid("Invalid surface tolerance").into());
     }
-    Ok(SURFACE_TOLERANCE.replace(value))
+    if !weight.is_finite() || weight < 0. {
+        return Err(Error::Invalid("Invalid surface fit weight").into());
+    }
+    Ok(SURFACE_FIT.replace((target, weight)))
 }
 
 // Only the operator thread and the fill coordinators it starts schedule refinement.
@@ -88,28 +105,23 @@ pub(crate) fn set_fill_elapsed(elapsed: Option<f64>, first_valid: bool) -> pyo3:
     Ok(())
 }
 
-pub(crate) fn with_surface_tolerance<T>(value: f64, work: impl FnOnce() -> T) -> T {
-    struct Restore(f64);
+pub(crate) fn with_surface_fit<T>(
+    value: (f64, f64, crate::candidate_audit::Journal),
+    work: impl FnOnce() -> T,
+) -> T {
+    struct Restore((f64, f64));
     impl Drop for Restore {
         fn drop(&mut self) {
-            SURFACE_TOLERANCE.set(self.0);
+            SURFACE_FIT.set(self.0);
         }
     }
-    let _restore = Restore(SURFACE_TOLERANCE.replace(value));
-    work()
+    let _restore = Restore(SURFACE_FIT.replace((value.0, value.1)));
+    crate::candidate_audit::scoped(value.2, work)
 }
 
 /// The operator's refinement policy as it stands, for a coordinator on another thread.
 pub(crate) fn current_refinement() -> (Option<Instant>, bool) {
     (FILL_STARTED.get(), FIRST_VALID.get())
-}
-
-/// Transfer the operator's refinement policy to a new coordinator with the window restarted.
-pub(crate) fn fresh_refinement() -> (Option<Instant>, bool) {
-    (
-        FILL_STARTED.get().map(|_| Instant::now()),
-        FIRST_VALID.get(),
-    )
 }
 
 pub(crate) fn with_refinement<T>(
@@ -143,22 +155,14 @@ pub(crate) fn refinement_left(window: f64) -> Option<f64> {
         .map(|start| (window - start.elapsed().as_secs_f64()).max(0.))
 }
 
-/// Run `work` with the refinement window restarted, when one is running.
-///
-/// The window measures time since a fill could have a usable candidate. A search that
-/// starts after every earlier layout was refused has none yet.
-pub(crate) fn with_fresh_refinement<T>(work: impl FnOnce() -> T) -> T {
-    with_refinement(fresh_refinement(), work)
-}
-
-/// Run `work` with no refinement window, so each search returns its best layout.
-pub(crate) fn without_refinement<T>(work: impl FnOnce() -> T) -> T {
-    with_refinement((None, false), work)
-}
-
+/// Shorten only the deadline. Preserve the probe, constraints and scoring parameters.
 pub(crate) fn refined_budget(hard: Budget, worst: f64) -> Budget {
     match refinement_left(refinement_window(worst)) {
-        Some(left) => Budget::start(Some(hard.remaining().map_or(left, |s| s.min(left)))),
+        Some(left) => Budget {
+            start: Instant::now(),
+            seconds: Some(hard.remaining().map_or(left, |s| s.min(left))),
+            ..hard
+        },
         None => hard,
     }
 }
@@ -169,7 +173,7 @@ pub(crate) fn refinement_finished(worst: f64) -> bool {
 
 /// The window the work still running gets once an alternative has a usable result, while
 /// the operator's refinement policy runs; `None` when each search returns its best layout.
-fn alternative_window() -> Option<f64> {
+pub(crate) fn alternative_window() -> Option<f64> {
     let (started, first_valid) = current_refinement();
     if first_valid {
         Some(0.)
@@ -178,8 +182,19 @@ fn alternative_window() -> Option<f64> {
     }
 }
 
+/// A panic is resumed by the coordinator only after every worker is joined, so it ends
+/// the shared search instead of leaving the other workers to spend their budgets.
+struct CancelOnPanic(Arc<SearchStop>);
+impl Drop for CancelOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.cancel();
+        }
+    }
+}
+
 /// Run `work` on its own thread with the budget's remaining time under `stop`, carrying the
-/// caller's surface tolerance and refinement policy.
+/// caller's surface settings and refinement policy.
 fn spawn_under<'scope, T: Send + 'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     budget: &Budget,
@@ -190,8 +205,9 @@ fn spawn_under<'scope, T: Send + 'scope>(
     let stop = stop.clone();
     let refinement = current_refinement();
     scope.spawn(move || {
+        let _cancel = CancelOnPanic(stop.clone());
         with_search_stop(stop, || {
-            with_surface_tolerance(budget.surface_tolerance, || {
+            with_surface_fit(budget.surface_fit(), || {
                 with_refinement(refinement, || work(&budget))
             })
         })
@@ -248,18 +264,31 @@ pub(crate) fn together<T: Send>(
     jobs: Vec<Job<'_, T>>,
     usable: impl Fn(&T) -> bool + Sync,
 ) -> Vec<T> {
-    let stop = budget.nested_stop();
     let window = alternative_window();
+    together_in_window(py, budget, jobs, usable, |_| window)
+}
+
+/// Restrict optional work after a usable result, including within a search
+/// that otherwise evaluates every strategy.
+pub(crate) fn together_in_window<T: Send>(
+    py: Python<'_>,
+    budget: &Budget,
+    jobs: Vec<Job<'_, T>>,
+    usable: impl Fn(&T) -> bool + Sync,
+    window: impl Fn(&Budget) -> Option<f64> + Sync,
+) -> Vec<T> {
+    let stop = budget.nested_stop();
     py.detach(|| {
         std::thread::scope(|scope| {
             let usable = &usable;
+            let window = &window;
             let handles: Vec<_> = jobs
                 .into_iter()
                 .map(|job| {
                     let cut = stop.clone();
                     spawn_under(scope, budget, &stop, move |budget| {
                         let result = job(budget);
-                        if let Some(window) = window
+                        if let Some(window) = window(budget)
                             && usable(&result)
                         {
                             cut.shorten(window);
@@ -271,6 +300,98 @@ pub(crate) fn together<T: Send>(
             handles.into_iter().map(joined).collect()
         })
     })
+}
+
+/// Run alternatives listed in preference order together, each on its own thread with the
+/// whole remaining budget, and return their results in that order, instead of starting
+/// each one after the alternative before it fails. `limit` gives, for a finished result,
+/// the seconds the alternatives listed after it still get: zero when none of them can be
+/// chosen over it, `None` when they keep the deadline. An alternative listed before it
+/// keeps the whole deadline, so the preference order decides between two usable results
+/// and never which thread finished first. The wait releases Python.
+pub(crate) fn in_order<T: Send>(
+    py: Python<'_>,
+    budget: &Budget,
+    jobs: Vec<Job<'_, T>>,
+    limit: impl Fn(&T) -> Option<f64> + Sync,
+) -> Vec<T> {
+    let group = budget.nested_stop();
+    let shared = budget.clone().with_stop(&group);
+    let own: Vec<_> = jobs.iter().map(|_| shared.nested_stop()).collect();
+    py.detach(|| {
+        std::thread::scope(|scope| {
+            let (limit, own, group) = (&limit, &own, &group);
+            let handles: Vec<_> = jobs
+                .into_iter()
+                .enumerate()
+                .map(|(index, job)| {
+                    spawn_under(scope, &shared, &own[index], move |budget| {
+                        let _cancel = CancelOnPanic(group.clone());
+                        let result = job(budget);
+                        if let Some(seconds) = limit(&result) {
+                            for later in &own[index + 1..] {
+                                later.shorten(seconds);
+                            }
+                        }
+                        result
+                    })
+                })
+                .collect();
+            handles.into_iter().map(joined).collect()
+        })
+    })
+}
+
+/// Run alternatives listed in preference order under the operator's effort policy. Accept
+/// First Found keeps the most preferred usable result, so a usable result ends only the
+/// alternatives after it; otherwise every alternative runs until one is usable and then
+/// gets the refinement window, or runs to completion when the policy has no window.
+pub(crate) fn compete<T: Send>(
+    py: Python<'_>,
+    budget: &Budget,
+    jobs: Vec<Job<'_, T>>,
+    usable: impl Fn(&T) -> bool + Sync,
+) -> Vec<T> {
+    if current_refinement().1 {
+        in_order(py, budget, jobs, |result| usable(result).then_some(0.))
+    } else {
+        together(py, budget, jobs, usable)
+    }
+}
+
+/// [`in_order`] on the Rayon pool, for alternatives that never attach to Python.
+/// Workers inherit the caller's refinement policy for nested contests.
+pub(crate) fn in_order_pool<I: Send, T: Send>(
+    budget: &Budget,
+    items: Vec<I>,
+    work: impl Fn(I, &Budget) -> T + Sync,
+    limit: impl Fn(&T) -> Option<f64> + Sync,
+) -> Vec<T> {
+    use rayon::prelude::*;
+    // Nested row contests need the caller's First Found policy even on another worker.
+    let refinement = current_refinement();
+    let group = budget.nested_stop();
+    let shared = budget.clone().with_stop(&group);
+    let own: Vec<_> = items.iter().map(|_| shared.nested_stop()).collect();
+    items
+        .into_par_iter()
+        .enumerate()
+        .with_max_len(1)
+        .map(|(index, item)| {
+            let budget = shared.clone().with_stop(&own[index]);
+            with_search_stop(own[index].clone(), || {
+                with_surface_fit(budget.surface_fit(), || {
+                    let result = with_refinement(refinement, || work(item, &budget));
+                    if let Some(seconds) = limit(&result) {
+                        for later in &own[index + 1..] {
+                            later.shorten(seconds);
+                        }
+                    }
+                    result
+                })
+            })
+        })
+        .collect()
 }
 
 /// Evaluate every item with `work` on coordinator threads, at most one per Rayon thread at
@@ -333,23 +454,46 @@ pub(crate) fn valid_seconds(seconds: Option<f64>) -> bool {
 /// Elapsed time against an optional budget in seconds; `None` never expires.
 #[derive(Clone)]
 pub(crate) struct Budget {
+    pub(crate) journal: crate::candidate_audit::Journal,
     pub(crate) surface_tolerance: f64,
+    surface_weight: f64,
+    pub(crate) prefer_closer_rows: bool,
+    /// Constrain the completed reduction of a disk or a material domain.
+    pub(crate) row_interval: Option<[f64; 2]>,
+    /// Only a whole disk grid can satisfy a walk interval on its own.
+    pub(crate) whole_grid: bool,
+    pub(crate) grid_interval: Option<[f64; 2]>,
+    pub(crate) project_rows: bool,
     start: Instant,
     seconds: Option<f64>,
     stop: Option<Arc<SearchStop>>,
 }
 
 impl Budget {
+    pub(crate) fn surface_fit(&self) -> (f64, f64, crate::candidate_audit::Journal) {
+        (
+            self.surface_tolerance,
+            self.surface_weight,
+            self.journal.clone(),
+        )
+    }
+
+    pub(crate) fn surface_cost(&self, source_gap: f64) -> f64 {
+        self.surface_weight * source_gap
+    }
+
     /// A new stop for a coordinator working within this budget's search.
     pub(crate) fn nested_stop(&self) -> Arc<SearchStop> {
         Arc::new(SearchStop {
             start: Instant::now(),
             deadline_ns: AtomicU64::new(u64::MAX),
             parent: self.stop.clone(),
+            project_rows: self.project_rows,
         })
     }
 
     pub(crate) fn with_stop(mut self, stop: &Arc<SearchStop>) -> Self {
+        self.project_rows |= stop.project_rows;
         self.stop = Some(stop.clone());
         self
     }
@@ -367,18 +511,27 @@ impl Budget {
     }
 
     pub(crate) fn since(start: Instant, seconds: Option<f64>) -> Self {
+        let stop = SEARCH_STOP.with(|stop| stop.borrow().clone());
         Self {
             start,
             seconds,
-            surface_tolerance: SURFACE_TOLERANCE.get(),
-            stop: SEARCH_STOP.with(|stop| stop.borrow().clone()),
+            journal: crate::candidate_audit::current(),
+            surface_tolerance: SURFACE_FIT.get().0,
+            surface_weight: SURFACE_FIT.get().1,
+            prefer_closer_rows: false,
+            row_interval: None,
+            whole_grid: false,
+            grid_interval: None,
+            project_rows: stop.as_ref().is_some_and(|stop| stop.project_rows),
+            stop,
         }
     }
 
     pub(crate) fn expired(&self) -> bool {
+        let now = Instant::now();
         self.seconds
-            .is_some_and(|s| self.start.elapsed().as_secs_f64() >= s)
-            || self.stop.as_ref().and_then(|stop| stop.remaining()) == Some(0.)
+            .is_some_and(|s| now.duration_since(self.start).as_secs_f64() >= s)
+            || self.stop.as_ref().is_some_and(|stop| stop.expired_at(now))
     }
 
     pub(crate) fn check(&self) -> Result<(), Error> {
@@ -386,6 +539,15 @@ impl Budget {
             Err(Error::Timeout)
         } else {
             Ok(())
+        }
+    }
+
+    /// Spend a fraction of the remaining time while inheriting search cancellation and policy.
+    pub(crate) fn fraction(&self, fraction: f64) -> Self {
+        Self {
+            start: Instant::now(),
+            seconds: self.remaining().map(|remaining| remaining * fraction),
+            ..self.clone()
         }
     }
 

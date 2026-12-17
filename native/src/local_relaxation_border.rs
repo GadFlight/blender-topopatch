@@ -114,6 +114,7 @@ pub(crate) fn refinish(
     original_surface: bool,
     refresh: bool,
     settle: bool,
+    donors: Option<&[BTreeSet<usize>]>,
     budget: &Budget,
 ) -> Result<Option<Refinished>, Problem> {
     let Some(origin) = ctx
@@ -172,7 +173,17 @@ pub(crate) fn refinish(
     } else {
         ctx.shared()
     };
-    let mut moved = if original_surface && move_boundary && tangent {
+    if let Some(rows) = donors
+        && (rows.len() != origin.created.len()
+            || rows
+                .iter()
+                .flatten()
+                .any(|&f| f >= source.flags.hidden_faces.len()))
+    {
+        return Err(Error::Invalid("Invalid retained fill records").into());
+    }
+    let donors = donors.unwrap_or_else(|| std::slice::from_ref(&replaced));
+    let mut moved = if original_surface && move_boundary {
         let (moved, failure) = finish_owned(
             &current,
             source,
@@ -185,6 +196,8 @@ pub(crate) fn refinish(
             tangent,
             true,
             true,
+            donors,
+            &mut [],
             budget,
         )?;
         if let Some(failure) = failure {
@@ -212,6 +225,7 @@ pub(crate) fn refinish(
             &near,
             &preserved.into_iter().collect(),
             None,
+            super::sweep_passes(tangent),
             budget,
         )?;
         if let Some(failure) = failure {
@@ -226,7 +240,14 @@ pub(crate) fn refinish(
         && maps.is_empty()
         && let Some(Ok(guide)) = &guide
     {
+        let count = moved.len();
         settle_interior(&current, guide, &mut moved, budget)?;
+        if original_surface
+            && moved.len() > count
+            && boundary_miss(&current, source, donors, &moved, budget)?.is_some()
+        {
+            moved.truncate(count);
+        }
     }
     let mut updates: Vec<_> = refreshed
         .iter()
@@ -253,44 +274,6 @@ pub(crate) fn refinish(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn finish(
-    ctx: &RegionContext,
-    source: &RegionContext,
-    py: pyo3::Python<'_>,
-    rims: Vec<usize>,
-    replaced: BTreeSet<usize>,
-    faces: Vec<usize>,
-    layers: usize,
-    move_boundary: bool,
-    maps: impl Into<crate::source_constraints::Maps>,
-    tangent: bool,
-    replacement: bool,
-    original_surface: bool,
-    budget: &Budget,
-) -> pyo3::PyResult<Finished> {
-    let maps = maps.into();
-    crate::region_context::report(
-        py,
-        py.detach(|| {
-            finish_owned(
-                ctx,
-                source,
-                rims,
-                replaced,
-                faces,
-                layers,
-                move_boundary,
-                maps,
-                tangent,
-                replacement,
-                original_surface,
-                budget,
-            )
-        }),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_owned(
     ctx: &RegionContext,
     source: &RegionContext,
@@ -303,6 +286,8 @@ pub(crate) fn finish_owned(
     tangent: bool,
     replacement: bool,
     original_surface: bool,
+    donors: &[BTreeSet<usize>],
+    records: &mut [crate::disk_input::recovery::Record],
     budget: &Budget,
 ) -> Result<Finished, Problem> {
     let origin = ctx
@@ -403,14 +388,110 @@ pub(crate) fn finish_owned(
     } else {
         None
     };
-    Ok(owner.run_source_owned(
-        tolerance,
-        tangent,
-        &nearby,
-        &preserved.into_iter().collect(),
-        original.as_ref(),
-        budget,
-    )?)
+    let preserved = preserved.into_iter().collect();
+    // Restart at the captured rim so every shorter sweep still projects onto
+    // the original surface and applies the same symmetry and face checks.
+    let mut passes = super::sweep_passes(tangent);
+    let mut best = None;
+    let mut cost = f64::INFINITY;
+    while passes > 0 {
+        let attempt = (|| -> Result<_, Problem> {
+            let result = owner.run_source_owned(
+                tolerance,
+                tangent,
+                &nearby,
+                &preserved,
+                original.as_ref(),
+                passes,
+                budget,
+            )?;
+            if !original_surface || !move_boundary || result.0.is_empty() {
+                return Ok(Some(result));
+            }
+            let phase = ctx.with_mesh(&ctx.mesh.updated(&result.0)?)?;
+            let (gap, target, distance) = boundary_fit(&phase, source, donors, budget)?;
+            if gap <= target {
+                let chosen = origin
+                    .created
+                    .iter()
+                    .flatten()
+                    .map(|&f| f as usize)
+                    .collect();
+                let measured =
+                    crate::region_context::quality::measure(&phase, chosen, budget.remaining())?;
+                let rank = measured.placement(distance, budget);
+                let link = budget.journal.composition(
+                    ctx,
+                    &result.0,
+                    records,
+                    "boundary sweep",
+                    crate::candidate_audit::Score::ranked(rank).term("passes", passes as f64),
+                    &[],
+                );
+                if rank.cost < cost {
+                    cost = rank.cost;
+                    best = Some((result, link));
+                }
+            }
+            Ok(None)
+        })();
+        match attempt {
+            Ok(Some(result)) if best.is_none() => return Ok(result),
+            Ok(None) => passes /= 2,
+            Ok(Some(_)) => break,
+            Err(Problem::Calculation(Error::Timeout)) if best.is_some() => break,
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some((result, link)) = best {
+        if let Some(record) = records.first_mut() {
+            record.6.as_mut().unwrap_or(&mut record.5).candidate = Some(link);
+        }
+        return Ok(result);
+    }
+    Ok((Vec::new(), None))
+}
+
+pub(crate) fn boundary_miss(
+    ctx: &RegionContext,
+    source: &RegionContext,
+    donors: &[BTreeSet<usize>],
+    moved: &[(usize, Point)],
+    budget: &Budget,
+) -> Result<Option<(f64, f64)>, Error> {
+    let phase = ctx.with_mesh(&ctx.mesh.updated(moved)?)?;
+    let (gap, target, _) = boundary_fit(&phase, source, donors, budget)?;
+    Ok((gap > target).then_some((gap, target)))
+}
+
+fn boundary_fit(
+    phase: &RegionContext,
+    source: &RegionContext,
+    donors: &[BTreeSet<usize>],
+    budget: &Budget,
+) -> Result<(f64, f64, f64), Error> {
+    let origin = phase
+        .origin
+        .as_ref()
+        .ok_or(Error::Invalid("Missing completed fill origin"))?;
+    let mut regions = Vec::new();
+    if donors.len() == origin.created.len() {
+        for (before, after) in donors.iter().zip(origin.created.iter()) {
+            regions.push((before.clone(), after.iter().map(|&v| v as usize).collect()));
+        }
+    } else {
+        // Without retained records only the union of the donor faces is known.
+        regions.push((
+            donors.iter().flatten().copied().collect(),
+            origin
+                .created
+                .iter()
+                .flatten()
+                .map(|&v| v as usize)
+                .collect(),
+        ));
+    }
+    crate::disk_input::composed_fit_excess(source, phase, regions, budget)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -657,7 +738,8 @@ pub(crate) fn capture(
             .iter()
             .flat_map(|&f| ctx.corners(f).iter().map(|&v| v as usize)),
     );
-    from_ring(
+    let slides = boundary_slides(ctx, &faces, &ring, &facts.boundary, budget)?;
+    let mut captured = from_ring(
         ctx,
         repair,
         ring,
@@ -669,7 +751,53 @@ pub(crate) fn capture(
         Some(nearby),
         preserved,
         budget,
-    )
+    )?;
+    captured.0.set_slides(&slides);
+    Ok(captured)
+}
+
+/// Boundary vertices with no vertex off the ring on one side of the boundary, with their
+/// two boundary neighbours: an open mesh rim, or a ring bordered only by an n-gon. Nothing
+/// on that side balances the pull of the other, so Relax Boundary slides them only along
+/// the boundary (`boundary_slides` in Python).
+fn boundary_slides(
+    ctx: &RegionContext,
+    faces: &BTreeSet<usize>,
+    ring: &BTreeSet<usize>,
+    boundary: &BTreeSet<usize>,
+    budget: &Budget,
+) -> Result<HashMap<usize, (usize, usize)>, Problem> {
+    let mut along: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &edge in boundary {
+        let ends: Vec<usize> = ctx.ends(edge).into_iter().collect();
+        if let [a, b] = ends[..] {
+            along.entry(a).or_default().push(b);
+            along.entry(b).or_default().push(a);
+        }
+    }
+    let mut slides = HashMap::new();
+    for &v in ring {
+        budget.check()?;
+        let (mut inside, mut outside) = (false, false);
+        for &f in ctx.mesh.vertex_face_rows(v) {
+            let f = f as usize;
+            let off_ring = ctx
+                .corners(f)
+                .iter()
+                .any(|&w| !ring.contains(&(w as usize)));
+            if faces.contains(&f) {
+                inside |= off_ring;
+            } else {
+                outside |= off_ring;
+            }
+        }
+        if !(inside && outside)
+            && let Some(&[a, b]) = along.get(&v).map(Vec::as_slice)
+        {
+            slides.insert(v, (a, b));
+        }
+    }
+    Ok(slides)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -4,7 +4,6 @@ use crate::{
     errors::Error,
     mesh_input::Topology,
 };
-use pyo3::prelude::*;
 use std::collections::BTreeSet;
 
 pub(crate) fn variants(
@@ -119,7 +118,6 @@ fn runs(
     Ok(result)
 }
 
-#[pyclass]
 pub(crate) struct BorderRecoveries {
     changes: [Vec<usize>; 2],
     steps: Vec<(bool, Vec<usize>)>,
@@ -200,19 +198,15 @@ impl BorderRecoveries {
     pub(crate) fn next_with_pairs(
         &mut self,
         topology: &Topology,
-        minimal_only: bool,
     ) -> Result<Option<(bool, Vec<usize>)>, Error> {
-        if let Some(step) = self.next(minimal_only)? {
+        if let Some(step) = self.next()? {
             return Ok(Some(step));
-        }
-        if minimal_only {
-            return Ok(None);
         }
         if self.paired {
             // Whole rows are the largest edit, tried after every short edit and pair.
             if let Some(rows) = self.rows.take() {
                 self.steps.extend(rows);
-                return self.next(false);
+                return self.next();
             }
             return Ok(None);
         }
@@ -256,7 +250,7 @@ impl BorderRecoveries {
             }
         }
         self.steps.extend(combined);
-        self.next_with_pairs(topology, false)
+        self.next_with_pairs(topology)
     }
 
     pub(crate) fn prefer_short_rims(
@@ -324,7 +318,7 @@ impl BorderRecoveries {
         Some(all.into_iter().collect())
     }
 
-    pub(crate) fn next(&mut self, minimal_only: bool) -> Result<Option<(bool, Vec<usize>)>, Error> {
+    pub(crate) fn next(&mut self) -> Result<Option<(bool, Vec<usize>)>, Error> {
         self.budget.check()?;
         if self.original {
             self.original = false;
@@ -338,15 +332,12 @@ impl BorderRecoveries {
             self.later_runs = Some((topology, faces));
             self.ranked_singles = true;
         }
-        while let Some((adding, changes)) = self.steps.get(self.position) {
+        if let Some((adding, changes)) = self.steps.get(self.position) {
             self.position += 1;
             self.budget.check()?;
-            if minimal_only && changes.len() > 1 {
-                continue;
-            }
             return Ok(Some((*adding, changes.clone())));
         }
-        if !minimal_only && let Some((topology, faces)) = self.later_runs.take() {
+        if let Some((topology, faces)) = self.later_runs.take() {
             for (group, edits) in runs(&topology, &faces, &self.changes, &self.budget)?
                 .into_iter()
                 .enumerate()
@@ -357,14 +348,8 @@ impl BorderRecoveries {
             if self.short_rims {
                 self.prefer_short_rims(&topology, &faces, &Budget::start(self.budget.remaining()))?;
             }
-            return self.next(false);
+            return self.next();
         }
         Ok(None)
-    }
-}
-#[pymethods]
-impl BorderRecoveries {
-    fn take(&mut self, py: Python<'_>, minimal_only: bool) -> PyResult<Option<(bool, Vec<usize>)>> {
-        py.detach(|| self.next(minimal_only)).map_err(Into::into)
     }
 }

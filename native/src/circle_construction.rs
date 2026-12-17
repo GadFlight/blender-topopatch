@@ -18,7 +18,29 @@ pub(crate) fn projection_correspondence(
     budget: &Budget,
     relaxed: bool,
 ) -> PyResult<crate::area_fit::Correspondence> {
-    match py.detach(|| correspondence(candidate, masks, budget, relaxed)) {
+    match py.detach(|| {
+        if masks.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let crate::reflection::DiskPartners::Complete(maps) = crate::reflection::disk_partners(
+            candidate.input.0,
+            &candidate.input.1,
+            &candidate.input.2,
+            masks,
+            crate::reflection::MIRROR_DISTANCE,
+            budget.remaining(),
+        )? {
+            return Ok(masks
+                .iter()
+                .copied()
+                .zip(
+                    maps.into_iter()
+                        .map(|m| m.into_iter().enumerate().collect()),
+                )
+                .collect());
+        }
+        correspondence(candidate, masks, budget, relaxed)
+    }) {
         Err(error @ Error::Solve(..)) => {
             let error = PyErr::from(error);
             crate::errors::failure(py, &error)?.symmetry_mismatch = true;
@@ -34,9 +56,18 @@ pub(crate) fn correspondence(
     budget: &Budget,
     relaxed: bool,
 ) -> Result<crate::area_fit::Correspondence, Error> {
+    if let Some(maps) =
+        candidate.reflection_maps(masks, crate::reflection::MIRROR_DISTANCE, budget)?
+    {
+        return Ok(masks
+            .iter()
+            .copied()
+            .zip(maps.iter().map(|m| m.iter().copied().enumerate().collect()))
+            .collect());
+    }
     let points: Vec<_> = candidate.input.1.iter().map(|p| p.map(f64::from)).collect();
     let tree = Node::build(&mut (0..points.len()).collect::<Vec<_>>(), &points, 0)
-        .ok_or(Error::Invalid("Circle construction has no coordinates"))?;
+        .ok_or(Error::Invalid("TopoCircle construction has no coordinates"))?;
     let keys: std::collections::HashSet<_> = candidate
         .input
         .2
@@ -115,7 +146,7 @@ pub(crate) fn project(
         || candidate.input.1.len() < 3
         || masks.iter().any(|&m| !(1..=7).contains(&m))
     {
-        return Err(Error::Invalid("Invalid retained Circle projection").into());
+        return Err(Error::Invalid("Invalid retained TopoCircle projection").into());
     }
     let budget = Budget::start(seconds);
     let maps = if surface.is_some() || dome.is_some() {
@@ -182,7 +213,7 @@ pub(crate) fn project(
                 budget.remaining(),
             )?
         };
-        Ok::<_, Error>(Expanded::mapped(
+        Ok::<_, crate::area_fit::AreaFitError>(Expanded::mapped(
             candidate.input.0,
             fitted.into_iter().map(|(_, p)| p).collect(),
             candidate.input.2.clone(),
@@ -296,7 +327,7 @@ pub(crate) fn select(
         || ring.iter().any(|&v| v >= source.graph.points.len())
         || !matches!(mode, "GRID" | "CONCENTRIC" | "CONCENTRIC_GRID")
     {
-        return Err(Error::Invalid("Invalid retained Circle construction").into());
+        return Err(Error::Invalid("Invalid retained TopoCircle construction").into());
     }
     let budget = Budget::start(seconds);
     budget.check()?;
@@ -320,26 +351,18 @@ pub(crate) fn select(
     }
     let hints = py.detach(|| hints(&points, &budget))?;
     if mode == "CONCENTRIC_GRID" {
-        let (supported, selected) = crate::concentric_grid::select(
+        let selected = crate::concentric_grid::select(
             source,
             py,
             ring,
             normal,
             Vec::new(),
             crate::reflection::MIRROR_DISTANCE,
-            None,
             hints,
-            None,
-            1.,
             budget.remaining(),
             crate::work_queue::Seam::default(),
             None,
         )?;
-        if !supported {
-            return Err(
-                Error::Invalid("Retained Circle composition unexpectedly unsupported").into(),
-            );
-        }
         return selected.ok_or_else(|| {
             Error::Solve("No tested Concentric Grid fits this fixed border.", 0).into()
         });
@@ -372,14 +395,11 @@ pub(crate) fn select(
     let mut queue = ranked.rim_queue(
         py,
         order.iter().map(|&i| ring[i]).collect(),
-        None,
         hints,
-        None,
-        1.,
         budget.remaining(),
         false,
     )?;
-    let (supported, selected) = queue.select_circle(
+    let selected = queue.select_circle(
         py,
         &source.graph,
         ring,
@@ -388,8 +408,5 @@ pub(crate) fn select(
         true,
         None,
     )?;
-    if !supported {
-        return Err(Error::Invalid("Retained circular grid unexpectedly unsupported").into());
-    }
     selected.ok_or_else(||Error::Solve("No tested grid layout satisfied the required mirror symmetry and fixed border. A different layout may fit this outline.", 0).into())
 }

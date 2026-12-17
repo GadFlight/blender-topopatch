@@ -10,7 +10,7 @@ from .geometry_core import remaining_seconds
 from .batch_arrays import Integers, integer_list, frozen
 from .batch_splice import Phase
 from .batch_data import CoordinatePlan, MeshData, placed
-from .analysis_engine import (failure_details, Engine, NativeOrbits, NativeSourceConstraints, NativeSourceMaps,
+from .analysis_engine import (failure_details, Engine, NativeSourceConstraints, NativeSourceMaps,
                               current_engine, using_native,
                               PROJECTION_HIDDEN_MOVED)
 from .batch_reflection import Projector
@@ -27,9 +27,6 @@ class Constraints:
     maps: tuple[tuple[int, Integers], ...]
     deadline: float | None
     correspondence: outward.Reflections = field(init=False)
-    native: NativeOrbits | None = None
-    engine: Engine | None = None
-    native_rows: dict[int, int] = field(default_factory=dict)
     _owner: NativeSourceConstraints | None = field(default=None,init=False,repr=False)
     _owner_engine: Engine | None = field(default=None,init=False,repr=False)
     _owner_data: MeshData | None = field(default=None,init=False,repr=False)
@@ -85,18 +82,18 @@ class Constraints:
             raise symmetry.SymmetryError(str(error),f'Face vertex rows: {rows!r}') from error
         if isinstance(error,engine.SolveError):
             raise native_refusal(error) from error
+        if isinstance(error,engine.ReflectionError):
+            raise geometry.native_reflection_failure(error) from error
         raise error
 
     def native_maps(self) -> NativeSourceMaps:
-        owner=self.source_owner()
+        # The planning call validates raw maps itself. Reuse an existing owner
+        # without starting a separate Rust preparation call to create one.
+        owner=self.data.source_map_owner(self.maps)
         return self.maps if owner is None else owner
 
     def orbit(self, vertex: int) -> tuple[tuple[int, int], ...]:
         geometry.check_deadline(self.deadline, 'planning symmetry')
-        owner=self.source_owner()
-        if owner is not None:
-            with geometry.native_call('planning symmetry', handle=self.refused):
-                return tuple(owner.orbit(vertex,self.seconds()))
         return self.correspondence.orbit(vertex)
 
     def counterpart(self, vertex: int, axis: int) -> int:
@@ -112,40 +109,16 @@ class Constraints:
         return self.data.point(vertex)
 
     def projector(self, roots: list[int]) -> Projector:
-        """Capture complete source-row orbits, retaining native registrations across trials."""
+        """Capture complete source-row orbits."""
         pending = dict.fromkeys(v for root in roots for v, _ in self.orbit(root))
         self.data.index()
-        engine = current_engine() if using_native() else None
-        if self.engine is not engine:
-            self.engine, self.native = engine, None
-            self.native_rows.clear()
-        if engine is not None:
-            if self.native is None:
-                self.native = engine.Orbits()
-            missing = [v for v in pending if v not in self.native_rows]
-            if missing:
-                mesh = self.data.native_input()
-                assert mesh is not None
-                start = self.native.add_mesh_vertices(mesh, missing,
-                                                      [self.data.hidden.item(v) for v in missing],
-                                                      [self.data.open_rim.item(v) for v in missing])
-                self.native_rows.update((v, start+i) for i, v in enumerate(missing))
-                groups: list[list[tuple[int, int]]] = []
-                visited: set[int] = set()
-                for root in missing:
-                    if root not in visited:
-                        orbit = self.orbit(root)
-                        groups.append([(self.native_rows[v], mask) for v, mask in orbit])
-                        visited.update(v for v, _ in orbit)
-                self.native.add_orbits(groups)
         return Projector(
             { v: tuple((other, mask) for other, mask in self.orbit(v)) for v in pending},
             {v: self.point(v) for v in pending}, {v for v in pending if self.data.hidden.item(v)},
             {v for v in pending if self.data.open_rim.item(v)}, {v: v for v in pending},
             symmetry.projection_error,
             lambda: geometry.check_deadline(self.deadline, 'planning symmetry'),
-            symmetry.MIRROR_DISTANCE, self.native,
-            None if self.native is None else {v: self.native_rows[v] for v in pending})
+            symmetry.MIRROR_DISTANCE)
 
     def capture(self, rows: list[int], roots: list[int]) -> Projector:
         projector = self.projector(roots)
@@ -174,10 +147,6 @@ class Constraints:
 
     def invariants(self, ring: Sequence[int],
                    faces: set[int]) -> tuple[tuple[int, dict[int, int]], ...]:
-        owner=self.source_owner()
-        if owner is not None:
-            with geometry.native_call('checking source symmetry', handle=self.refused):
-                return tuple(owner.invariants(tuple(ring),sorted(faces),self.seconds()))
         vertices = set(ring) | {v for face in faces for v in integer_list(self.data.corners(face))}
         images = {v: dict((mask, other) for other, mask in self.orbit(v)) for v in vertices}
         keys = {frozenset(integer_list(self.data.corners(f))) for f in faces}
@@ -189,19 +158,11 @@ class Constraints:
 
     def protected(self, vertices: Iterable[int]) -> set[int]:
         """Pin complete orbits when any member touches hidden geometry."""
-        owner=self.source_owner()
-        if owner is not None:
-            with geometry.native_call('protecting source geometry', handle=self.refused):
-                return set(owner.protected(list(vertices),self.seconds()))
         self.data.index()
         return {v for v in vertices if any(self.data.hidden_geometry.item(other) for other,
                                            _ in self.orbit(v))}
 
     def boundary_masks(self, ring: Sequence[int]) -> tuple[int, ...]:
-        owner=self.source_owner()
-        if owner is not None:
-            with geometry.native_call('checking mirrored boundaries', handle=self.refused):
-                return tuple(owner.boundary_masks(tuple(ring),self.seconds()))
         members = set(ring)
         images = {v: {mask: other for other, mask in self.orbit(v)} for v in ring}
         return tuple(
@@ -209,11 +170,6 @@ class Constraints:
 
     def ring_positions(self, ring: Sequence[int], initial: dict[int, Vector]) -> dict[int, Vector]:
         """Average only complete self-reflections; separate images keep their own shape."""
-        owner=self.source_owner()
-        if owner is not None:
-            with geometry.native_call('conforming mirrored boundaries', handle=self.refused):
-                return {v:Vector(p) for v,p in owner.ring_positions(tuple(ring),
-                    {v:(p.x,p.y,p.z) for v,p in initial.items()},self.seconds())}
         members = set(ring)
         images = {v: {mask: other for other, mask in self.orbit(v)} for v in ring}
         masks = [mask for mask in images[ring[0]] if all(images[v][mask] in members for v in ring)]
@@ -227,23 +183,34 @@ class Constraints:
                    positions: dict[int, Vector]) -> None:
         if not masks:
             return
-        owner=self.source_owner()
-        if owner is not None:
-            with geometry.native_call('checking fixed mirrored boundaries', handle=self.refused):
-                owner.check_ring(tuple(ring),masks,{v:(p.x,p.y,p.z) for v,p in positions.items()},
-                                 self.seconds())
-            return
         tree = KDTree(len(ring))
         for i, v in enumerate(ring):
             tree.insert(placed(self, v, positions), i)
         tree.balance()
-        offending = {v for mask in masks for v in ring if not tree.find_range(
-            symmetry.reflected(placed(self, v, positions), mask), symmetry.MIRROR_DISTANCE)}
+        offending: set[int] = set()
+        example: tuple[int, int, Vector] | None = None
+        for mask in masks:
+            for v in ring:
+                target = symmetry.reflected(placed(self, v, positions), mask)
+                if not tree.find_range(target, symmetry.MIRROR_DISTANCE):
+                    offending.add(v)
+                    if example is None:
+                        example = v, mask, target
         if offending:
-            raise geometry.PatchProblem.from_indices('Fixed mirrored boundaries do not agree '
-                + 'in position: the problem vertices are not within tolerance of their mirror '
-                + 'images, so no symmetric fill can attach to them. Move them into place or '
-                + 'disable mesh symmetry.', offending)
+            subject = 'One vertex has' if len(offending)==1 else f'{len(offending)} vertices have'
+            error = geometry.PatchProblem.from_indices(
+                f'{subject} no matching reflected position on the fixed borders. '
+                + 'Show Problem Vertices marks where the borders differ. Align the borders or '
+                + 'enable Ignore Symmetry.', offending)
+            assert example is not None
+            vertex, mask, target = example
+            _, nearest, distance = tree.find(target)
+            if nearest is not None and distance is not None:
+                axes = ' and '.join(label for axis,label in enumerate('XYZ') if mask & (1 << axis))
+                error.diagnostic = (f'After reflection across {axes}, vertex {vertex} is '
+                    + f'{distance:.6e} mesh units from the nearest border vertex {ring[nearest]}. '
+                    + f'The allowed gap is {symmetry.MIRROR_DISTANCE:.6e} mesh units.')
+            raise error
 
 
     def checked(self, positions: dict[int, Vector]) -> dict[int, Vector]:
@@ -282,6 +249,8 @@ class Constraints:
         """Acquire optional correspondence for adjacent boundary-adaptation candidates."""
         self.data.index()
         faces = self.data.affected(np.array(ring, dtype=np.int32))
+        if len(faces) == 0:
+            return {}
         vertices = np.unique(np.concatenate([self.data.corners(f) for f in integer_list(faces)]))
         result: dict[int, dict[int, int] | None] = {}
         for v in integer_list(vertices):
@@ -308,16 +277,6 @@ class PhaseConstraints:
 
     def constraints(self) -> Constraints:
         if self.current is None or self.current.data is not self.phase.data:
-            owner=self.source.source_owner()
-            if owner is not None:
-                context=self.phase.data.native_regions(self.deadline)
-                assert context is not None
-                with geometry.native_call('preparing phase symmetry'):
-                    prepared=owner.phase(context,self.phase.originals,self.phase.vertex_rows,
-                        remaining_seconds(self.deadline))
-                if prepared is not None:
-                    self.current=Constraints.from_owner(self.phase.data,prepared,self.deadline)
-                    return self.current
             originals = self.phase.originals
             retained = originals >= 0
             rows = np.flatnonzero(retained).astype(np.int32)

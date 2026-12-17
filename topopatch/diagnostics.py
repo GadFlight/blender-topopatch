@@ -1,4 +1,5 @@
 """Readable repair reports and undoable selection of source geometry that blocks an operation."""
+from . import analysis_engine, candidate_audit
 from .recovery_identity import editable_schema_poll
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -15,18 +16,21 @@ import bmesh
 import bpy
 from .operator_api import mesh_ops
 from bpy.props import BoolProperty, IntProperty, StringProperty
-from bpy.types import Context, Event, Mesh, Operator, UILayout, UIPopupMenu
+from bpy.types import Context, Event, Mesh, Object, Operator, UILayout, UIPopupMenu
 from bpy.ops import OperatorResult
 # PatchProblem is defined with the planners in geometry and re-exported here for the
 # operators and tests that always imported it from this module.
+from .geometry import CircleRetry, Reason
 from .geometry import PatchProblem as PatchProblem
 from .mesh_utils import (INTERNAL_ERROR, RefusedInput, RegistrationOption, SavedSelectionState, deselect_all,
-                         edit_mesh)
-from .development import (capture, checkpoint, decoded_list, event, keywords, read_json, rejection)
+                         edit_mesh, effective_material_slot)
+from .development import (capture, checkpoint, decoded_list, event, keywords, read_json, rejection,
+                          refused_candidates)
 from .preferences import configure
 from . import operation_ui
 
 from .batch_data import CoordinatePlan
+from .analysis_engine import NativeFinish
 from . import mesh_snapshot
 from . import patch_result
 from . import recovery_mesh
@@ -43,20 +47,44 @@ class DensityFit:
     station: float
 
 
-def readable_reason(message: str) -> str:
-    """Expand terse planner refusal messages for the user-facing report."""
-    replacements = {
-        'The affected neighborhood contains nonmanifold geometry':
-            'The surrounding area contains an edge shared by more than two faces. Moving vertices '
-            + 'cannot repair those connections; Topopatch can replace the faces around that edge',
-        'The current layout would fold a face across itself.':
-            'Edges of a face cross or touch when viewed along that face\'s reference '
-            + 'direction.',
-        'The surface still folds after repair.':
-            'The attempted surface still fails the final tessellation check.'}
-    for original, explanation in replacements.items():
-        message = message.replace(original, explanation)
-    return message
+def named_materials(message: str, obj: Object | None) -> str:
+    """Resolve planner indices against the active object's effective material slots."""
+    if obj is None or 'slot' not in message:
+        return message
+    def label(index: int) -> str:
+        if obj.material_slots:
+            index = effective_material_slot(index,len(obj.material_slots))
+            material = obj.material_slots[index].material
+            if material is not None:
+                return f'“{material.name}”'
+        return f'unassigned material (slot {index+1})'
+    def replace(match: re.Match[str]) -> str:
+        if match[1] is not None:
+            return f'Material {label(int(match[1]))}'
+        if match[2] is not None:
+            return f'materials {label(int(match[2]))} and {label(int(match[3]))}'
+        # The band report already uses one-based slot numbers.
+        return label(int(match[4])-1)
+    return re.sub(r'Material slot (\d+)|material slots (\d+) and (\d+)|\bslot (\d+)(?= \(\d+ faces?\))',
+                  replace,message)
+
+
+def refusal_diagnostic(error: RefusedInput) -> str:
+    if not error.candidates:
+        return error.diagnostic
+    misses: dict[str,int] = {}
+    reported = set(error.diagnostic.splitlines())
+    for row in error.candidates:
+        measured = '' if row.measured is None else (
+            f' Measured {row.measured[0]:.3g}× against {row.measured[1]:.3g}×.')
+        message = f'{row.border.capitalize()} border while {row.stage}, {row.message.rstrip(".")}.'
+        detail = ' '.join(part for part in row.diagnostic.splitlines() if part not in reported)
+        line = ' '.join(filter(None,(message+measured,detail)))
+        misses[line] = misses.get(line,0)+1
+    heading = f'Candidate rejections ({len(error.candidates)}).'
+    lines = (line if count==1 else f'{line} ({count} trials)'
+             for line,count in misses.items())
+    return '\n'.join(filter(None,(error.diagnostic,heading,*lines)))
 
 
 def paragraph_lines(text: str, width: float) -> list[str]:
@@ -81,8 +109,11 @@ def draw_paragraph(layout: UILayout, context: Context, text: str, *, width: floa
         region = context.region
         width = (region.width / scale - 40) if region is not None else 280
     column = layout.column(align=True)
-    for line in paragraph_lines(text, max(20, width) * scale):
-        column.label(text=line)
+    for paragraph in text.splitlines():
+        if not paragraph.strip():
+            column.separator()
+        for line in paragraph_lines(paragraph, max(20, width) * scale):
+            column.label(text=line)
 
 
 class DiagnosticOperator(Operator):
@@ -93,7 +124,10 @@ class DiagnosticOperator(Operator):
     result_publication: publication.Publication | None = None
     publication_started: bool = False
     internal_error: bool = False
-    allow_publication: Callable[[publication.Publication], bool] | None = None
+    allow_publication: Callable[[publication.Publication, NativeFinish | None], bool] | None = None
+    # Whether the result is compared with the operator's previous result, and that
+    # result's quality rows and Grid score (`RecoverySession.comparison`).
+    publication_comparison: tuple[bool, tuple[float, bool] | None] | None = None
     input_baseline: bytes | None = None
     # Recovery lends an owned copy only for a surrounding-layer-only adjustment.
     base_patch: patch_result.BasePatch | None = None
@@ -105,6 +139,9 @@ class DiagnosticOperator(Operator):
     ignoring_symmetry: bool = False
     if TYPE_CHECKING:
         failure_reason: str = ''
+        failure_diagnostic: str = ''
+        failure_candidates: str = ''
+        selection_refusal: bool = False
         show_problem_vertices: bool = False
         problem_selected: bool = False
         capture_path: str = ''
@@ -120,6 +157,9 @@ class DiagnosticOperator(Operator):
         input_symmetry: int = -1
     else:
         failure_reason: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
+        failure_diagnostic: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
+        failure_candidates: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
+        selection_refusal: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
         show_problem_vertices: BoolProperty(default=False, options={'SKIP_SAVE'},
             name='Show Problem Vertices',
             description='Inspect the identified vertices on the original input. Turn off to return '
@@ -196,6 +236,9 @@ class DiagnosticOperator(Operator):
     def cached_result(self, _context: Context, *, search_limited: bool = False, note: str = '',
                       repair_note: str = '') -> None:
         self.failure_reason = ''
+        self.failure_diagnostic = ''
+        self.failure_candidates = ''
+        self.selection_refusal = False
         self.problem_selected = False
         self.retained_note = 'Search remains budget-limited.' if search_limited else ''
         self.reused_result = True
@@ -220,17 +263,34 @@ class DiagnosticOperator(Operator):
     def search_was_limited(self) -> bool:
         return False
 
-    def admits_publication(self, context: Context, result: publication.Publication) -> bool:
+    def admits_publication(self, context: Context, result: publication.Publication,
+                           finish: NativeFinish | None = None) -> bool:
+        """Whether `result` is published. The Rust helper's `finish` decided the mirror
+        plane check and the comparison with the previous result; without it Python does."""
+        if finish is not None:
+            if finish.plane is not None:
+                error = symmetry.SymmetryMismatch(finish.plane)
+                self.show_failure(context,error,str(error))
+                return False
+            return self.allow_publication is None or self.allow_publication(result, finish)
         obj = context.active_object
         if obj is not None and self.keeps_mirror_seam():
             axes = (obj.use_mesh_mirror_x, obj.use_mesh_mirror_y, obj.use_mesh_mirror_z)
             if any(axes) and result.crosses_plane(axes,symmetry.MIRROR_DISTANCE):
                 error = symmetry.SymmetryMismatch(
-                    'Symmetrize the mesh to add a mirror-plane edge seam or choose '
-                    + 'Faces Across Mirror Plane in Allowances to permit this layout.')
+                    'A face in the generated layout spans an enabled mirror plane. '
+                    + 'Faces Across Mirror Plane in Allowances permits faces to span it.')
                 self.show_failure(context,error,str(error))
                 return False
-        return self.allow_publication is None or self.allow_publication(result)
+        return self.allow_publication is None or self.allow_publication(result, None)
+
+    def plane_axes(self, context: Context) -> list[int]:
+        """The enabled mirror axes no published face may span."""
+        obj = context.active_object
+        if obj is None or not self.keeps_mirror_seam():
+            return []
+        return [axis for axis, enabled in enumerate(
+            (obj.use_mesh_mirror_x, obj.use_mesh_mirror_y, obj.use_mesh_mirror_z)) if enabled]
 
     def keeps_mirror_seam(self) -> bool:
         """Whether a published face may not cross an enabled mirror plane."""
@@ -243,14 +303,23 @@ class DiagnosticOperator(Operator):
     def mark_timed_out(self) -> None:
         """Restore the timed-out status when a repeated request reuses its retained result."""
 
-    def show_failure(self, _context: Context, error: ValueError, message: str) -> None:
+    def show_failure(self, context: Context, error: ValueError, message: str) -> None:
         rejection(error)
         self.internal_error = not isinstance(error, RefusedInput)
-        self.failure_reason = message if self.internal_error else readable_reason(message)
+        self.failure_reason = message if self.internal_error else named_materials(message,context.object)
+        if isinstance(error, RefusedInput):
+            self.set_failure_evidence(context, error)
+        else:
+            self.failure_diagnostic = self.failure_candidates = self.problem_reference = ''
+        self.selection_refusal = (isinstance(error, CircleRetry)
+                                  and Reason.SEPARATE_PATCHES in error.reasons)
         self.problem_selected = False
-        self.problem_reference = ''
-        if isinstance(error, RefusedInput) and error.vertices:
-            self.problem_reference = json.dumps(error.vertices)
+
+    def set_failure_evidence(self, context: Context, error: RefusedInput) -> None:
+        self.failure_diagnostic = named_materials(refusal_diagnostic(error), context.object)
+        self.failure_candidates = (json.dumps(refused_candidates(error.candidates))
+                                   if error.candidates else '')
+        self.problem_reference = json.dumps(error.vertices) if error.vertices else ''
 
     def prepare_attempt(self, _context: Context) -> None:
         """Resolve invocation defaults before cache identity and execution."""
@@ -280,8 +349,9 @@ class DiagnosticOperator(Operator):
         # warning. Keep each sentence at its first, highest-priority position.
         sentences = (sentence for part in parts if part.strip()
                      for sentence in re.split(r'(?<=[.!?])\s+', part.strip()))
-        return ' '.join(dict.fromkeys(s if s.endswith(('.', '!', '?')) else s + '.'
-                                      for s in sentences))
+        summary = ' '.join(dict.fromkeys(s if s.endswith(('.', '!', '?')) else s + '.'
+                                         for s in sentences))
+        return '\n\n'.join(filter(None,(summary,self.failure_diagnostic)))
 
     def result_status(self) -> operation_ui.Status:
         if self.internal_error:
@@ -297,11 +367,8 @@ class DiagnosticOperator(Operator):
             detail = self.failure_reason
             if self.show_problem_vertices and self.problem_reference and not self.problem_selected:
                 detail += ' No problem vertices could be selected on the visible mesh.'
-            selection_refusal = self.failure_reason.startswith((
-                'Select one patch at a time.', 'Select one connected patch',
-                'Topopatch cannot yet rebuild this selection across its '))
             return operation_ui.Status(title, detail, 'WARNING', self.bl_label,
-                                       select_largest=selection_refusal and not self.problem_selected)
+                select_largest=self.selection_refusal and not self.problem_selected)
         detail = (self.repair_result_note() or self.result_note()).partition('\n')[0]
         extra = (part for part in (self.result_warning, self.adjustment_note) if part and part not in detail)
         summary = ' '.join(filter(None, (detail, *extra)))
@@ -347,13 +414,20 @@ def recorded[T: DiagnosticOperator](
             # retained result must not show or select an earlier refusal's vertices.
             operator.problem_reference = ''
             operator.problem_selected = False
+            operator.selection_refusal = False
+            operator.failure_diagnostic = ''
+            operator.failure_candidates = ''
             operator.internal_error = False
             operator.result_warning = ''
             operator.adjustment_note = ''
             operator.retry_note = ''
             result: OperatorResult
             try:
-                result = execute(operator, context)
+                with candidate_audit.recording(
+                        analysis_engine.current_engine() if analysis_engine.using_native() else None,
+                        directory if retained is None else '',
+                        lambda message: operator.report({'WARNING'},message)):
+                    result = execute(operator, context)
             except BaseException as error:
                 # Unexpected defects stop immediately; interrupts still propagate.
                 if not isinstance(error, Exception) and not is_native_panic(error):
@@ -554,6 +628,8 @@ class Checkpoint(Operator):
         try:
             directory = checkpoint(context, target.bl_idname, keywords(target),
                                    capture_path=target.capture_path if promotable else '',
+                                   evidence=candidate_audit.latest,
+                                   warn=lambda message: self.report({'WARNING'},message),
                                    failure=target.failure_reason,
                                    problem_selected=(target.problem_selected and showing_problem(
                                        context, target.problem_reference)))

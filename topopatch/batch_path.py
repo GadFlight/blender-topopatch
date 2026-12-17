@@ -5,12 +5,8 @@ from math import inf
 import numpy as np
 from mathutils import Vector
 from mathutils.kdtree import KDTree
-from .geometry_core import remaining_seconds, native_call
 from .batch_data import Flags, FloatVector, Incidence, MeshData, integer_list
 from .geometry import PatchProblem, check_deadline
-from .analysis_engine import (NativePathContext, NativePathResult, NativeRegionContext,
-                              current_engine)
-from .batch_boundary import native_refusal
 
 HALF_OVERLAP = 0.15
 
@@ -37,10 +33,6 @@ class Context:
     has_steps: bool = False
     route_key: tuple[tuple[int, ...], bytes] | None = None
     result: Route | None = None
-    native_context: NativePathContext | None = field(default=None,repr=False)
-    native_result: NativePathResult | None = field(default=None,repr=False)
-    native_source: NativeRegionContext | None = field(default=None,repr=False)
-    native_guide: tuple[int,...] = ()
 
     def point(self, vertex: int) -> Vector:
         if vertex not in self.points:
@@ -50,11 +42,6 @@ class Context:
     def stepped(self, guide: list[int]) -> bool:
         key = tuple(guide)
         if key != self.step_key:
-            native = self.data.native_regions()
-            if native is not None:
-                self.has_steps = native.path_stepped(guide, None)
-                self.step_key = key
-                return self.has_steps
             selected = np.zeros(len(self.data.source.positions), dtype=np.bool_)
             selected[guide] = True
             edges = self.data.source.edges
@@ -115,28 +102,6 @@ class Context:
         check_deadline(deadline, 'choosing existing edges for the path')
         coordinates = np.array([tuple(co) for co in curve], dtype=np.float32)
         key = tuple(guide), coordinates.tobytes()
-        native = self.data.native_regions(deadline)
-        if native is not None:
-            engine = current_engine()
-            assert engine is not None
-            def seconds() -> float | None:
-                return remaining_seconds(deadline)
-            with native_call('choosing existing edges for the path', refusal=native_refusal):
-                if (self.native_context is None or self.native_source is not native or
-                        self.native_guide != tuple(guide)):
-                    self.native_context = native.path_context(guide,seconds())
-                    self.native_source, self.native_guide = native, tuple(guide)
-                    self.route_key, self.result, self.native_result = None, None, None
-                if key != self.route_key or self.result is None:
-                    self.native_result = self.native_context.route(
-                        [(p.x,p.y,p.z) for p in curve],seconds())
-                    self.route_key, self.result = key, Route(tuple(self.native_result.vertices))
-                if keep_stations and self.result.fractions is None:
-                    assert self.native_result is not None
-                    self.result = replace(self.result,
-                        fractions=tuple(self.native_result.stations(seconds())))
-            check_deadline(deadline, 'choosing existing edges for the path')
-            return self.result
         if key != self.route_key or self.result is None:
             chain = edge_route(self, guide, curve, deadline)
             result = Route(tuple(chain), tuple(route_fractions(self, guide, chain))
@@ -161,6 +126,9 @@ def route_fractions(context: Context, guide: list[int], route: list[int]) -> lis
     lengths = [0.0]
     for a, b in zip(guide, guide[1:]):
         lengths.append(lengths[-1] + (context.point(b) - context.point(a)).length)
+    if lengths[-1] == 0.:
+        raise PatchProblem.from_indices('The selected path has zero length. Its vertices occupy '
+            + 'the same position. Show Problem Vertices marks them.',set(guide))
     stations = {v: d / lengths[-1] for v, d in zip(guide, lengths)}
     stations[guide[0]] = 0.0
     count = len(route) - int(closed)

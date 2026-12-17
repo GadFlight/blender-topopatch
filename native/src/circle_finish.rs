@@ -103,6 +103,44 @@ impl CircleFinished {
         self.triangles
     }
 }
+impl CircleFinished {
+    /// The finishing stage of the replaced circle published from `source` (`region_finish.rs`):
+    /// the mirror-plane check, its quality and the comparison with the previous result. The
+    /// phase already holds every published position, and its records are the circle and its
+    /// copies, in their composition's order.
+    pub(crate) fn finish(
+        &self,
+        source: &RegionContext,
+        request: &crate::region_context::finished::FinishRequest,
+        budget: &Budget,
+    ) -> Result<crate::region_context::finished::Finish, Problem> {
+        let source_faces = self
+            .source_record
+            .as_ref()
+            .map(|record| record.1.iter().copied().collect::<BTreeSet<usize>>())
+            .ok_or(Error::Invalid("A finished circle has no source record"))?;
+        let records = std::iter::once((source_faces, None, true))
+            .chain(
+                self.copies
+                    .iter()
+                    .map(|copy| (copy.faces.iter().copied().collect(), None, copy.selected)),
+            )
+            .collect();
+        crate::region_context::finished::finish(
+            crate::region_context::finished::Finishing {
+                source,
+                phase: &self.phase,
+                moved: Vec::new(),
+                records,
+                original_disabled: false,
+                surface: (None, false),
+                density: None,
+            },
+            request,
+            budget,
+        )
+    }
+}
 pub(crate) struct Options {
     pub layers: usize,
     pub tangent: bool,
@@ -114,7 +152,7 @@ pub(crate) struct Options {
     pub masks: Vec<u8>,
 }
 pub(crate) fn projection(py: Python<'_>, failure: crate::orbits::Failure) -> PyErr {
-    let error = SolveError::new_err("Retained Circle reflection failed");
+    let error = SolveError::new_err("Retained TopoCircle reflection failed");
     crate::errors::failure(py, &error)
         .expect("exception attributes")
         .projection_failure(py, failure)
@@ -173,11 +211,7 @@ fn diagonals(candidate: &Expanded, normal: Point, budget: &Budget) -> Result<Exp
             ));
         }
     }
-    Ok(Expanded::mapped(
-        candidate.input.0,
-        candidate.input.1.clone(),
-        faces,
-    ))
+    Ok(candidate.remapped(candidate.input.0, candidate.input.1.clone(), faces))
 }
 pub(crate) fn creation_order(layout: &Expanded) -> Expanded {
     let mut order: Vec<_> = (0..layout.input.0).collect();
@@ -188,7 +222,7 @@ pub(crate) fn creation_order(layout: &Expanded) -> Expanded {
         }
     }
     let rows: HashMap<_, _> = order.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-    Expanded::mapped(
+    layout.remapped(
         layout.input.0,
         order.iter().map(|&v| layout.input.1[v]).collect(),
         layout
@@ -208,64 +242,77 @@ pub(crate) fn source_projection(
     budget: &Budget,
 ) -> PyResult<()> {
     let maps = maps.into();
-    let context = source.eligibility(budget)?;
-    if maps.is_empty() {
-        let hidden: Vec<_> = initial
-            .iter()
-            .filter_map(|&(v, p)| {
-                (context.hidden[v] && mathutils_length(sub(p, source.point(v))) > 1e-7).then_some(v)
-            })
-            .collect();
-        if !hidden.is_empty() {
-            return Err(projection(py, (crate::orbits::HIDDEN_MOVED, hidden, 0.)));
-        }
-        return Ok(());
-    }
-    let mut reflection = SourceReflection::new(
-        maps,
-        context.hidden.clone(),
-        context.open_rim.clone(),
-        crate::reflection::MIRROR_DISTANCE,
-        source.flags.hidden_vertices.len(),
-    )?;
-    let roots: Vec<_> = initial.iter().map(|(v, _)| *v).collect();
-    if let Err(error) = reflection.register(&roots, &source.mesh, budget) {
-        if let Some(v) = reflection.failed {
-            crate::errors::failure(py, &error)?.source_reflection_vertex = Some(v);
-        }
-        return Err(error);
-    }
-    let mut proposals = vec![None; reflection.orbits.len()];
-    for &(v, p) in initial.iter() {
-        proposals[reflection.rows[&v]] = Some(p.map(f64::from));
-    }
-    let order: Vec<_> = roots.iter().map(|v| reflection.rows[v]).collect();
-    let projected = crate::orbits::project(
-        &reflection.orbits,
-        &mut proposals,
-        &order,
-        strict,
-        crate::reflection::MIRROR_DISTANCE,
+    // Concurrent searches may be waiting for Python: hold it only to build errors.
+    let outcome = py.detach(
+        || -> Result<Option<crate::orbits::Failure>, (PyErr, Option<usize>)> {
+            let context = source
+                .eligibility(budget)
+                .map_err(|error| (error.into(), None))?;
+            if maps.is_empty() {
+                let hidden: Vec<_> = initial
+                    .iter()
+                    .filter_map(|&(v, p)| {
+                        (context.hidden[v] && mathutils_length(sub(p, source.point(v))) > 1e-7)
+                            .then_some(v)
+                    })
+                    .collect();
+                if !hidden.is_empty() {
+                    return Ok(Some((crate::orbits::HIDDEN_MOVED, hidden, 0.)));
+                }
+                return Ok(None);
+            }
+            let mut reflection = SourceReflection::new(
+                maps,
+                context.hidden.clone(),
+                context.open_rim.clone(),
+                crate::reflection::MIRROR_DISTANCE,
+                source.flags.hidden_vertices.len(),
+            )
+            .map_err(|error| (error.into(), None))?;
+            let roots: Vec<_> = initial.iter().map(|(v, _)| *v).collect();
+            if let Err(error) = reflection.register(&roots, &source.mesh, budget) {
+                return Err((error, reflection.failed));
+            }
+            let mut proposals = vec![None; reflection.orbits.len()];
+            for &(v, p) in initial.iter() {
+                proposals[reflection.rows[&v]] = Some(p.map(f64::from));
+            }
+            let order: Vec<_> = roots.iter().map(|v| reflection.rows[v]).collect();
+            let projected = crate::orbits::project(
+                &reflection.orbits,
+                &mut proposals,
+                &order,
+                strict,
+                crate::reflection::MIRROR_DISTANCE,
+            );
+            if let Some((code, rows, distance)) = projected.failure {
+                return Ok(Some((
+                    code,
+                    rows.into_iter().map(|r| reflection.sources[r]).collect(),
+                    distance,
+                )));
+            }
+            merge(
+                initial,
+                projected
+                    .assignments
+                    .into_iter()
+                    .map(|(row, p)| (reflection.sources[row], p.map(|v| v as f32)))
+                    .collect(),
+            );
+            Ok(None)
+        },
     );
-    if let Some((code, rows, distance)) = projected.failure {
-        return Err(projection(
-            py,
-            (
-                code,
-                rows.into_iter().map(|r| reflection.sources[r]).collect(),
-                distance,
-            ),
-        ));
+    match outcome {
+        Ok(None) => Ok(()),
+        Ok(Some(failure)) => Err(projection(py, failure)),
+        Err((error, failed)) => {
+            if let Some(v) = failed {
+                crate::errors::failure(py, &error)?.source_reflection_vertex = Some(v);
+            }
+            Err(error)
+        }
     }
-    merge(
-        initial,
-        projected
-            .assignments
-            .into_iter()
-            .map(|(row, p)| (reflection.sources[row], p.map(|v| v as f32)))
-            .collect(),
-    );
-    Ok(())
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reflected_copies(
@@ -354,7 +401,9 @@ pub(crate) fn reflected_copies(
             .chain(&donors)
             .any(|&v| v < 0)
         {
-            return Err(Error::Invalid("Mirrored Circle returned virtual source removals").into());
+            return Err(
+                Error::Invalid("Mirrored TopoCircle returned virtual source removals").into(),
+            );
         }
         let donors: Vec<_> = donors.into_iter().map(|f| f as usize).collect();
         let donor_vertices: BTreeSet<_> = donors
@@ -403,16 +452,15 @@ pub(crate) fn complete(
         || options.area <= 0.
         || options.masks.iter().any(|&m| !(1..=7).contains(&m))
     {
-        return Err(Error::Invalid("Invalid retained Circle finishing options").into());
+        return Err(Error::Invalid("Invalid retained TopoCircle finishing options").into());
     }
     let budget = Budget::start(seconds);
     budget.check()?;
-    let origin = phase
-        .origin
-        .as_ref()
-        .ok_or(Error::Invalid("Circle finishing phase has no source maps"))?;
+    let origin = phase.origin.as_ref().ok_or(Error::Invalid(
+        "TopoCircle finishing phase has no source maps",
+    ))?;
     if !Arc::ptr_eq(&origin.source, &source.mesh.topology) {
-        return Err(Error::Invalid("Circle finishing belongs to another source").into());
+        return Err(Error::Invalid("TopoCircle finishing belongs to another source").into());
     }
     let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
     let started = std::time::Instant::now();
@@ -432,7 +480,7 @@ pub(crate) fn complete(
         );
     }
     if outcome != "complete" {
-        let error = SolveError::new_err("Retained Circle transition did not complete");
+        let error = SolveError::new_err("Retained TopoCircle transition did not complete");
         crate::errors::failure(py, &error)?.repair(
             py,
             (layers, worst, outcome, junctions, limit),
@@ -451,41 +499,42 @@ pub(crate) fn complete(
         .chain(origin.created_vertices[0].iter().map(|&v| v as usize))
         .collect();
     if options.layers > 0 {
-        let current = phase.with_mesh(&phase.mesh.updated(&positions)?)?;
-        let context = current.eligibility(&budget)?;
-        let (owner, rim, _, nearby, preserved) = report(
+        // Concurrent searches may be waiting for Python: hold it only to build errors.
+        let (mut owner, rim, nearby, preserved) = report(
             py,
-            crate::local_relaxation::border::capture(
-                &current,
-                &context,
-                origin.created[0].iter().map(|&f| f as usize).collect(),
-                options.layers + layers,
-                false,
-                Vec::new(),
-                None,
-                Some(BTreeSet::new()),
-                &budget,
-            ),
-        )?;
-        let mut owner = if maps.is_empty() {
-            owner
-        } else {
-            report(
-                py,
-                crate::local_relaxation::border::phase(
-                    &owner,
+            py.detach(|| -> Result<_, Problem> {
+                let current = phase.with_mesh(&phase.mesh.updated(&positions)?)?;
+                let context = current.eligibility(&budget)?;
+                let (owner, rim, _, nearby, preserved) = crate::local_relaxation::border::capture(
+                    &current,
                     &context,
-                    maps.clone(),
-                    origin.originals.clone(),
-                    origin.vertices.clone(),
-                    excluded.clone(),
-                    rows.iter().copied().collect(),
-                    ring.clone(),
+                    origin.created[0].iter().map(|&f| f as usize).collect(),
+                    options.layers + layers,
+                    false,
+                    Vec::new(),
+                    None,
+                    Some(BTreeSet::new()),
                     &budget,
-                ),
-            )?
-            .0
-        };
+                )?;
+                let owner = if maps.is_empty() {
+                    owner
+                } else {
+                    crate::local_relaxation::border::phase(
+                        &owner,
+                        &context,
+                        maps.clone(),
+                        origin.originals.clone(),
+                        origin.vertices.clone(),
+                        excluded.clone(),
+                        rows.iter().copied().collect(),
+                        ring.clone(),
+                        &budget,
+                    )?
+                    .0
+                };
+                Ok((owner, rim, nearby, preserved))
+            }),
+        )?;
         let tolerance = owner.source_tolerance(py, rim, budget.remaining())?;
         let (moved, failure) = owner.run_source(
             py,
@@ -510,12 +559,12 @@ pub(crate) fn complete(
         }
         merge(&mut positions, moved);
     }
-    let lookup: HashMap<_, _> = positions.iter().copied().collect();
-    let points: Vec<_> = rows.iter().map(|v| lookup[v]).collect();
-    let normal = options.normal.unwrap_or_else(|| {
-        mathutils_normalized(cross(sub(points[1], points[0]), sub(points[2], points[1])))
-    });
     let mut base = py.detach(|| {
+        let lookup: HashMap<_, _> = positions.iter().copied().collect();
+        let points: Vec<_> = rows.iter().map(|v| lookup[v]).collect();
+        let normal = options.normal.unwrap_or_else(|| {
+            mathutils_normalized(cross(sub(points[1], points[0]), sub(points[2], points[1])))
+        });
         diagonals(
             &Expanded::mapped(flat.input.0, points, flat.input.2.clone()),
             normal,
@@ -536,53 +585,62 @@ pub(crate) fn complete(
     } else {
         base.clone()
     };
-    let mut initial: Vec<_> = positions
-        .into_iter()
-        .filter_map(|(row, p)| {
-            let old = origin.originals[row];
-            (old >= 0
-                && !excluded.contains(&(old as usize))
-                && mathutils_length(sub(source.point(old as usize), p)) > 1e-10)
-                .then_some((old as usize, p))
-        })
-        .collect();
     let canonical = origin.rings[0].clone();
-    let faces: BTreeSet<_> = origin
-        .faces
-        .iter()
-        .enumerate()
-        .filter_map(|(f, &row)| (row < 0).then_some(f))
-        .collect();
-    let facts = report(py, source.facts(&faces, &budget))?;
-    let barriers = source.ring_edges(&canonical, &facts.boundary);
-    let removed_edges: Vec<_> = facts.edges.difference(&barriers).copied().collect();
-    let boundary: BTreeSet<_> = canonical.iter().copied().collect();
-    let removed_vertices: Vec<_> = facts.vertices.difference(&boundary).copied().collect();
+    let (mut initial, faces, removed_edges, boundary, removed_vertices) = report(
+        py,
+        py.detach(|| -> Result<_, Problem> {
+            let initial: Vec<_> = positions
+                .into_iter()
+                .filter_map(|(row, p)| {
+                    let old = origin.originals[row];
+                    (old >= 0
+                        && !excluded.contains(&(old as usize))
+                        && mathutils_length(sub(source.point(old as usize), p)) > 1e-10)
+                        .then_some((old as usize, p))
+                })
+                .collect();
+            let faces: BTreeSet<_> = origin
+                .faces
+                .iter()
+                .enumerate()
+                .filter_map(|(f, &row)| (row < 0).then_some(f))
+                .collect();
+            let facts = source.facts(&faces, &budget)?;
+            let barriers = source.ring_edges(&canonical, &facts.boundary);
+            let removed_edges: Vec<_> = facts.edges.difference(&barriers).copied().collect();
+            let boundary: BTreeSet<_> = canonical.iter().copied().collect();
+            let removed_vertices: Vec<_> = facts.vertices.difference(&boundary).copied().collect();
+            Ok((initial, faces, removed_edges, boundary, removed_vertices))
+        }),
+    )?;
     let mut copies: Vec<CopyRecord> = Vec::new();
     if options.constrained {
         source_projection(source, py, maps.clone(), &mut initial, true, &budget)?;
-        let changed: HashMap<_, _> = initial.iter().copied().collect();
-        let mut points = layout.input.1.clone();
-        for (i, &v) in canonical.iter().enumerate() {
-            points[i] = changed.get(&v).copied().unwrap_or_else(|| source.point(v));
-        }
-        layout = Expanded::mapped(layout.input.0, points, layout.input.2.clone());
+        let (constrained, reflected) = report(
+            py,
+            py.detach(|| -> Result<_, Problem> {
+                let changed: HashMap<_, _> = initial.iter().copied().collect();
+                let mut points = layout.input.1.clone();
+                for (i, &v) in canonical.iter().enumerate() {
+                    points[i] = changed.get(&v).copied().unwrap_or_else(|| source.point(v));
+                }
+                let layout = layout.remapped(layout.input.0, points, layout.input.2.clone());
+                let images = crate::region_context::images::replacement(
+                    source,
+                    vec![(canonical.clone(), faces.iter().copied().collect())],
+                    &maps,
+                    &budget,
+                )?;
+                let copies =
+                    reflected_copies(source, &layout, &boundary, images, &changed, &budget)?;
+                Ok((layout, copies))
+            }),
+        )?;
+        layout = constrained;
         if !options.relax {
             base = layout.clone();
         }
-        let images = report(
-            py,
-            crate::region_context::images::replacement(
-                source,
-                vec![(canonical.clone(), faces.iter().copied().collect())],
-                &maps,
-                &budget,
-            ),
-        )?;
-        copies = report(
-            py,
-            py.detach(|| reflected_copies(source, &layout, &boundary, images, &changed, &budget)),
-        )?;
+        copies = reflected;
     }
     if trace {
         eprintln!(
@@ -591,127 +649,142 @@ pub(crate) fn complete(
             copies.len()
         );
     }
-    let mut edits = vec![(
-        canonical.clone(),
-        faces.iter().copied().collect(),
-        removed_edges,
-        removed_vertices,
-        (
-            layout.input.0,
-            layout.input.1.clone(),
-            layout.input.2.clone(),
-        ),
-        true,
-    )];
-    edits.extend(copies.iter().map(|copy| {
-        (
-            copy.ring.clone(),
-            copy.faces.clone(),
-            copy.edges.clone(),
-            copy.vertices.clone(),
+    let final_phase = py.detach(|| -> PyResult<_> {
+        let mut edits = vec![(
+            canonical.clone(),
+            faces.iter().copied().collect(),
+            removed_edges,
+            removed_vertices,
             (
-                copy.layout.input.0,
-                copy.layout.input.1.clone(),
-                copy.layout.input.2.clone(),
+                layout.input.0,
+                layout.input.1.clone(),
+                layout.input.2.clone(),
             ),
-            copy.selected,
-        )
-    }));
-    let composed = crate::splice::compose_shared(
-        &source.mesh,
-        edits,
-        initial.clone(),
-        source
-            .flags
-            .mesh_columns()
-            .into_iter()
-            .map(|values| values.as_slice())
-            .collect(),
-    )?;
-    let final_phase = crate::mesh_input::composed_context(composed)?;
-    if options.constrained {
-        final_phase.prepare(&budget)?;
-        let final_origin = final_phase.origin.as_ref().unwrap();
-        let changed: Vec<_> = initial
-            .iter()
-            .map(|(v, _)| final_origin.vertices[*v] as usize)
-            .chain(
-                final_origin
-                    .created_vertices
-                    .iter()
-                    .flatten()
-                    .map(|&v| v as usize),
+            true,
+        )];
+        edits.extend(copies.iter().map(|copy| {
+            (
+                copy.ring.clone(),
+                copy.faces.clone(),
+                copy.edges.clone(),
+                copy.vertices.clone(),
+                (
+                    copy.layout.input.0,
+                    copy.layout.input.1.clone(),
+                    copy.layout.input.2.clone(),
+                ),
+                copy.selected,
             )
-            .collect();
-        let affected: BTreeSet<_> = changed
-            .iter()
-            .flat_map(|&v| {
-                final_phase
-                    .mesh
-                    .vertex_face_rows(v)
-                    .iter()
-                    .map(|&f| f as usize)
-            })
-            .collect();
-        for f in affected {
-            budget.check()?;
-            if !crate::face_checks::valid(
-                &final_phase
-                    .corners(f)
-                    .iter()
-                    .map(|&v| final_phase.point(v as usize))
-                    .collect::<Vec<_>>(),
-            ) {
-                return Err(Error::Solve("The attempted mirrored circle folds a face. The attempted result was discarded.", 0).into());
+        }));
+        let composed = crate::splice::compose_shared(
+            &source.mesh,
+            edits,
+            initial.clone(),
+            source
+                .flags
+                .mesh_columns()
+                .into_iter()
+                .map(|values| values.as_slice())
+                .collect(),
+        )?;
+        let final_phase = crate::mesh_input::composed_context(composed)?;
+        if options.constrained {
+            final_phase.prepare(&budget)?;
+            let final_origin = final_phase.origin.as_ref().unwrap();
+            let changed: Vec<_> = initial
+                .iter()
+                .map(|(v, _)| final_origin.vertices[*v] as usize)
+                .chain(
+                    final_origin
+                        .created_vertices
+                        .iter()
+                        .flatten()
+                        .map(|&v| v as usize),
+                )
+                .collect();
+            let affected: BTreeSet<_> = changed
+                .iter()
+                .flat_map(|&v| {
+                    final_phase
+                        .mesh
+                        .vertex_face_rows(v)
+                        .iter()
+                        .map(|&f| f as usize)
+                })
+                .collect();
+            for f in affected {
+                budget.check()?;
+                if !crate::face_checks::valid(
+                    &final_phase
+                        .corners(f)
+                        .iter()
+                        .map(|&v| final_phase.point(v as usize))
+                        .collect::<Vec<_>>(),
+                ) {
+                    return Err(Error::Solve("The attempted mirrored circle folds a face. The attempted result was discarded.", 0).into());
+                }
             }
         }
-    }
+        Ok(final_phase)
+    })?;
     if !options.relax {
-        let mut offsets = vec![0];
-        let mut corners = Vec::new();
-        for face in &layout.input.2 {
-            corners.extend(face.iter().map(|&v| v as i32));
-            offsets.push(corners.len() as i32);
-        }
-        let area = crate::area::PolygonArea::from_rows(layout.input.1.len(), offsets, corners)
-            .map_err(Error::Invalid)?;
-        let actual = area
-            .measure_rows(layout.input.1.as_flattened())
-            .map_err(Error::Invalid)?;
+        let actual = py.detach(|| -> Result<_, Error> {
+            let mut offsets = vec![0];
+            let mut corners = Vec::new();
+            for face in &layout.input.2 {
+                corners.extend(face.iter().map(|&v| v as i32));
+                offsets.push(corners.len() as i32);
+            }
+            let area = crate::area::PolygonArea::from_rows(layout.input.1.len(), offsets, corners)
+                .map_err(Error::Invalid)?;
+            area.measure_rows(layout.input.1.as_flattened())
+                .map_err(Error::Invalid)
+        })?;
         if trace {
             eprintln!("circle area: actual={actual:.9} target={:.9}", options.area);
         }
         if !actual.is_finite() || (actual / options.area - 1.).abs() > 5e-6 {
-            return Err(Error::Solve("The final faces do not preserve the requested area closely enough. This command promises exact area, so the result was discarded. Another Interior layout or Goal Shape may meet that constraint.", 0).into());
+            let error = crate::errors::SolveError::new_err(
+                "The final faces do not preserve the requested area closely enough. This command promises exact area, so the result was discarded. Another Interior layout or Goal Shape may meet that constraint.",
+            );
+            crate::errors::failure(py, &error)?.diagnostic = Some(format!(
+                "Requested area {:.6e}. Final area {actual:.6e}. Areas are in squared mesh units. The accepted relative error is at most 0.0005%.",
+                options.area
+            ));
+            return Err(error);
         }
     }
-    let candidates: BTreeSet<_> = layout.input.2.iter().flatten().copied().collect();
-    let distance = |v: usize| {
-        let d = sub(layout.input.1[v], options.center);
-        let d = if let Some(normal) = options.normal {
-            cross(d, normal)
-        } else {
-            d
+    let (seed, neighbor, face, triangles) = py.detach(|| -> Result<_, Error> {
+        let candidates: BTreeSet<_> = layout.input.2.iter().flatten().copied().collect();
+        let distance = |v: usize| {
+            let d = sub(layout.input.1[v], options.center);
+            let d = if let Some(normal) = options.normal {
+                cross(d, normal)
+            } else {
+                d
+            };
+            mathutils_dot(d, d)
         };
-        mathutils_dot(d, d)
-    };
-    let seed = *candidates
-        .iter()
-        .min_by(|&&a, &&b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)))
-        .ok_or(Error::Invalid("Completed Circle has no seed vertex"))?;
-    let face = layout
-        .input
-        .2
-        .iter()
-        .position(|f| f.contains(&seed))
-        .unwrap();
-    let polygon = &layout.input.2[face];
-    let neighbor = polygon[(polygon.iter().position(|&v| v == seed).unwrap() + 1) % polygon.len()];
-    let triangles = layout.input.2.iter().filter(|f| f.len() == 3).count()
-        + copies
+        let seed = *candidates
             .iter()
-            .map(|copy| copy.layout.input.2.iter().filter(|f| f.len() == 3).count())
-            .sum::<usize>();
+            .min_by(|&&a, &&b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)))
+            .ok_or(Error::Invalid("Completed TopoCircle has no seed vertex"))?;
+        let face = layout
+            .input
+            .2
+            .iter()
+            .position(|f| f.contains(&seed))
+            .unwrap();
+        let polygon = &layout.input.2[face];
+        let neighbor =
+            polygon[(polygon.iter().position(|&v| v == seed).unwrap() + 1) % polygon.len()];
+        let triangles = layout.input.2.iter().filter(|f| f.len() == 3).count()
+            + copies
+                .iter()
+                .map(|copy| copy.layout.input.2.iter().filter(|f| f.len() == 3).count())
+                .sum::<usize>();
+        Ok((seed, neighbor, face, triangles))
+    })?;
     Ok(CircleFinished {
         source_record: None,
         missed: 0,

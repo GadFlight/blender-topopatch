@@ -63,7 +63,7 @@ pub(crate) fn adapt(
             false,
             false,
         )?;
-        while let Some((adding, delta)) = variants.next(false)? {
+        while let Some((adding, delta)) = variants.next()? {
             budget.check()?;
             let Some(delta) = variants.mirrored_delta(adding, delta, masks, |face, mask| {
                 let corners = ctx

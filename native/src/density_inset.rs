@@ -8,11 +8,8 @@ use crate::{
     budget::Budget,
     errors::Error,
     goal_projection::GoalProjection,
-    surface_coordinates::Chart,
     work_queue::Expanded,
 };
-#[path = "density_strip.rs"]
-mod strip;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::collections::BTreeSet;
@@ -249,8 +246,6 @@ struct Search<'a> {
     normal: Point,
     masks: &'a [u8],
     tolerance: f64,
-    chart: Option<&'a Chart>,
-    strength: f32,
     goal: Option<&'a GoalProjection>,
     budget: Budget,
 }
@@ -299,11 +294,6 @@ impl Search<'_> {
         {
             return Ok(None);
         }
-        if let Some(chart) = self.chart {
-            return Ok(chart
-                .project_checked(&fit.input.1, &fit.input.2, self.strength, &self.budget)?
-                .map(|(points, faces)| Expanded::mapped(fit.input.0, points, faces)));
-        }
         match self.goal {
             Some(goal) => Ok(goal.mapped(fit, &self.budget)?.map(|(mapped, _)| mapped)),
             None => Ok(Some(fit.clone())),
@@ -330,114 +320,6 @@ impl Search<'_> {
     }
 }
 
-type SourceMeasures = (Option<(f64, f64)>, Vec<Expanded>);
-
-/// Project the source once for its physical sizes and the two mirrored minimum cores.
-#[allow(clippy::too_many_arguments)]
-fn inset_source(
-    py: Python<'_>,
-    source: &Expanded,
-    masks: Vec<u8>,
-    tolerance: f64,
-    chart: Option<&Chart>,
-    strength: f32,
-    goal: Option<&GoalProjection>,
-    fine_end: bool,
-    measure: bool,
-    cached: Option<&mut RelaxSamples>,
-    halves: bool,
-    reference: usize,
-    factor: f64,
-    scan: i32,
-    seconds: Option<f64>,
-) -> PyResult<SourceMeasures> {
-    let boundary = source.input.0;
-    let budget = Budget::start(seconds);
-    let search = Search {
-        normal: [0.; 3],
-        masks: &masks,
-        tolerance,
-        chart,
-        strength,
-        goal,
-        budget: budget.clone(),
-    };
-    py.detach(|| {
-        let mut cores = Vec::new();
-        let Some(mapped) = search.physical(source)? else {
-            return Ok((None, cores));
-        };
-        let sizes = measure.then(|| {
-            if let Some(store) = cached {
-                if let Some((old, end, sizes)) = &store.baseline
-                    && *end == fine_end
-                    && old.input == mapped.input
-                {
-                    return *sizes;
-                }
-                let sizes = size_percentiles(&mapped.input.1, &mapped.input.2, fine_end);
-                if mapped.input.1.len() + mapped.input.2.len() <= 65_536 {
-                    store.baseline = Some((mapped.clone(), fine_end, sizes));
-                }
-                sizes
-            } else {
-                size_percentiles(&mapped.input.1, &mapped.input.2, fine_end)
-            }
-        });
-        if halves && let Some(maps) = source.reflection_maps(&masks, tolerance, &budget)? {
-            let mirror = &maps[0];
-            if masks[0].is_power_of_two() && (factor < 1. || factor == 1. && scan < 0) {
-                cores.extend(strip::candidates(
-                    source,
-                    &mapped,
-                    mirror,
-                    masks[0].trailing_zeros() as usize,
-                    reference,
-                    (factor, scan),
-                    &budget,
-                )?);
-            }
-            let fixed: Vec<_> = (0..boundary).filter(|&i| mirror[i] == i).collect();
-            if let [first, last] = fixed[..] {
-                let mut half: Vec<_> = (first..=last).collect();
-                let mut work = source.input.1[..boundary].to_vec();
-                let mut physical = mapped.input.1[first..=last].to_vec();
-                let middle = |a, b| crate::vector::scale(crate::vector::add(a, b), 0.5);
-                if !half.len().is_multiple_of(2) {
-                    half.push(boundary);
-                    work.push(middle(work[first], work[last]));
-                    physical.push(middle(physical[0], physical[physical.len() - 1]));
-                }
-                let flat = half.iter().map(|&v| work[v]).collect();
-                for outline in [physical, flat] {
-                    let normal = crate::validation::polygon_normal(&outline);
-                    if let Some(quads) =
-                        crate::density_plan::minimum::faces(&outline, normal, || budget.check())?
-                    {
-                        let mut faces: Vec<Vec<_>> = quads
-                            .iter()
-                            .map(|q| q.iter().map(|&v| half[v]).collect())
-                            .collect();
-                        let reflected: Vec<Vec<_>> = faces
-                            .iter()
-                            .map(|q| {
-                                q.iter()
-                                    .rev()
-                                    .map(|&v| if v < boundary { mirror[v] } else { v })
-                                    .collect()
-                            })
-                            .collect();
-                        faces.extend(reflected);
-                        cores.push(Expanded::mapped(boundary, work.clone(), faces));
-                    }
-                }
-            }
-        }
-        Ok::<_, Error>((sizes, cores))
-    })
-    .map_err(Into::into)
-}
-
 /// Working winner and, when available, its physical input and smoothed geometry.
 type InsetFit = (Expanded, Option<(Expanded, Expanded)>);
 
@@ -448,7 +330,6 @@ struct RelaxSamples {
     masks: Vec<u8>,
     tolerance: f64,
     guide: Option<std::sync::Arc<crate::surface_projector::TriangleDistance>>,
-    baseline: Option<(Expanded, bool, (f64, f64))>,
     insertion_order: std::collections::VecDeque<u64>,
     samples: std::collections::HashMap<u64, (Expanded, Smoothed)>,
     elements: usize,
@@ -456,18 +337,9 @@ struct RelaxSamples {
 
 /// Owned by one undo-verified density browsing configuration. The geometry hash
 /// only locates the sample; complete mesh equality is required for a hit.
-#[pyclass]
 #[derive(Default)]
 pub(crate) struct InsetCache {
     domains: Vec<RelaxSamples>,
-}
-
-#[pymethods]
-impl InsetCache {
-    #[new]
-    fn new() -> Self {
-        Self::default()
-    }
 }
 
 impl InsetCache {
@@ -498,7 +370,6 @@ impl InsetCache {
             masks: masks.to_vec(),
             tolerance,
             guide: None,
-            baseline: None,
             samples: Default::default(),
             insertion_order: Default::default(),
             elements: 0,
@@ -590,8 +461,6 @@ fn inset_candidates(
     normal: Point,
     masks: Vec<u8>,
     tolerance: f64,
-    chart: Option<&Chart>,
-    strength: f32,
     goal: Option<&GoalProjection>,
     reference: usize,
     factor: f64,
@@ -666,8 +535,6 @@ fn inset_candidates(
                 || face.iter().enumerate().any(|(i, v)| face[..i].contains(v))
         })
         || rim_faces.contains(&0)
-        || chart.is_some() && goal.is_some()
-        || !strength.is_finite()
         || !tolerance.is_finite()
         || tolerance < 0.
         || masks.iter().any(|&mask| !(1..=7).contains(&mask))
@@ -679,8 +546,6 @@ fn inset_candidates(
         normal,
         masks: &masks,
         tolerance,
-        chart,
-        strength,
         goal,
         budget,
     };
@@ -729,20 +594,15 @@ fn inset_candidates(
 }
 
 /// Select the complete inset layout, including the smoothed physical shortlist.
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature=(queue,source,normal,masks,tolerance,chart,strength,goal,fine_end,reference,factor,scan,relax,baseline,seconds,source_surface=None,cache=None))]
-pub(crate) fn inset_search(
+pub(crate) fn inset_owned(
     py: Python<'_>,
-    mut queue: PyRefMut<'_, crate::rim_quality::RimQueue>,
-    source: Option<&Bound<'_, PyAny>>,
+    outside: &crate::flow::OutsideContext,
+    queue: &mut crate::rim_quality::RimQueue,
     normal: Point,
     masks: Vec<u8>,
     tolerance: f64,
-    chart: Option<&Chart>,
-    strength: f32,
     goal: Option<&GoalProjection>,
-    fine_end: bool,
     reference: usize,
     factor: f64,
     scan: i32,
@@ -750,50 +610,7 @@ pub(crate) fn inset_search(
     baseline: Option<(f64, f64)>,
     seconds: Option<f64>,
     source_surface: Option<crate::physical_relax::GuideMesh>,
-    mut cache: Option<PyRefMut<'_, InsetCache>>,
-) -> PyResult<Option<InsetFit>> {
-    let source = source.map(Expanded::from_python).transpose()?;
-    inset_owned(
-        py,
-        &mut queue,
-        source,
-        normal,
-        masks,
-        tolerance,
-        chart,
-        strength,
-        goal,
-        fine_end,
-        reference,
-        factor,
-        scan,
-        relax,
-        baseline,
-        seconds,
-        source_surface,
-        cache.as_deref_mut(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn inset_owned(
-    py: Python<'_>,
-    queue: &mut crate::rim_quality::RimQueue,
-    source: Option<Expanded>,
-    normal: Point,
-    masks: Vec<u8>,
-    tolerance: f64,
-    chart: Option<&Chart>,
-    strength: f32,
-    goal: Option<&GoalProjection>,
-    fine_end: bool,
-    reference: usize,
-    factor: f64,
-    scan: i32,
-    relax: bool,
-    mut baseline: Option<(f64, f64)>,
-    seconds: Option<f64>,
-    source_surface: Option<crate::physical_relax::GuideMesh>,
+    scoring_source: Option<&crate::disk_input::RowSource>,
     cache: Option<&mut InsetCache>,
 ) -> PyResult<Option<InsetFit>> {
     let ring = queue.points.clone();
@@ -804,53 +621,29 @@ pub(crate) fn inset_owned(
         || !factor.is_finite()
         || factor <= 0.
         || reference == 0
-        || !strength.is_finite()
         || !tolerance.is_finite()
         || tolerance < 0.
-        || chart.is_some() && goal.is_some()
         || masks.iter().any(|m| !(1..=7).contains(m))
     {
         return Err(Error::Invalid("Invalid inset density search").into());
     }
-    if let Some(s) = &source
-        && (s.input.0 != n
-            || s.input.1.len() < n
-            || s.input.2.is_empty()
-            || s.input.1.iter().flatten().any(|v| !v.is_finite())
-            || s.input
-                .2
-                .iter()
-                .any(|f| f.len() != 4 || f.iter().any(|&v| v >= s.input.1.len())))
-    {
-        return Err(Error::Invalid("Invalid inset density source mesh").into());
-    }
     let budget = Budget::start(seconds);
     let mut samples = cache.and_then(|c| c.domain(&source_surface, &masks, tolerance));
-    let mirrored = masks.len() == 1;
-    let mut halves = Vec::new();
-    if let Some(source) = &source
-        && (baseline.is_none() || mirrored)
-    {
-        let (sizes, cores) = inset_source(
-            py,
-            source,
-            masks.clone(),
-            tolerance,
-            chart,
-            strength,
-            goal,
-            fine_end,
-            baseline.is_none(),
-            samples.as_deref_mut(),
-            mirrored,
+    let miss = |error: f64| (error - crate::fill_score::DENSITY_BAND.ln()).max(0.);
+    let quality = |mapped: &Expanded, error: f64, extra: f64| -> Result<Expanded, Error> {
+        let (flow, _) = crate::flow::rank_input(&mapped.input, outside, &|| budget.check())?;
+        crate::disk_input::RowSource::weighted(
+            scoring_source,
+            mapped,
             reference,
-            factor,
-            scan,
-            budget.remaining(),
-        )?;
-        baseline = baseline.or(sizes);
-        halves = cores;
-    }
+            &flow,
+            &budget,
+            "density inset",
+            reference as f64 * factor,
+            miss(error),
+            extra,
+        )
+    };
     let compare = |a: &Ranked, b: &Ranked| {
         a.0.total_cmp(&b.0)
             .then(a.1.cmp(&b.1))
@@ -865,12 +658,34 @@ pub(crate) fn inset_owned(
         }
         ranked.sort_by(compare);
         let Some((a, _)) = baseline.filter(|_| relax) else {
-            for (_, _, _, fit, mapped, _, _) in ranked {
-                if crate::band_intersection::valid(&mapped.input.1, &mapped.input.2, &budget)? {
-                    return Ok(Some((fit, None)));
-                }
-            }
-            return Ok(None);
+            let budget = &budget;
+            return py
+                .detach(|| -> Result<_, Error> {
+                    let mut best = None;
+                    for (error, count, index, fit, mapped, _, spacing) in ranked {
+                        if best
+                            .as_ref()
+                            .is_some_and(|((old, _, _, _), _)| miss(error) > *old)
+                        {
+                            break;
+                        }
+                        if crate::band_intersection::valid(
+                            &mapped.input.1,
+                            &mapped.input.2,
+                            budget,
+                        )? {
+                            let rated = quality(&mapped, error, spacing)?;
+                            let rank = (miss(error), rated.key()[1], count, index);
+                            let mut fit = fit;
+                            fit.candidate = rated.candidate;
+                            if best.as_ref().is_none_or(|(old, _)| rank < *old) {
+                                best = Some((rank, fit));
+                            }
+                        }
+                    }
+                    Ok(best.map(|(_, fit)| (fit, None)))
+                })
+                .map_err(PyErr::from);
         };
         if retained_guide.is_none()
             && let Some(mesh) = &source_surface
@@ -884,9 +699,12 @@ pub(crate) fn inset_owned(
         }
         let guide = retained_guide.as_deref();
         py.detach(|| {
-            let mut best: Option<((f64, usize, usize), InsetFit)> = None;
+            let mut best: Option<((f64, f64, usize, usize), InsetFit)> = None;
             for rows in ranked.chunk_by(|a, b| a.1 == b.1) {
-                if best.is_some() {
+                if best
+                    .as_ref()
+                    .is_some_and(|(key, _)| miss(rows[0].0) > key.0)
+                {
                     break;
                 }
                 let mut seen = BTreeSet::new();
@@ -950,11 +768,14 @@ pub(crate) fn inset_owned(
                         continue;
                     }
                     let area_error = (median / a * row.5).ln().abs();
-                    let key = (area_error, row.1, row.2);
+                    let relaxed = quality(&relaxed, row.0, area_error)?;
+                    let key = (miss(row.0), relaxed.key()[1], row.1, row.2);
                     // A successful guided relaxation has already passed the full intersection check.
                     if best.as_ref().is_none_or(|old| key < old.0) {
+                        let mut fit = row.3.clone();
+                        fit.candidate = relaxed.candidate.clone();
                         let finished = guide.map(|_| (row.4.clone(), relaxed));
-                        best = Some((key, (row.3.clone(), finished)));
+                        best = Some((key, (fit, finished)));
                     }
                 }
             }
@@ -980,8 +801,6 @@ pub(crate) fn inset_owned(
             normal,
             masks.clone(),
             tolerance,
-            chart,
-            strength,
             goal,
             reference,
             factor,
@@ -1082,11 +901,6 @@ pub(crate) fn inset_owned(
         }
         Ok(None)
     };
-    if let Some(s) = &source
-        && let Some(winner) = fit(&[(Some(s), None)])?
-    {
-        return Ok(Some(winner));
-    }
     let mut pairs = Vec::new();
     while pairs.len() < 12 && !queue.done() {
         pairs.extend(queue.next(py)?);
@@ -1183,11 +997,6 @@ pub(crate) fn inset_owned(
             }
         }
     }
-    for core in &halves {
-        if let Some(winner) = fit(&[(Some(core), None)])? {
-            return Ok(Some(winner));
-        }
-    }
     if let Some(quads) =
         py.detach(|| crate::density_plan::minimum::faces(&ring, normal, || budget.check()))?
         && let Some(winner) = fit(&[(Some(&Expanded::mapped(n, ring.to_vec(), quads)), None)])?
@@ -1222,7 +1031,7 @@ pub(crate) fn inset_owned(
     // Different cores rarely share a count, so one group seldom fills the workers. Fit
     // the next few groups together, then rank them in their original order: the winner
     // is the one the group-by-group search would have found.
-    let groups: Vec<_> = schedule.chunk_by(|a, b| a.0 == b.0).collect();
+    let groups: Vec<_> = schedule.chunk_by(|a, b| miss(a.0) == miss(b.0)).collect();
     let workers = rayon::current_num_threads().max(1);
     let mut start = 0;
     while start < groups.len() {
@@ -1296,7 +1105,6 @@ pub(crate) fn inset_owned(
 mod tests;
 
 /// Source-relative intervals shared by both directions of the Density browser.
-#[pyfunction]
 pub(crate) fn density_neighborhoods(station: f64, scan: i32) -> PyResult<Vec<(f64, f64, f64)>> {
     if !station.is_finite() || station <= 0.0 || !matches!(scan, -1 | 1) {
         return Err(Error::Invalid("Invalid density station or direction").into());
@@ -1328,26 +1136,36 @@ pub(crate) fn density_neighborhoods(station: f64, scan: i32) -> PyResult<Vec<(f6
 
 /// Retain a comparably shaped alternative if substantially more rows exit cleanly
 /// or it removes a quarter of the poles while preserving the winner's clean exits.
-#[pyfunction]
 pub(crate) fn density_stop(
     rows: Vec<(f64, f64, usize, usize, usize)>,
     origin: f64,
     scan: i32,
 ) -> Option<usize> {
-    let best = rows.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
-    rows.iter()
-        .enumerate()
+    ranked_stop(rows, origin, scan, false)
+}
+
+fn ranked_stop(rows: Vec<Stop>, origin: f64, scan: i32, next_count: bool) -> Option<usize> {
+    let choices = || {
+        rows.iter()
+            .enumerate()
+            .filter(|(_, row)| density_distance(row.0, origin, scan).is_some())
+    };
+    let (_, best) = choices().min_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))?;
+    choices()
         .filter(|(_, row)| {
             let (station, cost, exits, considered, poles) = **row;
             let more_exits = exits.saturating_sub(best.2) >= considered.div_ceil(10).max(2);
             let fewer_poles =
                 exits >= best.2 && best.4.saturating_sub(poles) >= best.4.div_ceil(4).max(2);
             let allowance = 0.35 * (usize::from(more_exits) + usize::from(fewer_poles)) as f64;
-            let eligible = std::ptr::eq(*row, best)
-                || (station as f32 != best.0 as f32
-                    && allowance > 0.
-                    && cost <= best.1 + allowance);
-            eligible && density_distance(station, origin, scan).is_some()
+            // A directional step may move less and leave fewer poles without
+            // losing any exits. Compare total cost proportionally so a large
+            // patch need not shed a quarter of its poles in one step.
+            let cleaner_step =
+                next_count && exits >= best.2 && poles < best.4 && cost <= 1.1 * best.1;
+            std::ptr::eq(*row, best)
+                || cleaner_step
+                || (station as f32 != best.0 as f32 && allowance > 0. && cost <= best.1 + allowance)
         })
         .min_by(|(_, a), (_, b)| (a.0 - origin).abs().total_cmp(&(b.0 - origin).abs()))
         .map(|(index, _)| index)
@@ -1355,13 +1173,14 @@ pub(crate) fn density_stop(
 
 pub(crate) type Stop = (f64, f64, usize, usize, usize);
 type Interval = (f64, f64, f64);
+type IntervalKey = (Interval, Option<(f64, i32)>);
 
 /// Own the interval walk, including exact replay and invalidation of scored targets.
 /// The adapter constructs one publication and scores its finished geometry per request.
 #[pyclass]
 #[derive(Default)]
 pub(crate) struct DensityBrowser {
-    intervals: std::collections::VecDeque<(Interval, Vec<(Stop, f64)>)>,
+    intervals: std::collections::VecDeque<(IntervalKey, Vec<(Stop, f64)>)>,
     /// The fixed-border bound learned from earlier trials of this request.
     minimum: f64,
 }
@@ -1371,32 +1190,6 @@ impl DensityBrowser {
     #[new]
     fn new() -> Self {
         Self::default()
-    }
-
-    fn walk(
-        &mut self,
-        py: Python<'_>,
-        station: f64,
-        scan: i32,
-        known: Option<f64>,
-        fit: &Bound<'_, PyAny>,
-    ) -> PyResult<(Option<f64>, bool)> {
-        // A Python fit runs one target at a time, stopping once the interval is settled.
-        self.walk_owned(py, station, scan, known, &mut |targets, lo, hi, needed| {
-            let mut results: Vec<Option<PyResult<Trial>>> = Vec::new();
-            for (index, &target) in targets.iter().enumerate() {
-                let wanted = match results.first() {
-                    Some(Some(anchor)) => needed(index, anchor),
-                    _ => true,
-                };
-                results.push(wanted.then(|| {
-                    fit.call1((target, lo, hi))
-                        .and_then(|trial| trial.extract::<Trial>())
-                }));
-            }
-            results
-        })
-        .map(|(target, bounded, _)| (target, bounded))
     }
 }
 
@@ -1416,54 +1209,125 @@ impl DensityBrowser {
     /// Walk the density intervals from `station` and return the target of the chosen stop,
     /// or whether the walk reached a station already known. The last flag marks
     /// a result retained when another target in its interval timed out.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn walk_owned(
         &mut self,
         py: Python<'_>,
         station: f64,
         scan: i32,
         known: Option<f64>,
+        movable_interfaces: bool,
+        adjacent: Option<f64>,
+        carried: &std::cell::Cell<Option<(Stop, f64)>>,
         trial: &mut Trials<'_>,
     ) -> PyResult<(Option<f64>, bool, bool)> {
         let bounded = |f| known.is_some_and(|k| density_distance(k, f, scan).is_none());
-        let choose =
-            |rows: &[(Stop, f64)]| density_stop(rows.iter().map(|r| r.0).collect(), station, scan);
+        let choose = |rows: &[(Stop, f64)]| {
+            ranked_stop(
+                rows.iter().map(|r| r.0).collect(),
+                station,
+                scan,
+                adjacent.is_some(),
+            )
+        };
         for interval @ (lo, anchor, hi) in density_neighborhoods(station, scan)? {
             py.check_signals()?;
             if scan < 0 && hi <= self.minimum {
                 break;
             }
-            if let Some(pos) = self.intervals.iter().position(|(key, _)| *key == interval) {
-                let rows = &self.intervals[pos].1;
-                let Some(index) = choose(rows) else {
-                    continue;
-                };
-                let (old, target) = rows[index];
-                if bounded(old.0) {
-                    return Ok((None, true, false));
+            let record = |stage, target, result: Option<(Option<Stop>, bool)>| {
+                let mut terms = vec![
+                    ("target", target),
+                    ("origin", station),
+                    ("scan", scan as f64),
+                    ("lower", lo),
+                    ("upper", hi),
+                ];
+                if let Some((row, complete)) = result {
+                    terms.push(("complete", f64::from(complete)));
+                    if let Some((density, cost, exits, considered, poles)) = row {
+                        terms.extend([
+                            ("density", density),
+                            ("cost", cost),
+                            ("exits", exits as f64),
+                            ("considered", considered as f64),
+                            ("poles", poles as f64),
+                        ]);
+                    }
                 }
-                let (row, complete, min) = trial(&[target], lo, hi, &|_, _| false)
-                    .pop()
-                    .flatten()
-                    .expect("the first target is always run")?;
-                self.minimum = self.minimum.max(min);
-                if complete && row == Some(old) {
-                    return Ok((Some(target), false, false));
+                crate::candidate_audit::current().decision(stage, terms);
+            };
+            let chosen_stop = |target, winner: Stop| {
+                crate::candidate_audit::current().decision(
+                    "chosen stop",
+                    vec![
+                        ("target", target),
+                        ("density", winner.0),
+                        ("cost", winner.1),
+                    ],
+                )
+            };
+            let wide = hi / lo > 1.12;
+            let directional = lo < station && station < hi;
+            let directional_probe = !wide && directional;
+            // Compare a mixed-material fill's directional probe with the ordinary
+            // interval offers, even when the latter reproduce the current stop.
+            let compare_material_probes = !wide && movable_interfaces;
+            // A probe can land ahead of its target interval. Its finished geometry
+            // stays in the adapter until its achieved count can compete here.
+            let in_range = || carried.get().filter(|(row, _)| lo <= row.0 && row.0 < hi);
+            // The material join uses the walk origin even outside its first interval.
+            let cache_key = (
+                interval,
+                (directional || movable_interfaces).then_some((station, scan)),
+            );
+            if in_range().is_none()
+                && let Some(pos) = self.intervals.iter().position(|(key, _)| *key == cache_key)
+            {
+                let rows = &self.intervals[pos].1;
+                if let Some(index) = choose(rows) {
+                    let (old, target) = rows[index];
+                    if bounded(old.0) {
+                        return Ok((None, true, false));
+                    }
+                    let (row, complete, min) = trial(&[target], lo, hi, &|_, _| false)
+                        .pop()
+                        .flatten()
+                        .expect("the first target is always run")
+                        .inspect_err(|error| {
+                            if error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) {
+                                record("probe timeout", target, None);
+                            }
+                        })?;
+                    record("cached probe", target, Some((row, complete)));
+                    self.minimum = self.minimum.max(min);
+                    if complete && row == Some(old) {
+                        chosen_stop(target, old);
+                        return Ok((Some(target), false, false));
+                    }
+                } else if adjacent.is_none() {
+                    continue;
                 }
                 self.intervals.remove(pos);
             }
             // A wide interval compares the anchor with a second target; in a narrow one the
-            // second is needed only when the anchor does not fit. In the station's own
-            // interval, an anchor that ends unfinished without a fit is replaced by a target
-            // on the requested side of the station. Every target the anchor's outcome may
-            // need runs together with it.
-            let wide = hi / lo > 1.12;
+            // second is needed only when the anchor cannot move in the requested direction.
+            // Inside the current interval, probe on the requested side of the station.
+            // Every target the anchor's outcome may need runs together with it.
+            // The anchor may round back to the current count. Probe the
+            // requested side of the interval so Denser can still advance.
             let second = if wide {
-                (lo * anchor).sqrt()
+                ((if directional && scan > 0 && station >= (lo * anchor).sqrt() {
+                    hi
+                } else {
+                    lo
+                }) * anchor)
+                    .sqrt()
             } else {
                 lo * (anchor / lo).sqrt().sqrt()
             };
             let mut targets = vec![anchor, second];
-            if lo < station && station < hi {
+            if directional {
                 let edge = if scan < 0 {
                     lo
                 } else if station < anchor {
@@ -1473,17 +1337,45 @@ impl DensityBrowser {
                 };
                 targets.push((station * edge).sqrt());
             }
-            let directional = targets.len() == 3;
+            let ordinary = targets.len();
+            if movable_interfaces && hi / lo < 1.12 {
+                // Changing a material interface can make the realized count
+                // lag behind the requested count. Keep the interval fixed.
+                targets.extend([hi, hi * 1.04, hi * 1.08, hi * 1.12, hi * 1.16]);
+            }
+            let adjacent = adjacent.filter(|&target| lo <= target && target < hi);
+            if let Some(target) = adjacent {
+                targets.retain(|&other| other != target);
+                targets.insert(0, target);
+            }
+            let fits = |row: &Stop| density_distance(row.0, station, scan).is_some();
             let unfinished = |anchor: &PyResult<Trial>| match anchor {
                 Ok((row, done, _)) => row.is_none() && !done,
                 Err(error) => error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py),
             };
+            // An exact fit at the adjacent count is not special: every target competes
+            // and the ranking keeps the best close-enough stop.
             let needed = |index: usize, anchor: &PyResult<Trial>| {
+                if scan < 0 && matches!(anchor,Ok((_,_,floor)) if *floor as f32>=station as f32) {
+                    return false;
+                }
+                if adjacent.is_some() || compare_material_probes {
+                    return true;
+                }
+                if directional_probe && index < ordinary && index > 0 {
+                    return index == 2 && !matches!(anchor, Ok((Some(row), ..)) if fits(row));
+                }
                 if index == 1 {
-                    matches!(anchor, Ok((row, ..)) if wide || row.is_none())
-                        && !(directional && unfinished(anchor))
+                    if unfinished(anchor) {
+                        !directional
+                    } else {
+                        matches!(anchor, Ok((row, ..)) if wide || row.is_none())
+                    }
+                } else if index < ordinary {
+                    // A completed anchor can still round back to the current station.
+                    !matches!(anchor, Ok((Some(row), ..)) if fits(row))
                 } else {
-                    unfinished(anchor)
+                    matches!(anchor, Ok((None, ..)))
                 }
             };
             let mut rows = Vec::new();
@@ -1493,6 +1385,7 @@ impl DensityBrowser {
             let results = trial(&targets, lo, hi, &needed);
             for (target, result) in targets.into_iter().zip(results) {
                 let Some(result) = result else {
+                    record("probe skipped", target, None);
                     continue;
                 };
                 let (row, done, min) = match result {
@@ -1501,20 +1394,34 @@ impl DensityBrowser {
                     // fit still stands.
                     Err(error) if error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) => {
                         complete = false;
+                        record("probe timeout", target, None);
                         expired.get_or_insert(error);
                         continue;
                     }
                     Err(error) => return Err(error),
                 };
+                if std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some() {
+                    eprintln!(
+                        "density browser trial station={station} scan={scan} interval={interval:?} target={target} row={row:?} done={done}"
+                    );
+                }
+                record("probe", target, Some((row, done)));
                 self.minimum = self.minimum.max(min);
                 // An unfinished interval is never cached.
                 complete &= done;
                 if let Some(score) = row {
+                    if directional_probe && !compare_material_probes && !fits(&score) {
+                        continue;
+                    }
                     rows.push((score, target));
-                    if !wide {
+                    if !wide && !compare_material_probes && (adjacent.is_none() || fits(&score)) {
                         break;
                     }
                 }
+            }
+            if let Some(offer) = in_range() {
+                rows.push(offer);
+                complete = false;
             }
             if let Some(error) = expired {
                 if choose(&rows).is_none() {
@@ -1528,11 +1435,12 @@ impl DensityBrowser {
                 if self.intervals.len() == 128 {
                     self.intervals.pop_front();
                 }
-                self.intervals.push_back((interval, rows));
+                self.intervals.push_back((cache_key, rows));
             }
             let Some((winner, target)) = chosen else {
                 continue;
             };
+            chosen_stop(target, winner);
             return Ok(if bounded(winner.0) {
                 (None, true, timed_out)
             } else {
@@ -1541,4 +1449,27 @@ impl DensityBrowser {
         }
         Ok((None, false, false))
     }
+}
+
+#[test]
+fn direction_precedes_quality() {
+    let best = (0.75, 3., 75, 100, 20);
+    let costly = (0.77, 12., 0, 100, 40);
+    assert_eq!(ranked_stop(vec![best, costly], 0.75, 1, false), Some(1));
+    assert_eq!(ranked_stop(vec![best, costly], 0.76, 1, false), Some(1));
+    assert_eq!(
+        ranked_stop(vec![best, (0.73, 12., 0, 100, 40)], 0.75, -1, false),
+        Some(1)
+    );
+    assert_eq!(ranked_stop(vec![best, costly], 0.77, 1, false), None);
+}
+
+#[test]
+fn a_directional_step_accepts_a_slightly_costlier_nearer_stop() {
+    let near = (1.18, 15.4, 0, 57, 1257);
+    let far = (1.21, 14.7, 0, 57, 1317);
+    assert_eq!(ranked_stop(vec![far, near], 1.17, 1, true), Some(1));
+    assert_eq!(ranked_stop(vec![far, near], 1.17, 1, false), Some(0));
+    let costly = (1.18, 17., 0, 57, 1257);
+    assert_eq!(ranked_stop(vec![far, costly], 1.17, 1, true), Some(0));
 }

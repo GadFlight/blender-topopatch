@@ -129,31 +129,32 @@ class Shape:
 
 
 def layout_rank(corners: Shape, flow: FlowScore) -> tuple[float, ...]:
-    """Balance area-wide distortion, worst cells and flow continuity without absolute priorities.
-
-    Log condition numbers compare proportional changes. Mean shape carries four times the
-    weight of the worst cell, so one corner cannot preserve an entire field of slivers.
-    Shape has twice the weight of bounded flow loss: a substantial connectivity gain
-    can justify modest distortion, but clean exits must not buy severe shear.
-    Each incoming path contributes a bounded turning loss, with termination costing one.
-    Truncating a flow cannot lower that path's loss. The mean plus quarter worst path
-    loss competes with cell shape; raw winding/bend metrics remain diagnostic tie-breakers.
-    Outside loop closure is not scored. These are preferences, not validity.
-    """
-    cost = (2*log(max(1., corners.mean)) + .5*log(max(1., corners.worst))
-            + flow.path_cost)
+    """Use the full physical assessment when the candidate geometry is available."""
+    cost = flow.cost() if flow.cells is not None else (
+        2*log(max(1., corners.mean))+.5*log(max(1., corners.worst))+flow.path_cost)
     return (cost, corners.mean, corners.worst, flow.terminated, flow.mean_winding,
             flow.worst_winding, flow.worst_bend, flow.poles)
 
 
 def shape(patch: Patch) -> Shape:
     """Area-weighted corner condition: one for a square, large for slivers or shear."""
-    points = patch.points
     weighted = area_sum = 0.0
     worst = 1.0
     sine = 1.0
+    for condition,area,minimum in cell_shapes(patch):
+        sine = min(sine,minimum)
+        weighted += area*condition
+        area_sum += area
+        worst = max(worst, condition)
+    return Shape(weighted/area_sum if area_sum > 0 else worst, worst, sine)
+
+
+def cell_shapes(patch: Patch) -> Iterator[tuple[float,float,float]]:
+    """Yield each face's worst corner condition, area weight and minimum sine."""
+    points = patch.points
     for face in patch.faces:
-        conditions: list[float] = []
+        sine = 1.
+        condition = 1.
         area = 0.0
         size = len(face)
         corners = [points[v] for v in face]
@@ -167,13 +168,9 @@ def shape(patch: Patch) -> Shape:
             uv = sum((ux*vx, uy*vy, uz*vz))
             cross = sqrt(max(0.0, uu*vv-uv*uv))
             squared = uu+vv
-            conditions.append(max(1., squared/max(squared*1e-15, 2*cross))
-                              if squared > 0 else 1e15)
+            condition = max(condition, squared/max(squared*1e-15, 2*cross)
+                            if squared > 0 else 1e15)
             product = sqrt(uu*vv)
             sine = min(sine, cross/product if product > 0 else 0.)
             area += cross/size
-        condition = max(conditions)
-        weighted += area*condition
-        area_sum += area
-        worst = max(worst, condition)
-    return Shape(weighted/area_sum if area_sum > 0 else worst, worst, sine)
+        yield condition,area,sine

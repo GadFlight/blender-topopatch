@@ -32,8 +32,6 @@ fn later_inset_timeout_preserves_completed_earlier_fit() {
         vec![],
         0.001,
         None,
-        0.,
-        None,
         4,
         1.,
         0,

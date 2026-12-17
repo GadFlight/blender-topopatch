@@ -180,6 +180,7 @@ impl Floods {
         Ok(None)
     }
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn enclosed(
     ctx: &RegionContext,
     edge: usize,
@@ -187,6 +188,7 @@ pub(super) fn enclosed(
     holes: bool,
     hidden: bool,
     raise_rejection: bool,
+    expand: bool,
     budget: &Budget,
 ) -> Result<Option<Enclosure>, Problem> {
     let mut rejection = None;
@@ -196,7 +198,15 @@ pub(super) fn enclosed(
             return Ok(Some((faces, boundary)));
         }
         if holes {
-            match boundary::resolve(ctx, &mut faces, true, true, hidden, Some(barriers), budget) {
+            match boundary::resolve(
+                ctx,
+                &mut faces,
+                true,
+                expand,
+                hidden,
+                Some(barriers),
+                budget,
+            ) {
                 Ok(ring) => {
                     let boundary = ctx.ring_edges(&ring, &ctx.facts(&faces, budget)?.edges);
                     if boundary.is_subset(barriers) {
@@ -252,7 +262,6 @@ pub(super) fn edge_components(
 pub(super) fn open_rim(
     ctx: &RegionContext,
     edges: &BTreeSet<usize>,
-    require_missing: bool,
     budget: &Budget,
 ) -> Result<Option<Region>, Problem> {
     if edges.iter().any(|&e| {
@@ -306,24 +315,15 @@ pub(super) fn open_rim(
     };
     let first = lookup[&crate::vector::edge(ring[0], ring[1])];
     if edges.iter().all(|&e| ctx.linked(e).len() == 1) {
-        let (mut negative, mut positive) = (0usize, 0usize);
-        for i in 0..ring.len() {
-            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-            let f = ctx.linked(lookup[&crate::vector::edge(a, b)])[0] as usize;
-            let value = vote(a, b, f);
-            negative += usize::from(value < 0.);
-            positive += usize::from(value > 0.);
+        // The missing side is determined by mesh winding even on a folded rim.
+        let outside = edges
+            .iter()
+            .flat_map(|&e| ctx.linked(e).iter().map(|&f| f as usize))
+            .collect();
+        if ctx.winds_with(&ring, &outside, first) {
+            ring[1..].reverse();
         }
-        if negative > positive {
-            let outside = edges
-                .iter()
-                .flat_map(|&e| ctx.linked(e).iter().map(|&f| f as usize))
-                .collect();
-            if ctx.winds_with(&ring, &outside, first) {
-                ring[1..].reverse();
-            }
-            return Ok(Some((ring, BTreeSet::new())));
-        }
+        return Ok(Some((ring, BTreeSet::new())));
     }
     let (mut inside, mut outside) = (BTreeSet::new(), BTreeSet::new());
     let mut missing = false;
@@ -349,7 +349,7 @@ pub(super) fn open_rim(
         inside.extend(inward);
         outside.extend(outward);
     }
-    if require_missing && !missing {
+    if !missing {
         return Ok(None);
     }
     let mut reaches_outside = !inside.is_disjoint(&outside);
@@ -366,17 +366,22 @@ pub(super) fn open_rim(
                 .iter()
                 .any(|&e| ctx.flags.hidden_edges[e as usize] != 0)
         {
-            return Err(Problem::message(
-                "Following the selected rim reaches hidden geometry. Topopatch will not change faces you cannot see. Reveal them with Alt+H if they should be repaired too.",
+            return Err(Problem::vertices(
+                "Following the selected border reached hidden geometry. Show Problem Vertices marks the affected face corners. Reveal the faces with Alt+H if you want to include them.",
+                ctx.corners(f).iter().map(|&v| v as usize),
             ));
         }
-        if ctx
+        let junctions: BTreeSet<_> = ctx
             .face_edges(f)
             .iter()
-            .any(|&e| ctx.linked(e as usize).len() > 2)
-        {
-            return Err(Problem::message(
-                "More than two faces meet along an edge in the area being followed. Topopatch cannot safely decide which attached surface belongs to the selected repair without a complete enclosing border.",
+            .map(|&e| e as usize)
+            .filter(|&e| ctx.linked(e).len() > 2)
+            .flat_map(|e| ctx.ends(e))
+            .collect();
+        if !junctions.is_empty() {
+            return Err(Problem::vertices(
+                "More than two faces meet at an edge beyond the selected border. Show Problem Vertices marks the edge ends. Select the faces you want to replace.",
+                junctions,
             ));
         }
         for &e in ctx.face_edges(f) {
@@ -391,7 +396,7 @@ pub(super) fn open_rim(
         }
         if reaches_outside {
             return Err(Problem::message(
-                "The selected rim does not separate the patch from the outside surface. Select a closed border around the repair.",
+                "Following the selected border reached faces on both sides. Select the faces you want to replace.",
             ));
         }
     }
@@ -405,6 +410,7 @@ pub(super) fn selected(
     ctx: &RegionContext,
     holes: bool,
     hidden: bool,
+    expand: bool,
     budget: &Budget,
 ) -> Result<Resolved, Problem> {
     ctx.prepare(budget)?;
@@ -436,7 +442,7 @@ pub(super) fn selected(
             let facts = ctx.facts(&faces, budget)?;
             if let Some(&edge) = component.difference(&facts.edges).next()
                 && let Some((extra, _)) =
-                    enclosed(ctx, edge, &component, holes, hidden, false, budget)?
+                    enclosed(ctx, edge, &component, holes, hidden, false, expand, budget)?
             {
                 faces.extend(extra);
             }
@@ -445,7 +451,7 @@ pub(super) fn selected(
             if !hidden {
                 ctx.require_visible(component.iter().flat_map(|&e| ctx.ends(e)), budget)?;
             }
-            if holes && let Some(region) = open_rim(ctx, &component, true, budget)? {
+            if holes && let Some(region) = open_rim(ctx, &component, budget)? {
                 regions.push(region);
                 continue;
             }
@@ -456,6 +462,7 @@ pub(super) fn selected(
                 holes,
                 hidden,
                 true,
+                expand,
                 budget,
             )?;
             let Some((interior, boundary)) = enclosed.filter(|(_, b)| *b == component) else {
@@ -471,7 +478,7 @@ pub(super) fn selected(
                 ctx,
                 &mut component_faces,
                 holes,
-                true,
+                expand,
                 hidden,
                 Some(&component),
                 budget,
@@ -481,7 +488,7 @@ pub(super) fn selected(
     }
     if regions.is_empty() {
         return Err(Problem::message(
-            "Select a filled patch or a closed boundary around existing faces.",
+            "Select the faces to use or select the edges of a closed border.",
         ));
     }
     let mut merged: Vec<Region> = Vec::new();
@@ -502,7 +509,7 @@ pub(super) fn selected(
                 }
             }
             merged = kept;
-            ring = boundary::resolve(ctx, &mut faces, true, true, false, None, budget)?;
+            ring = boundary::resolve(ctx, &mut faces, true, expand, hidden, None, budget)?;
             overlapping = merged.iter().any(|(_, f)| !f.is_disjoint(&faces));
         }
         merged.push((ring, faces));

@@ -2,9 +2,12 @@
 use super::*;
 use std::collections::BTreeMap;
 
-type Edge = ([u32; 3], [u32; 3]);
+type RowMesh = (Vec<Point>, Vec<Vec<usize>>);
+
+type Edge = (usize, usize);
 
 struct SectionTriangle {
+    ids: [usize; 3],
     points: [Point; 3],
     heights: [f64; 3],
     low: f64,
@@ -14,6 +17,7 @@ struct SectionTriangle {
 fn section(tris: &[SectionTriangle], level: f64) -> Option<Vec<Point>> {
     let mut links = HashMap::<Edge, Vec<Edge>>::new();
     let mut coords = HashMap::new();
+    let mut first = None;
     for tri in tris.iter().filter(|t| t.low < level && t.high >= level) {
         let mut ends = Vec::with_capacity(2);
         for i in 0..3 {
@@ -25,7 +29,11 @@ fn section(tris: &[SectionTriangle], level: f64) -> Option<Vec<Point>> {
             let p = tri.points[i];
             let q = tri.points[j];
             let [u, v] = [p, q].map(|s| s.map(f32::to_bits));
-            let key = if u < v { (u, v) } else { (v, u) };
+            // Coordinates order the walk. Only shared mesh edges connect it.
+            let (a_id, b_id) = (tri.ids[i], tri.ids[j]);
+            let key = (a_id.min(b_id), a_id.max(b_id));
+            let rank = (u.min(v), u.max(v), key);
+            first = Some(first.map_or(rank, |old| std::cmp::min(old, rank)));
             coords
                 .entry(key)
                 .or_insert_with(|| mix(p, q, (level - a) / (b - a)));
@@ -35,7 +43,7 @@ fn section(tris: &[SectionTriangle], level: f64) -> Option<Vec<Point>> {
         links.entry(a).or_default().push(b);
         links.entry(b).or_default().push(a);
     }
-    let start = *links.keys().min()?;
+    let start = first?.2;
     let mut current = start;
     let mut previous = None;
     let mut path = Vec::new();
@@ -66,6 +74,8 @@ fn stations(
     path: &[Point],
     fractions: &[f64],
     previous: &[Point],
+    mirror_axis: Option<usize>,
+    axes: &[usize],
     budget: &Budget,
 ) -> Result<Option<Vec<Point>>, Error> {
     let mut arc = vec![0.];
@@ -89,6 +99,59 @@ fn stations(
         )
     };
     let n = fractions.len();
+    if let [axis] = axes {
+        let axis = *axis;
+        let seam: Vec<_> = previous
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                (f64::from(p[axis]).abs() <= crate::reflection::MIRROR_DISTANCE).then_some(i)
+            })
+            .collect();
+        let crossings: Vec<_> = (0..path.len())
+            .filter_map(|i| {
+                let a = f64::from(path[i][axis]);
+                let b = f64::from(path[(i + 1) % path.len()][axis]);
+                ((a < 0.) != (b < 0.))
+                    .then(|| (arc[i] + (arc[i + 1] - arc[i]) * a / (a - b)) / total)
+            })
+            .collect();
+        if let ([first, second], [a, b]) = (seam.as_slice(), crossings.as_slice()) {
+            let mut best = None;
+            for (start, end) in [(*a, *b), (*b, *a)] {
+                for sign in [1., -1.] {
+                    let first_arc = ((end - start) * sign).rem_euclid(1.);
+                    let split = fractions[*second] - fractions[*first];
+                    let mut row: Vec<_> = fractions
+                        .iter()
+                        .map(|s| {
+                            let t = (s - fractions[*first]).rem_euclid(1.);
+                            let offset = if t <= split {
+                                t / split * first_arc
+                            } else {
+                                first_arc + (t - split) / (1. - split) * (1. - first_arc)
+                            };
+                            at(start + sign * offset)
+                        })
+                        .collect();
+                    row[*first][axis] = 0.;
+                    row[*second][axis] = 0.;
+                    let cost: f64 = row
+                        .iter()
+                        .zip(previous)
+                        .map(|(&p, &q)| {
+                            let d = sub(p, q);
+                            f64::from(dot(d, d))
+                        })
+                        .sum();
+                    if best.as_ref().is_none_or(|(old, _)| cost < *old) {
+                        best = Some((cost, row));
+                    }
+                }
+            }
+            return Ok(best.map(|(_, row)| row));
+        }
+    }
     // The squared station distances are nonnegative. Start at the closest
     // anchor and abandon a phase as soon as it cannot beat the best total.
     let mut phases = (0..n)
@@ -98,6 +161,9 @@ fn stations(
         })
         .collect::<Vec<_>>();
     phases.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    if mirror_axis.is_some() {
+        return Ok(None);
+    }
     let cost = |offset: f64, sign: f64, limit: f64| {
         let mut total = 0.;
         for (&s, &p) in fractions.iter().zip(previous) {
@@ -148,19 +214,194 @@ fn stations(
     ))
 }
 
+/// Fill a sweep whose width changes along its length. Each measured contour
+/// owns its own stations and the two neighboring contours are stitched in 3D.
+fn variable_rows(
+    rim: &[Point],
+    sections: &[SectionTriangle],
+    level: impl Fn(f64) -> f64,
+    source: &RowSource,
+    target: f64,
+    rows: usize,
+    budget: &Budget,
+) -> Result<Option<RowMesh>, Error> {
+    let width = (source.area / target).sqrt();
+    let mut points = rim.to_vec();
+    let mut faces = Vec::new();
+    let mut outer = (0..rim.len()).collect::<Vec<_>>();
+    for k in 1..=rows {
+        budget.check()?;
+        let Some(path) = section(sections, level(k as f64 / (rows + 1) as f64)) else {
+            return Ok(None);
+        };
+        let size = ((perimeter(&path) / width / 2.).round() as usize * 2).clamp(
+            outer.len().div_ceil(3).next_multiple_of(2).max(4),
+            outer.len() * 2,
+        );
+        let fractions: Vec<_> = (0..size).map(|i| i as f64 / size as f64).collect();
+        let previous: Vec<_> = outer.iter().map(|&i| points[i]).collect();
+        let mut arc = vec![0.];
+        for i in 0..previous.len() {
+            arc.push(arc[i] + length(previous[i], previous[(i + 1) % previous.len()]));
+        }
+        let anchors: Vec<_> = fractions
+            .iter()
+            .map(|&t| {
+                let d = t * arc[previous.len()];
+                let i = arc
+                    .partition_point(|&s| s <= d)
+                    .saturating_sub(1)
+                    .min(previous.len() - 1);
+                mix(
+                    previous[i],
+                    previous[(i + 1) % previous.len()],
+                    (d - arc[i]) / (arc[i + 1] - arc[i]).max(f64::MIN_POSITIVE),
+                )
+            })
+            .collect();
+        let Some(row) = stations(&path, &fractions, &anchors, None, &[], budget)? else {
+            return Ok(None);
+        };
+        let left = previous
+            .iter()
+            .map(|p| p.map(f64::from))
+            .collect::<Vec<_>>();
+        let right = row
+            .iter()
+            .rev()
+            .map(|p| p.map(f64::from))
+            .collect::<Vec<_>>();
+        let Some(strip) = crate::material_contours::bridge_contours(&left, &right, budget)? else {
+            return Ok(None);
+        };
+        let start = points.len();
+        points.extend(row);
+        faces.extend(strip.into_iter().map(|f| {
+            f.into_iter()
+                .map(|i| {
+                    if i < outer.len() {
+                        outer[i]
+                    } else {
+                        start + size - 1 - (i - outer.len())
+                    }
+                })
+                .collect::<Vec<_>>()
+        }));
+        if faces.len() >= 65536 {
+            return Ok(None);
+        }
+        outer = (start..start + size).collect();
+    }
+    let before_cap = points.len();
+    let (_, width, _) = inset::corners(&outer.iter().map(|&i| points[i]).collect::<Vec<_>>());
+    cap(&outer, width, &mut points, &mut faces, None, |_, _| {
+        budget.check()
+    })?;
+    for p in &mut points[before_cap..] {
+        *p = source.guide.nearest(*p, budget)?.0;
+    }
+    Ok(Some((points, faces)))
+}
+
+/// Separate isolated contacts by moving only nearby generated vertices. Choose
+/// the smallest valid displacement and keep the selected rim pinned.
+fn separate_rows(
+    points: &[Point],
+    faces: &[Vec<usize>],
+    boundary: usize,
+    width: f64,
+    budget: &Budget,
+) -> Result<Option<Vec<Point>>, Error> {
+    use crate::vector::{add, scale};
+    let contacts = |coords: &[Point]| {
+        let mut pairs = BTreeSet::new();
+        crate::band_intersection::visit(
+            coords,
+            faces,
+            budget,
+            |_, _| true,
+            |a, b| {
+                pairs.insert((a.min(b), a.max(b)));
+                pairs.len() <= 8
+            },
+        )?;
+        Ok::<_, Error>(pairs)
+    };
+    let mut coords = points.to_vec();
+    let mut pairs = contacts(&coords)?;
+    if pairs.is_empty() || pairs.len() > 8 {
+        return Ok(None);
+    }
+    while let Some(&(a, b)) = pairs.first() {
+        let mut best = None;
+        for (moving, fixed) in [(a, b), (b, a)] {
+            let wall = &faces[fixed];
+            let origin = crate::vector::mean(wall.iter().map(|&v| coords[v]));
+            let normal = crate::vector::mathutils_normalized(
+                crate::physical_relax::normal(&coords, wall).map(|x| x as f32),
+            );
+            for direction in [-1., 1.] {
+                let support = wall
+                    .iter()
+                    .map(|&v| direction * f64::from(dot(sub(coords[v], origin), normal)))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let mut trial = coords.clone();
+                let mut cost = 0.;
+                let mut possible = true;
+                for &v in &faces[moving] {
+                    let signed = direction * f64::from(dot(sub(coords[v], origin), normal));
+                    let step = (support + width * 0.005 - signed).max(0.);
+                    if step == 0. {
+                        continue;
+                    }
+                    if v < boundary || step > width * 0.35 {
+                        possible = false;
+                        break;
+                    }
+                    trial[v] = add(trial[v], scale(normal, direction * step));
+                    cost += step * step;
+                }
+                if !possible
+                    || cost == 0.
+                    || best.as_ref().is_some_and(|(old, _, _)| cost >= *old)
+                    || faces
+                        .iter()
+                        .any(|f| !crate::face_checks::valid_indexed(&trial, f))
+                {
+                    continue;
+                }
+                let remaining = contacts(&trial)?;
+                if remaining.len() < pairs.len() {
+                    best = Some((cost, trial, remaining));
+                }
+            }
+        }
+        let Some((_, trial, remaining)) = best else {
+            return Ok(None);
+        };
+        coords = trial;
+        pairs = remaining;
+    }
+    Ok(Some(coords))
+}
+
+/// Relative surface distance within which candidate tips tie (`TIP_TIE` in Python).
+const TIP_TIE: f64 = 1e-6;
+
 /// A harmonic coordinate between the rim and distal tip has no interior extrema.
 fn harmonic(
     source: &RowSource,
-    rim: &[Point],
+    rim: &[usize],
+    pole_axes: &[usize],
     budget: &Budget,
-) -> Result<HashMap<[u32; 3], f64>, Error> {
+) -> Result<HashMap<usize, f64>, Error> {
     let mut ids = HashMap::new();
     let mut pts = Vec::new();
     let mut weights = std::collections::BTreeMap::new();
-    for &tri in &source.triangles {
-        let vs = tri.map(|p| {
-            *ids.entry(p.map(f32::to_bits)).or_insert_with(|| {
-                pts.push(p);
+    for (&tri, &vertices) in source.triangles.iter().zip(&source.ids) {
+        let vs = [0, 1, 2].map(|j| {
+            *ids.entry(vertices[j]).or_insert_with(|| {
+                pts.push(tri[j]);
                 pts.len() - 1
             })
         });
@@ -179,7 +420,12 @@ fn harmonic(
     let mut distances = vec![f64::INFINITY; pts.len()];
     let mut queue = std::collections::BinaryHeap::new();
     for p in rim {
-        let i = ids[&p.map(f32::to_bits)];
+        let Some(&i) = ids.get(p) else {
+            return Err(Error::Solve(
+                "Missing rim station on the contour surface.",
+                0,
+            ));
+        };
         fixed[i] = true;
         distances[i] = 0.;
         queue.push(std::cmp::Reverse((0_u64, i)));
@@ -206,13 +452,27 @@ fn harmonic(
             }
         }
     }
-    let tip = (0..pts.len())
-        .filter(|&i| !fixed[i] && distances[i].is_finite())
-        .max_by(|&i, &j| {
-            distances[i]
-                .total_cmp(&distances[j])
-                .then_with(|| pts[i].map(f32::to_bits).cmp(&pts[j].map(f32::to_bits)))
+    let eligible: Vec<_> = (0..pts.len())
+        .filter(|&i| {
+            !fixed[i]
+                && distances[i].is_finite()
+                && pole_axes.iter().all(|&axis| pts[i][axis] == 0.)
         })
+        .collect();
+    // Symmetric candidates differ only by rounding in their path lengths, and the two
+    // implementations' working surfaces differ in the last float32 bits. Points within
+    // TIP_TIE of the farthest tie, and the larger coordinate bits decide, as in
+    // `batch_transverse_rows.field`.
+    let farthest = eligible
+        .iter()
+        .map(|&i| distances[i])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let tip = eligible
+        .into_iter()
+        .filter(|&i| distances[i] >= farthest * (1. - TIP_TIE))
+        // Adding zero turns -0.0 into 0.0: a mirror-plane point's signed zero depends on
+        // arithmetic history, and its sign bit would otherwise outrank every other bit.
+        .max_by_key(|&i| pts[i].map(|v| (v + 0.).to_bits()))
         .ok_or(Error::Solve(
             "Transverse rows need an interior point for the tip.",
             0,
@@ -248,40 +508,51 @@ fn harmonic(
     Ok(ids.into_iter().map(|(p, i)| (p, sol[i][0])).collect())
 }
 
-fn unique_positions(points: impl Iterator<Item = Point>, budget: &Budget) -> Result<bool, Error> {
-    let mut seen = std::collections::HashSet::new();
-    for (i, p) in points.enumerate() {
-        if i % 256 == 0 {
-            budget.check()?;
-        }
-        if !seen.insert(p.map(f32::to_bits)) {
-            return Ok(false);
-        }
+// One refused construction leaves the measured surface available for another.
+// Cancellation, expiry and invalid input still belong to the whole search.
+fn optional_fit<T>(attempt: Result<Option<T>, Error>) -> Result<Option<T>, Error> {
+    match attempt {
+        Err(Error::Solve(..)) => Ok(None),
+        other => other,
     }
-    Ok(true)
 }
 
 fn working_surface(
     source: &RowSource,
-    rim: &[Point],
+    rim: &[usize],
+    axes: &[usize],
     budget: &Budget,
 ) -> Result<Option<RowSource>, Error> {
-    let fixed: BTreeSet<_> = rim.iter().map(|p| p.map(f32::to_bits)).collect();
-    let mut neighbors = BTreeMap::<[u32; 3], BTreeSet<[u32; 3]>>::new();
-    for tri in &source.triangles {
+    let mut fixed: BTreeSet<_> = rim.iter().copied().collect();
+    let mut neighbors = BTreeMap::<usize, BTreeSet<usize>>::new();
+    let mut normals = BTreeMap::<Edge, Point>::new();
+    let mut points = BTreeMap::new();
+    for (tri, &v) in source.triangles.iter().zip(&source.ids) {
         budget.check()?;
-        let v = tri.map(|p| p.map(f32::to_bits));
+        points.extend(v.into_iter().zip(*tri));
+        let normal =
+            crate::vector::mathutils_normalized(cross(sub(tri[1], tri[0]), sub(tri[2], tri[0])));
         for i in 0..3 {
+            let a = v[i];
+            let b = v[(i + 1) % 3];
+            let edge = if a < b { (a, b) } else { (b, a) };
+            if let Some(other) = normals.insert(edge, normal)
+                && dot(normal, other) < 0.8
+            {
+                fixed.extend([a, b]);
+            }
+            if axes
+                .iter()
+                .any(|&axis| f64::from(tri[i][axis]).abs() <= crate::reflection::MIRROR_DISTANCE)
+            {
+                fixed.insert(a);
+            }
             neighbors
                 .entry(v[i])
                 .or_default()
                 .extend([v[(i + 1) % 3], v[(i + 2) % 3]]);
         }
     }
-    let mut points: BTreeMap<_, _> = neighbors
-        .keys()
-        .map(|&v| (v, v.map(f32::from_bits)))
-        .collect();
     for _ in 0..2 {
         let mut updated = points.clone();
         for (&v, adjacent) in &neighbors {
@@ -293,15 +564,13 @@ fn working_surface(
         }
         points = updated;
     }
-    if !unique_positions(points.values().copied(), budget)? {
-        return Ok(None);
-    }
-    RowSource::from_triangles(
+    RowSource::indexed(
         source
-            .triangles
+            .ids
             .iter()
-            .map(|tri| tri.map(|p| points[&p.map(f32::to_bits)]))
+            .map(|tri| tri.map(|v| points[&v]))
             .collect(),
+        source.ids.clone(),
         budget,
     )
     .map(Some)
@@ -357,12 +626,25 @@ pub(super) fn fit_coverage(
     faces: &[Vec<usize>],
     boundary: usize,
     source: &RowSource,
+    preserve_cells: bool,
     budget: &Budget,
 ) -> Result<bool, Error> {
     use crate::vector::{add, scale};
     let neighbors = adjacent_vertices(points.len(), faces);
+    let incident = preserve_cells.then(|| {
+        let mut incident = vec![Vec::new(); points.len()];
+        for (i, face) in faces.iter().enumerate() {
+            for &v in face {
+                incident[v].push(i);
+            }
+        }
+        incident
+    });
     let limit = budget.surface_tolerance * (source.area / faces.len() as f64).sqrt();
-    for _ in 0..40 {
+    let mut best_gap = f64::INFINITY;
+    let mut best = None;
+    let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
+    for iteration in 0..40 {
         budget.check()?;
         let mut ids = Vec::with_capacity(2 * faces.len());
         for f in faces {
@@ -377,8 +659,12 @@ pub(super) fn fit_coverage(
         let guide = TriangleDistance::new(triangles.clone(), budget)?;
         let mut moves = vec![([0.; 3], 0usize); points.len()];
         let mut worst = 0f64;
+        let mut pinned_gap = 0f64;
         let mut correct = |corners: &[usize], from: Point, to: Point, distance: f64| {
             worst = worst.max(distance);
+            if trace && corners.iter().all(|&v| v < boundary) {
+                pinned_gap = pinned_gap.max(distance);
+            }
             if distance > limit * 0.96 {
                 let delta = scale(sub(to, from), 1. - limit * 0.92 / distance);
                 for &i in corners.iter().filter(|&&i| i >= boundary) {
@@ -387,9 +673,46 @@ pub(super) fn fit_coverage(
                 }
             }
         };
+        // A sample nearest an edge or corner shared by several triangles corrects the one
+        // whose corners sum largest in x, then y, then z, so no spatial tree's tie order
+        // picks it.
+        let corner_sum = |t: &[usize; 3]| {
+            ids[t[0] / 3].iter().fold([0f64; 3], |sum, &v| {
+                std::array::from_fn(|k| sum[k] + f64::from(points[v][k]))
+            })
+        };
         for &sample in source.samples(budget)? {
-            let (hit, t, d) = guide.nearest(sample, budget)?;
-            correct(&ids[t[0] / 3], hit, sample, d);
+            let (hit, _, d, tied) = guide.nearest_tied(sample, budget)?;
+            let chosen = tied
+                .iter()
+                .max_by(|a, b| {
+                    let (a, b) = (corner_sum(a), corner_sum(b));
+                    a.iter()
+                        .zip(&b)
+                        .map(|(x, y)| x.total_cmp(y))
+                        .find(|order| order.is_ne())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .expect("the nearest triangle is always tied with itself");
+            let corners = ids[chosen[0] / 3];
+            if d > limit * 0.96 {
+                // An edge or corner hit only constrains the vertices supporting
+                // it. The opposite corner depends on a noisy triangle tie.
+                use crate::vector::{cross, dot};
+                let areas = corners.map(|v| sub(points[v], hit));
+                let weights = [0, 1, 2].map(|i| {
+                    let a = cross(areas[(i + 1) % 3], areas[(i + 2) % 3]);
+                    dot(a, a)
+                });
+                let threshold = weights.into_iter().fold(0f32, f32::max) * 1e-8;
+                let support: Vec<_> = (0..3)
+                    .filter(|&i| weights[i] > threshold)
+                    .map(|i| corners[i])
+                    .collect();
+                correct(&support, hit, sample, d);
+            } else {
+                correct(&corners, hit, sample, d);
+            }
         }
         for (i, &p) in points.iter().enumerate() {
             let (hit, _, d) = source.guide.nearest(p, budget)?;
@@ -400,11 +723,22 @@ pub(super) fn fit_coverage(
             let (hit, _, d) = source.guide.nearest(p, budget)?;
             correct(corners, p, hit, d);
         }
+        if trace && (iteration == 0 || iteration == 39) {
+            eprintln!(
+                "coverage fit {iteration} gap={worst:.6e} pinned={pinned_gap:.6e} target={limit:.6e}"
+            );
+        }
         if worst <= limit {
             return Ok(true);
         }
+        if worst < best_gap {
+            best_gap = worst;
+            if iteration > 0 {
+                best = Some(points.to_vec());
+            }
+        }
         if moves.iter().all(|(_, n)| *n == 0) {
-            return Ok(false);
+            break;
         }
         for (p, n) in &mut moves {
             if *n > 0 {
@@ -434,11 +768,31 @@ pub(super) fn fit_coverage(
                 moves[i] = (p, 1);
             }
         }
-        for (p, (delta, _)) in points.iter_mut().zip(moves) {
-            *p = add(*p, scale(delta, 0.2));
+        for (v, (delta, count)) in moves.into_iter().enumerate().skip(boundary) {
+            if count == 0 {
+                continue;
+            }
+            let p = points[v];
+            points[v] = add(p, scale(delta, 0.2));
+            if let Some(incident) = &incident {
+                for step in [0.1, 0.05, 0.] {
+                    if incident[v]
+                        .iter()
+                        .all(|&i| crate::face_checks::valid_indexed(points, &faces[i]))
+                    {
+                        break;
+                    }
+                    points[v] = add(p, scale(delta, step));
+                }
+            }
         }
     }
-    Ok(false)
+    if let Some(best) = best {
+        points.copy_from_slice(&best);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -451,16 +805,143 @@ pub(super) fn build(
     spacing: usize,
     relax: bool,
     inset_request: Option<(bool, Option<usize>)>,
+    reflected_only: bool,
     budget: &Budget,
 ) -> Result<Option<(Expanded, Vec<i32>, usize)>, Error> {
-    // Section edges use endpoint coordinates as keys. Distinct mesh vertices
-    // at the same position would join unrelated paths through a touching fold.
-    if !unique_positions(disk.vertices.iter().map(|&v| disk.source.point(v)), budget)? {
-        return Ok(None);
-    }
     let physical = RowSource::shared(disk, budget)?;
     let rim: Vec<_> = disk.ring.iter().map(|&v| disk.source.point(v)).collect();
-    let folded = crate::circle_relax::border_plane(&rim).is_some_and(|(_, normal)| {
+    let mut mirrors = Vec::new();
+    for &mask in masks.iter().filter(|m| m.count_ones() == 1) {
+        if let Some(pairs) = reflected_disk::correspondence(disk, mask, budget)? {
+            mirrors.push((mask.trailing_zeros() as usize, pairs));
+        }
+    }
+    if let Some((axis, correspondence)) = mirrors.first()
+        && masks
+            .iter()
+            .all(|m| m & !mirrors.iter().fold(0u8, |bits, (k, _)| bits | (1 << k)) == 0)
+    {
+        if let Some(result) = optional_fit(meridians::build(
+            disk,
+            &physical,
+            &rim,
+            &correspondence.rim,
+            *axis,
+            &mirrors[1..],
+            slot,
+            masks,
+            axes,
+            factor,
+            spacing,
+            relax,
+            inset_request,
+            budget,
+        ))? {
+            return Ok(Some(result));
+        }
+        let reflected = || {
+            let axis = *axis;
+            if let Some((mut surface, mut border)) =
+                reflected_disk::symmetric_surface(&physical, &rim, correspondence, axis, budget)?
+            {
+                for (k, pairs) in &mirrors[1..] {
+                    let Some(next) =
+                        reflected_disk::symmetric_surface(&surface, &border, pairs, *k, budget)?
+                    else {
+                        return Ok(None);
+                    };
+                    (surface, border) = next;
+                }
+                let result = plan(
+                    &surface,
+                    &border,
+                    &disk.ring,
+                    disk.faces.len() as f64,
+                    slot,
+                    masks,
+                    &[axis],
+                    factor,
+                    spacing,
+                    relax,
+                    inset_request,
+                    Some(axis),
+                    &mirrors,
+                    Some(disk),
+                    budget,
+                )?;
+                if let Some((layout, labels, rows)) = result {
+                    let mut points = layout.input.1.clone();
+                    points[..rim.len()].copy_from_slice(&rim);
+                    let (layout, labels) = verified(
+                        rim.len(),
+                        points,
+                        layout.input.2.clone(),
+                        labels,
+                        masks,
+                        axes,
+                        false,
+                        &[],
+                        physical.area,
+                        &physical,
+                        budget,
+                    )?;
+                    return Ok(Some((layout, labels, rows)));
+                }
+            }
+            Ok(None)
+        };
+        if let Some(result) = optional_fit(reflected())? {
+            return Ok(Some(result));
+        }
+    }
+    if reflected_only {
+        return Ok(None);
+    }
+    plan(
+        &physical,
+        &rim,
+        &disk.ring,
+        disk.faces.len() as f64,
+        slot,
+        masks,
+        axes,
+        factor,
+        spacing,
+        relax,
+        inset_request,
+        None,
+        &[],
+        Some(disk),
+        budget,
+    )
+}
+
+#[path = "meridian_rows.rs"]
+mod meridians;
+pub(super) use meridians::profile;
+
+#[path = "reflected_disk.rs"]
+mod reflected_disk;
+
+#[allow(clippy::too_many_arguments)]
+fn plan(
+    physical: &RowSource,
+    rim: &[Point],
+    rim_ids: &[usize],
+    source_count: f64,
+    slot: i32,
+    masks: &[u8],
+    axes: &[usize],
+    factor: Option<f64>,
+    spacing: usize,
+    relax: bool,
+    inset_request: Option<(bool, Option<usize>)>,
+    mirror_axis: Option<usize>,
+    mirrors: &[(usize, reflected_disk::Correspondence)],
+    exterior: Option<&DiskInput>,
+    budget: &Budget,
+) -> Result<Option<(Expanded, Vec<i32>, usize)>, Error> {
+    let folded = crate::circle_relax::border_plane(rim).is_some_and(|(_, normal)| {
         let mut forward = false;
         let mut backward = false;
         physical.triangles.iter().any(|&[a, b, c]| {
@@ -473,13 +954,14 @@ pub(super) fn build(
         })
     });
     let run = |source: &RowSource,
-               transfer: bool|
+               transfer: bool,
+               budget: &Budget|
      -> Result<Option<(Expanded, Vec<i32>, usize)>, Error> {
         let n = rim.len();
-        let circ = perimeter(&rim);
+        let circ = perimeter(rim);
         let target = factor.map_or_else(
             || physical.area / (spacing as f64 * circ / n as f64).powi(2),
-            |f| f * disk.faces.len() as f64,
+            |f| f * source_count,
         );
         let boundary = n;
         let ideal = circ / (source.area / target).sqrt();
@@ -487,7 +969,10 @@ pub(super) fn build(
         // A transition connects at most three outer edges to each inner edge.
         let reduced =
             ((ideal / 8.).round() as usize * 8).clamp(n.div_ceil(3).next_multiple_of(8).min(n), n);
-        let n = if inset_request.is_none() && target < (n / 4 * (n / 2 - n / 4) + 4 * n) as f64 {
+        let n = if mirror_axis.is_none()
+            && inset_request.is_none()
+            && target < (n / 4 * (n / 2 - n / 4) + 4 * n) as f64
+        {
             reduced
         } else {
             n
@@ -506,26 +991,41 @@ pub(super) fn build(
         } else {
             min_width / 4 * (min_width / 2 - min_width / 4)
         };
+        let target = if mirror_axis.is_some() && factor.is_none() {
+            target.max(min_core as f64)
+        } else {
+            target
+        };
         if (inset_request.is_none() && min_core as f64 > target) || min_core > 65536 {
             return Ok(None);
         }
-        let heights = match harmonic(source, &rim, budget) {
+        let pole_axes = mirrors.iter().map(|(axis, _)| *axis).collect::<Vec<_>>();
+        let heights = match harmonic(source, rim_ids, &pole_axes, budget) {
             Ok(heights) => heights,
             Err(Error::Solve(..)) => return Ok(None),
             Err(error) => return Err(error),
         };
+        let tip_point = source
+            .ids
+            .iter()
+            .zip(&source.triangles)
+            .flat_map(|(ids, points)| ids.iter().zip(points))
+            .max_by(|(a, _), (b, _)| heights[a].total_cmp(&heights[b]).then_with(|| a.cmp(b)))
+            .map(|(_, p)| *p)
+            .unwrap();
         let mut tris = Vec::new();
         // Intersecting a linear field with a triangle gives a quadratic area
         // fraction. Centroid-only quantiles collapse rows on regularly sampled tubes.
         const BINS: usize = 2048;
         let mut cdf = vec![0.; BINS + 1];
         let mut completed = vec![0.; BINS + 1];
-        for &points in &source.triangles {
+        for (&points, &ids) in source.triangles.iter().zip(&source.ids) {
             budget.check()?;
-            let h = points.map(|p| heights[&p.map(f32::to_bits)]);
+            let h = ids.map(|v| heights[&v]);
             let low = h.into_iter().fold(f64::INFINITY, f64::min);
             let high = h.into_iter().fold(0., f64::max);
             tris.push(SectionTriangle {
+                ids,
                 points,
                 heights: h,
                 low,
@@ -572,9 +1072,10 @@ pub(super) fn build(
                 });
             (rows, core, collar)
         };
-        let fit = |n: usize,
-                   rows: usize,
-                   phase: usize|
+        let place = |n: usize,
+                     rows: usize,
+                     phase: usize,
+                     sweep: f64|
          -> Result<Option<(Expanded, Vec<i32>, usize)>, Error> {
             budget.check()?;
             let (_, core, collar) = counts(n);
@@ -583,7 +1084,7 @@ pub(super) fn build(
             {
                 return Ok(None);
             }
-            let mut points = rim.clone();
+            let mut points = rim.to_vec();
             points.rotate_left(phase);
             let mut faces = Vec::new();
             let total = rows * n + core + collar;
@@ -600,7 +1101,8 @@ pub(super) fn build(
                 let Some(path) = section(&tris, level(sum * collar as f64 / total as f64)) else {
                     return Ok(None);
                 };
-                let Some(row) = stations(&path, &fractions, &prev, budget)? else {
+                let Some(row) = stations(&path, &fractions, &prev, mirror_axis, axes, budget)?
+                else {
                     return Ok(None);
                 };
                 points.extend(row);
@@ -625,14 +1127,22 @@ pub(super) fn build(
                             * (1. - n as f64 * left * left / ((taper + 1) as f64 * total as f64));
                     }
                 }
-                let Some(path) = section(&tris, level(a)) else {
+                let Some(path) = section(&tris, level(sum * (a / sum).powf(sweep))) else {
                     if std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some() {
                         eprintln!("transverse section failed {i}/{rows}");
                     }
                     return Ok(None);
                 };
                 let start = points.len();
-                let Some(row) = stations(&path, &fractions, &points[start - n..], budget)? else {
+                let Some(row) = stations(
+                    &path,
+                    &fractions,
+                    &points[start - n..],
+                    mirror_axis,
+                    axes,
+                    budget,
+                )?
+                else {
                     return Ok(None);
                 };
                 points.extend(row);
@@ -642,22 +1152,54 @@ pub(super) fn build(
                 }
             }
             let last = (points.len() - n..points.len()).collect::<Vec<_>>();
+            let row_faces = faces.len();
+            let mut reflection_pairs = Vec::new();
+            if let Some(axis) = mirror_axis {
+                let seam = (0..boundary).find(|&j| points[j][axis] == 0.).unwrap();
+                for base in (boundary..points.len()).step_by(n) {
+                    for i in 0..n {
+                        let j = (2 * seam + n - i) % n;
+                        if i <= j {
+                            reflection_pairs.push((base + i, base + j));
+                        }
+                    }
+                }
+            }
             if fan {
-                let tip = heights
-                    .iter()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap()
-                    .0
-                    .map(f32::from_bits);
+                let tip = tip_point;
                 let end = points.len();
                 points.push(tip);
+                if mirror_axis.is_some() {
+                    reflection_pairs.push((end, end));
+                }
                 for i in 0..n {
                     faces.push(vec![last[i], last[(i + 1) % n], end]);
                 }
             } else {
-                let w = n / 4;
+                let w = if axes.len() == 1 && n.is_multiple_of(4) {
+                    (2 * (n / 8)).max(2)
+                } else {
+                    n / 4
+                };
                 let h = n / 2 - w;
+                let cap_axis = axes.first().copied().filter(|&axis| {
+                    axes.len() == 1
+                        && w.is_multiple_of(2)
+                        && f64::from(points[last[w / 2]][axis]).abs()
+                            <= crate::reflection::MIRROR_DISTANCE
+                });
                 let grid = cap(&last, w, &mut points, &mut faces, None, |_, _| Ok(()))?;
+                if let Some(axis) = mirror_axis {
+                    if cap_axis != Some(axis) {
+                        return Ok(None);
+                    }
+                    for y in 1..h {
+                        for x in 1..=w / 2 {
+                            reflection_pairs
+                                .push((grid[y * (w + 1) + x], grid[y * (w + 1) + w - x]));
+                        }
+                    }
+                }
                 let mut previous = last;
                 let mut previous_frac = fractions;
                 let mut inset = 1;
@@ -673,7 +1215,7 @@ pub(super) fn build(
                     let sample: Vec<_> = (0..ids.len())
                         .map(|k| k as f64 / ids.len() as f64)
                         .collect();
-                    let guide: Vec<_> = sample
+                    let mut guide: Vec<_> = sample
                         .iter()
                         .map(|&t| {
                             let idx = previous_frac.partition_point(|&a| a <= t).saturating_sub(1);
@@ -686,11 +1228,16 @@ pub(super) fn build(
                             )
                         })
                         .collect();
+                    if let Some(axis) = cap_axis {
+                        guide[x / 2][axis] = 0.;
+                        guide[x + y + x / 2][axis] = 0.;
+                    }
                     let a = sum * (1. - (x * y) as f64 / total as f64);
                     let Some(path) = section(&tris, level(a)) else {
                         return Ok(None);
                     };
-                    let Some(row) = stations(&path, &sample, &guide, budget)? else {
+                    let Some(row) = stations(&path, &sample, &guide, mirror_axis, axes, budget)?
+                    else {
                         return Ok(None);
                     };
                     for (&id, p) in ids.iter().zip(row) {
@@ -713,12 +1260,7 @@ pub(super) fn build(
                     }
                 }
                 if w.is_multiple_of(2) && h.is_multiple_of(2) {
-                    let tip = heights
-                        .iter()
-                        .max_by(|a, b| a.1.total_cmp(b.1))
-                        .unwrap()
-                        .0
-                        .map(f32::from_bits);
+                    let tip = tip_point;
                     points[grid[(h / 2) * (w + 1) + w / 2]] = tip;
                 }
             }
@@ -729,6 +1271,23 @@ pub(super) fn build(
                 }
             }
             let labels = vec![slot; faces.len()];
+            let trace_invalid = |stage: &str, points: &[Point]| {
+                if !std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some() {
+                    return;
+                }
+                if let Some((index, face)) = faces
+                    .iter()
+                    .enumerate()
+                    .find(|(_, face)| !crate::face_checks::valid_indexed(points, face))
+                {
+                    let part = if index < row_faces { "strip" } else { "cap" };
+                    let vertices: Vec<_> = face.iter().map(|&v| points[v]).collect();
+                    eprintln!(
+                        "transverse {stage}: first invalid {part} face {index}/{row_faces}, phase={phase}, simplified={transfer}, points={vertices:?}"
+                    );
+                }
+            };
+            trace_invalid("before source transfer", &points);
             if transfer {
                 for p in &mut points[boundary..] {
                     let (hit, ids, _) = source.guide.nearest(*p, budget)?;
@@ -744,9 +1303,50 @@ pub(super) fn build(
                     let [a, b, c] = physical.triangles[idx];
                     *p = std::array::from_fn(|i| a[i] + u * (b[i] - a[i]) + v * (c[i] - a[i]));
                 }
+                trace_invalid("after source transfer", &points);
             }
-            let check = |pts| {
-                verified(
+            let mut validate = budget.clone();
+            validate.prefer_closer_rows = false;
+            let mut extra_pairs = Vec::new();
+            for (axis, pairs) in mirrors.iter().skip(1) {
+                let map = match crate::reflection::extend_map(
+                    &pairs.rim,
+                    points.len(),
+                    &faces,
+                    Some(budget),
+                ) {
+                    Ok(Some(map)) => map,
+                    Err(Error::Timeout) => return Err(Error::Timeout),
+                    _ => return Ok(None),
+                };
+                extra_pairs.push((*axis, map));
+            }
+            let check = |mut pts: Vec<Point>| {
+                if let Some(axis) = mirror_axis {
+                    for &(i, j) in &reflection_pairs {
+                        if i == j {
+                            pts[i][axis] = 0.;
+                        } else {
+                            let mut q = pts[i];
+                            q[axis] = -q[axis];
+                            pts[j] = q;
+                        }
+                    }
+                }
+
+                for (axis, map) in &extra_pairs {
+                    for (i, &j) in map.iter().enumerate().skip(boundary) {
+                        if i == j {
+                            pts[i][*axis] = 0.;
+                        } else if i < j {
+                            let mut p = pts[i];
+                            p[*axis] = -p[*axis];
+                            pts[j] = p;
+                        }
+                    }
+                }
+                // Intersection separation and coverage fitting can still move the first row.
+                fit_rows(
                     boundary,
                     pts,
                     faces.clone(),
@@ -756,11 +1356,11 @@ pub(super) fn build(
                     relax,
                     &[],
                     physical.area,
-                    &physical,
-                    budget,
+                    physical,
+                    &validate,
                 )
             };
-            let result = if folded {
+            let result = if folded || mirror_axis.is_some() {
                 let mut first = check(points.clone());
                 if matches!(first, Err(Error::Solve(_, 0)))
                     && faces
@@ -770,15 +1370,57 @@ pub(super) fn build(
                 {
                     first = check(points.clone());
                 }
-                if matches!(
-                    first,
-                    Err(Error::Solve(_, crate::errors::reason::SURFACE_SPAN))
-                ) && fit_coverage(&mut points, &faces, boundary, &physical, budget)?
+                if folded
+                    && masks.is_empty()
+                    && phase == 0
+                    && matches!(
+                        first,
+                        Err(Error::Solve("Two faces in the surface rows intersect.", 0))
+                    )
+                    && let Some(refined) = separate_rows(
+                        &points,
+                        &faces,
+                        boundary,
+                        (physical.area / faces.len() as f64).sqrt(),
+                        budget,
+                    )?
                 {
-                    check(points)
-                } else {
-                    first
+                    first = check(refined);
                 }
+                if let Ok((original, _)) = &first
+                    && !covers(original, physical, physical.area, budget)?
+                {
+                    let before = points.clone();
+                    if fit_coverage(&mut points, &faces, boundary, physical, false, budget)? {
+                        // An aggressive correction can fold a cell. Keep the largest
+                        // validated step toward the improved placement.
+                        for fraction in [1., 0.75, 0.5, 0.25, 0.125] {
+                            let trial = before
+                                .iter()
+                                .zip(&points)
+                                .map(|(&p, &q)| mix(p, q, fraction))
+                                .collect();
+                            match check(trial) {
+                                Ok(candidate)
+                                    if layout_gap(&candidate.0, physical, budget)?
+                                        < layout_gap(original, physical, budget)? =>
+                                {
+                                    first = Ok(candidate);
+                                    break;
+                                }
+                                Ok(_) | Err(Error::Solve(..)) => (),
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                }
+                if budget.prefer_closer_rows
+                    && let Ok((layout, _)) = &first
+                    && !covers(layout, physical, physical.area, budget)?
+                {
+                    return Ok(None);
+                }
+                first
             } else {
                 verified(
                     boundary,
@@ -790,13 +1432,14 @@ pub(super) fn build(
                     relax,
                     &[],
                     physical.area,
-                    &physical,
+                    physical,
                     budget,
                 )
             };
             match result {
-                Ok((layout, labels)) => {
+                Ok((mut layout, labels)) => {
                     if folded
+                        && let Some(disk) = exterior
                         && !crate::region_context::untangle::layout_clear(
                             &disk.source,
                             &disk.ring,
@@ -806,19 +1449,88 @@ pub(super) fn build(
                             budget,
                         )?
                     {
-                        Ok(None)
-                    } else {
-                        Ok(Some((layout, labels, rows)))
+                        if phase != 0 || budget.project_rows {
+                            return Ok(None);
+                        }
+                        let probe = budget.fraction(0.15);
+                        let repair = || -> Result<Option<Expanded>, Error> {
+                            let mut points: Vec<_> =
+                                layout.input.1.iter().map(|p| p.map(f64::from)).collect();
+                            let mut cells = layout.input.2.clone();
+                            let Some(maps) = crate::reflection::generated_maps(
+                                boundary,
+                                &points,
+                                &cells,
+                                masks,
+                                crate::reflection::MIRROR_DISTANCE,
+                                probe.remaining(),
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            let baseline = std::sync::OnceLock::new();
+                            let join = crate::region_context::untangle::LayoutBoundary {
+                                source: &disk.source,
+                                rim: &disk.ring,
+                                replaced: &disk.faces,
+                                baseline: &baseline,
+                            };
+                            if !join.join(&mut points, &mut cells, &labels, masks, &maps, &probe)? {
+                                return Ok(None);
+                            }
+                            let coords: Vec<_> =
+                                points.iter().map(|p| p.map(|x| x as f32)).collect();
+                            let fitted = Expanded::mapped(boundary, coords, cells);
+                            if !covers(&fitted, physical, physical.area, &probe)? {
+                                return Ok(None);
+                            }
+                            Ok(Some(fitted))
+                        };
+                        match repair() {
+                            Ok(Some(fitted)) => layout = fitted,
+                            Ok(None) | Err(Error::Timeout) | Err(Error::Solve(..)) => {
+                                return Ok(None);
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
+                    if (folded || mirror_axis.is_some())
+                        && !physical.follows_bends(
+                            boundary,
+                            &layout.input.1,
+                            &layout.input.2,
+                            budget,
+                        )?
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some((layout, labels, rows)))
                 }
                 Err(error @ Error::Solve(..)) => {
                     if std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some() {
-                        eprintln!("transverse {rows} rows: {error:?}");
+                        eprintln!(
+                            "transverse {rows} rows, stations={n}, phase={phase}, simplified={transfer}: {error:?}"
+                        );
                     }
                     Ok(None)
                 }
                 Err(error) => Err(error),
             }
+        };
+        // Changing the spacing of the contours keeps the user's ring count.
+        // This matters for a fan on a folded surface: a chord to the tip or
+        // the rim can cut through the bend even when the contour itself fits.
+        let fit = |width, count, phase| {
+            let first = place(width, count, phase, 1.)?;
+            if first.is_some() || !fan || count == 0 {
+                return Ok(first);
+            }
+            for sweep in [2., 0.5, 4., 0.25, 8.] {
+                if let Some(layout) = place(width, count, phase, sweep)? {
+                    return Ok(Some(layout));
+                }
+            }
+            Ok(None)
         };
         // A deadline ends optional improvement, but completed candidates remain usable.
         let search = |choices: &[(usize, usize, usize)], incumbent: Option<_>| {
@@ -842,8 +1554,82 @@ pub(super) fn build(
             }
         };
         let (rows, core, collar) = counts(n);
-        let first = fit(n, rows, 0)?;
-        if transfer && first.is_none() && collar == 0 {
+        let initial_phase = if let [axis] = axes
+            && n == boundary
+            && n.is_multiple_of(4)
+        {
+            let width = (2 * (n / 8)).max(2);
+            rim.iter()
+                .position(|p| f64::from(p[*axis]).abs() <= crate::reflection::MIRROR_DISTANCE)
+                .map_or(0, |i| (i + n - width / 2) % n)
+        } else {
+            0
+        };
+        let first = fit(n, rows, initial_phase)?;
+        if first.is_none()
+            && folded
+            && !transfer
+            && inset_request.is_none()
+            && masks.is_empty()
+            && std::ptr::eq(physical, source)
+        {
+            let probe = budget.fraction(0.25);
+            let try_variable = || {
+                for count in [rows, rows + rows / 2, 2 * rows] {
+                    let Some((points, faces)) = variable_rows(
+                        rim,
+                        &tris,
+                        |fraction| level(sum * fraction),
+                        source,
+                        target,
+                        count,
+                        &probe,
+                    )?
+                    else {
+                        continue;
+                    };
+                    let labels = vec![slot; faces.len()];
+                    match verified(
+                        boundary,
+                        points,
+                        faces,
+                        labels,
+                        masks,
+                        axes,
+                        relax,
+                        &[],
+                        physical.area,
+                        physical,
+                        &probe,
+                    ) {
+                        Ok((layout, labels))
+                            if (layout.input.2.len() as f64 - target).abs() < target * 0.5
+                                && exterior.map_or(Ok(true), |disk| {
+                                    crate::region_context::untangle::layout_clear(
+                                        &disk.source,
+                                        &disk.ring,
+                                        &disk.faces,
+                                        &layout.input.1,
+                                        &layout.input.2,
+                                        &probe,
+                                    )
+                                })? =>
+                        {
+                            return Ok(Some((layout, labels, count)));
+                        }
+                        Ok(_) | Err(Error::Solve(..)) => (),
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(None)
+            };
+            match try_variable() {
+                Ok(Some(layout)) => return Ok(Some(layout)),
+                Ok(None) | Err(Error::Timeout) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        if (folded || mirror_axis.is_some()) && first.is_none() && collar == 0 {
             // The ring count sets the surface spacing. Changing the cap's corner
             // positions also changes which chords cross a tight fold.
             let mut alternatives = Vec::new();
@@ -854,7 +1640,9 @@ pub(super) fn build(
                     continue;
                 }
                 for phase in 0..phases {
-                    if (count, phase) != (rows, 0) && !alternatives.contains(&(n, count, phase)) {
+                    if (count, phase) != (rows, initial_phase)
+                        && !alternatives.contains(&(n, count, phase))
+                    {
                         alternatives.push((n, count, phase));
                     }
                 }
@@ -867,6 +1655,7 @@ pub(super) fn build(
         }
         // The requested area fixes the initial count. A coarse chord through a
         // bend can need extra rows to pass the physical coverage check.
+        let initial_rows = rows;
         let phases = boundary.min(8);
         let mut alternatives = Vec::new();
         for width in (min_width..=n.saturating_add(8).min(boundary - 2)).step_by(2) {
@@ -874,7 +1663,7 @@ pub(super) fn build(
             for count in rows..=rows + ((target * 0.3 / width as f64).ceil() as usize) {
                 let err = ((width * count + core + collar) as f64 - target).abs();
                 for phase in 0..phases {
-                    if (width, count, phase) != (n, counts(n).0, 0) {
+                    if (width, count, phase) != (n, initial_rows, initial_phase) {
                         if first.is_some() && err >= initial_error {
                             continue;
                         }
@@ -890,12 +1679,15 @@ pub(super) fn build(
             .collect();
         search(&choices, first)
     };
-    let result = run(&physical, false)?;
-    if result.is_some() || !folded {
-        return Ok(result);
+    if (folded || mirror_axis.is_some())
+        && let Some(simplified) = optional_fit(working_surface(physical, rim_ids, axes, budget))?
+        && let Some(result) = optional_fit(run(&simplified, true, budget))?
+    {
+        return Ok(Some(result));
     }
-    let Some(chart) = working_surface(&physical, &rim, budget)? else {
-        return Ok(None);
-    };
-    run(&chart, true)
+    run(physical, false, budget)
 }
+
+#[cfg(test)]
+#[path = "../../tests/native_reflected_contours.rs"]
+mod reflected_contour_tests;

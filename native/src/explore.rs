@@ -2,12 +2,7 @@
 //! The Python quad_search and quad_fit modules remain the independent references.
 use crate::errors::Error;
 use crate::vector::{cross, dot, sub};
-use crate::work_queue::Queue;
-use pyo3::exceptions::{PyIndexError, PyValueError};
-use pyo3::prelude::*;
-use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::time::Instant;
 #[path = "guided_owned.rs"]
 pub(crate) mod guided;
@@ -15,8 +10,6 @@ pub(crate) mod guided;
 use crate::Point64;
 type Quad = [usize; 4];
 type Edge = [usize; 2];
-type Summary = (Edge, Edge, [f64; 3], String, usize);
-type Geometry = (Vec<Point64>, Vec<Quad>);
 type Reflections = Vec<(Vec<usize>, Point64)>;
 
 fn edge(a: usize, b: usize) -> Edge {
@@ -190,13 +183,6 @@ impl Objective {
     }
 }
 
-fn shape(points: &[Point64], faces: &[Quad]) -> [f64; 3] {
-    match shape_checked(points, faces, &|| Ok::<(), std::convert::Infallible>(())) {
-        Ok(score) => score,
-        Err(never) => match never {},
-    }
-}
-
 pub(crate) fn shape_checked<E>(
     points: &[Point64],
     faces: &[Quad],
@@ -278,13 +264,8 @@ fn shape_faces<'a, E>(
 }
 
 struct Candidate {
-    edit: Edit,
     points: Vec<Point64>,
     faces: Vec<Quad>,
-    score: [f64; 3],
-    status: String,
-    iterations: usize,
-    worker: Option<usize>,
 }
 
 /// The fixed inputs of one candidate's descent.
@@ -500,68 +481,12 @@ fn evaluate(
     boundary: usize,
     source: &[Point64],
     faces: Vec<Quad>,
-    edit: Edit,
     reflections: &Reflections,
     steps: usize,
     stop: &impl Fn() -> bool,
 ) -> Candidate {
-    let (points, status, iterations) =
-        fit_points(boundary, source, &faces, reflections, steps, stop);
-    Candidate {
-        score: shape(&points, &faces),
-        edit,
-        points,
-        faces,
-        status: status.to_owned(),
-        iterations,
-        worker: rayon::current_thread_index(),
-    }
-}
-
-#[pyclass(frozen)]
-pub struct Neighborhood {
-    candidates: Vec<Candidate>,
-    elapsed: f64,
-}
-
-#[pymethods]
-impl Neighborhood {
-    fn __len__(&self) -> usize {
-        self.candidates.len()
-    }
-    fn summary(&self) -> Vec<Summary> {
-        self.candidates
-            .iter()
-            .map(|c| {
-                (
-                    c.edit.removed,
-                    c.edit.inserted,
-                    c.score,
-                    c.status.clone(),
-                    c.iterations,
-                )
-            })
-            .collect()
-    }
-    fn geometry(&self, index: usize) -> PyResult<Geometry> {
-        let candidate = self
-            .candidates
-            .get(index)
-            .ok_or_else(|| PyIndexError::new_err("Candidate index out of range"))?;
-        Ok((candidate.points.clone(), candidate.faces.clone()))
-    }
-    #[getter]
-    fn seconds(&self) -> f64 {
-        self.elapsed
-    }
-    #[getter]
-    fn workers_used(&self) -> usize {
-        self.candidates
-            .iter()
-            .filter_map(|c| c.worker)
-            .collect::<BTreeSet<_>>()
-            .len()
-    }
+    let points = fit_points(boundary, source, &faces, reflections, steps, stop).0;
+    Candidate { points, faces }
 }
 
 fn compound_groups(
@@ -626,11 +551,6 @@ struct RotationSource {
     symmetry: Reflections,
     edits: Vec<Edit>,
     groups: Vec<Vec<usize>>,
-}
-
-#[pyclass(frozen)]
-pub struct RotationPlan {
-    source: Arc<RotationSource>,
 }
 
 impl RotationSource {
@@ -758,207 +678,10 @@ impl RotationSource {
             self.boundary,
             &self.points,
             changed,
-            self.edits[self.groups[chosen[0]][0]].clone(),
             &self.symmetry,
             steps,
             stop,
         )
-    }
-}
-
-#[pymethods]
-impl RotationPlan {
-    #[new]
-    #[pyo3(signature=(boundary, points, faces, masks, seconds=None))]
-    fn new(
-        py: Python<'_>,
-        boundary: usize,
-        points: Vec<Point64>,
-        faces: Vec<Quad>,
-        masks: Vec<u8>,
-        seconds: Option<f64>,
-    ) -> PyResult<Self> {
-        let source =
-            py.detach(move || RotationSource::new(boundary, points, faces, &masks, seconds))?;
-        Ok(Self {
-            source: Arc::new(source),
-        })
-    }
-
-    fn __len__(&self) -> usize {
-        self.source.groups.len()
-    }
-
-    /// Complete edit provenance, including all reflected partners, in stable order.
-    fn moves(&self, index: usize) -> PyResult<Vec<(Edge, Edge)>> {
-        self.source
-            .groups
-            .get(index)
-            .map(|group| {
-                group
-                    .iter()
-                    .map(|&i| (self.source.edits[i].removed, self.source.edits[i].inserted))
-                    .collect()
-            })
-            .ok_or_else(|| PyIndexError::new_err("Compound index out of range"))
-    }
-
-    #[pyo3(signature=(steps=3, seconds=None))]
-    fn fit_source(
-        &self,
-        py: Python<'_>,
-        steps: usize,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<Point64>> {
-        py.detach(|| self.source.fit(steps, seconds))
-            .map_err(Into::into)
-    }
-
-    #[pyo3(signature=(offset, count, steps=3, seconds=None))]
-    fn evaluate(
-        &self,
-        py: Python<'_>,
-        offset: usize,
-        count: usize,
-        steps: usize,
-        seconds: Option<f64>,
-    ) -> PyResult<Neighborhood> {
-        let start = Instant::now();
-        let deadline = budget_deadline(seconds)?;
-        py.detach(|| {
-            check_total(deadline)?;
-            let candidates = self
-                .source
-                .groups
-                .par_iter()
-                .enumerate()
-                .skip(offset)
-                .take(count)
-                .map(|(index, _)| {
-                    check_total(deadline)?;
-                    let candidate = self.source.evaluate(index, steps, &|| expired(deadline));
-                    check_total(deadline)?;
-                    Ok(candidate)
-                })
-                .collect::<PyResult<Vec<_>>>()?;
-            check_total(deadline)?;
-            Ok(Neighborhood {
-                candidates,
-                elapsed: start.elapsed().as_secs_f64(),
-            })
-        })
-    }
-    /// The subset of `order` whose moves can be applied together, in that order.
-    fn select(&self, order: Vec<usize>) -> PyResult<Vec<usize>> {
-        if order.iter().any(|&index| index >= self.source.groups.len()) {
-            return Err(PyIndexError::new_err("Compound index out of range"));
-        }
-        Ok(self.source.select(&order))
-    }
-
-    /// One fitted candidate applying every listed move; the moves must not overlap.
-    #[pyo3(signature=(indices, steps=3, seconds=None))]
-    fn compose(
-        &self,
-        py: Python<'_>,
-        indices: Vec<usize>,
-        steps: usize,
-        seconds: Option<f64>,
-    ) -> PyResult<Neighborhood> {
-        let start = Instant::now();
-        let deadline = budget_deadline(seconds)?;
-        if indices
-            .iter()
-            .any(|&index| index >= self.source.groups.len())
-        {
-            return Err(PyIndexError::new_err("Compound index out of range"));
-        }
-        if indices.is_empty() || self.source.select(&indices) != indices {
-            return Err(PyValueError::new_err(
-                "Composed rotations must be distinct and must not overlap",
-            ));
-        }
-        py.detach(|| {
-            check_total(deadline)?;
-            let candidate = self.source.compose(&indices, steps, &|| expired(deadline));
-            check_total(deadline)?;
-            Ok(Neighborhood {
-                candidates: vec![candidate],
-                elapsed: start.elapsed().as_secs_f64(),
-            })
-        })
-    }
-
-    #[pyo3(signature=(steps=3, seconds=None, capacity=64))]
-    fn queue(
-        &self,
-        steps: usize,
-        seconds: Option<f64>,
-        capacity: usize,
-    ) -> PyResult<RotationQueue> {
-        Ok(RotationQueue {
-            source: self.source.clone(),
-            steps,
-            jobs: Queue::new(seconds, capacity)?,
-        })
-    }
-}
-
-/// Live compound moves share the same guarded queue core as layout fitting.
-#[pyclass]
-pub struct RotationQueue {
-    source: Arc<RotationSource>,
-    steps: usize,
-    jobs: Queue<(Candidate, f64)>,
-}
-
-#[cfg(test)]
-#[path = "../../tests/rotation_queue.rs"]
-mod queue_tests;
-
-#[pymethods]
-impl RotationQueue {
-    fn submit(&mut self, index: usize) -> PyResult<usize> {
-        if index >= self.source.groups.len() {
-            return Err(PyIndexError::new_err("Compound index out of range"));
-        }
-        let source = self.source.clone();
-        let steps = self.steps;
-        self.jobs.submit(move |shared| {
-            let started = Instant::now();
-            shared.check()?;
-            let result = source.evaluate(index, steps, &|| shared.check().is_err());
-            shared.check()?;
-            Ok((result, started.elapsed().as_secs_f64()))
-        })
-    }
-
-    fn take_ready(&mut self, py: Python<'_>) -> PyResult<(usize, Neighborhood)> {
-        self.jobs.take_ready(py).map(|(id, (candidate, elapsed))| {
-            (
-                id,
-                Neighborhood {
-                    candidates: vec![candidate],
-                    elapsed,
-                },
-            )
-        })
-    }
-
-    fn close(&mut self, py: Python<'_>) {
-        py.detach(|| self.jobs.close());
-    }
-    #[getter]
-    fn capacity(&self) -> usize {
-        self.jobs.capacity
-    }
-    #[getter]
-    fn workers_used(&self) -> usize {
-        self.jobs.workers_used()
-    }
-    #[getter]
-    fn active_jobs(&self) -> usize {
-        self.jobs.active_jobs()
     }
 }
 
@@ -981,14 +704,7 @@ mod tests {
             [1.4, 0.7, 0.],
         ];
         let faces = vec![[0, 1, 8, 7], [1, 2, 3, 8], [8, 3, 4, 5], [7, 8, 5, 6]];
-        // The edit is provenance only; evaluation fits the supplied faces.
-        let edit = Edit {
-            faces: [0, 1],
-            removed: [1, 8],
-            inserted: [0, 2],
-            quads: [faces[0], faces[1]],
-        };
-        let fitted = evaluate(8, &source, faces, edit, &Vec::new(), 100, &|| false);
+        let fitted = evaluate(8, &source, faces, &Vec::new(), 100, &|| false);
         assert_eq!(&fitted.points[..8], &source[..8]);
         let distance = |p: Point64| (p[0] - 1.).hypot(p[1] - 1.);
         assert!(distance(fitted.points[8]) < distance(source[8]) * 0.1);

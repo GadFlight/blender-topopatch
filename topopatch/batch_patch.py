@@ -15,26 +15,14 @@ from . import batch_outward as outward
 from . import batch_reflection as reflection
 from . import surface
 from . import symmetric_regions
-from .geometry_core import remaining_seconds
 from .adaptive_topology import Patch, Point
-from .diagnostics import readable_reason
 from . import symmetry
-from .analysis_engine import current_engine, using_native
 
 type Array = NDArray[np.float64]
 
 
 def checked(layout: Patch, normal: Vector | None, deadline: float | None) -> Patch | None:
     """Choose an equivalent quad cycle only when both canonical and publication checks pass."""
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        with geometry.native_call('checking the finished patch'):
-            supported, native_faces = engine.checked_faces(layout.points, layout.faces,
-                None if normal is None else tuple(normal),
-                remaining_seconds(deadline))
-        if supported:
-            return (None if native_faces is None else
-                    Patch(layout.boundary,layout.points,tuple(tuple(f) for f in native_faces)))
     sizes = np.array([len(f) for f in layout.faces], dtype=np.int32)
     offsets = np.concatenate((np.zeros(1,dtype=np.int32),np.cumsum(sizes,dtype=np.int32)))
     indices = np.array([v for f in layout.faces for v in f],dtype=np.int32)
@@ -126,11 +114,10 @@ def finish(layout: Patch, boundary: tuple[Point, ...], normal: Vector,
     """Project and validate a replacement before any native interior is removed."""
     points = [Vector(p) for p in layout.points]
     if not all(trials.valid([points[i] for i in face], normal, deadline) for face in layout.faces):
-        raise geometry.CircleRetry('Moving the existing vertices failed the projected face '
-            + 'checks near the border. Relax Patch preserves every connection, so it cannot '
-            + 'repair this layout. Simple Fill can rebuild those connections.')
-    maps = tuple((mask, reflection.mapping(
-        points, layout.faces, mask, symmetry.MIRROR_DISTANCE,
+        raise geometry.CircleRetry('Moving the existing vertices would fold or collapse a face near the border. '
+            + 'A fill that rebuilds the connections may work here.')
+    maps = tuple((mask, reflection.disk_mapping(
+        points, layout.faces, layout.boundary, mask, symmetry.MIRROR_DISTANCE,
         lambda: geometry.check_deadline(deadline, 'matching reflected layout vertices'),
         symmetry.SymmetryMismatch)) for mask in masks) if guide is not None else ()
     movable = {i: points[i] for i in range(layout.boundary, len(points))}
@@ -170,7 +157,7 @@ def facing(points: list[Vector], normal: Vector, deadline: float | None, masks: 
         failure = geometry.polygon_failure(points, direction, trials.area(points), deadline)
         if failure is not None:
             raise geometry.PatchProblem.from_indices(
-                'The projected border cannot be filled. ' + readable_reason(failure.message)
+                'The projected border cannot be filled. ' + failure.message
                 + ' Use Show Problem Vertices to inspect the border.', ids)
     try:
         check(normal)
@@ -217,7 +204,7 @@ class Relax:
     def smooth(self, deadline: float | None, masks: tuple[int, ...] = ()) -> dict[int, Vector]:
         """Smooth on the patch's own surface, moving exactly the vertices `project` would."""
         moving = set(self.movable)
-        shaped = physical_relax.relax(
+        shaped = physical_relax.smooth(
             Patch(self.boundary, self.points, self.faces), masks, deadline,
             tuple(i for i in range(len(self.points)) if i not in moving), source_ids=self.ids)
         return {i: Vector(p) for i, p in enumerate(shaped.points)}
@@ -248,7 +235,7 @@ class Relax:
             coordinates, offsets, corners, np.array(self.hidden_vertices, dtype=np.bool_),
             np.array(self.hidden_faces, dtype=np.bool_),
             np.arange(len(self.faces), dtype=np.int32), list(flat.values())[:self.boundary], 1.,
-            normal, True, deadline=deadline)
+            normal, True)
         started = status.projection_started
         try:
             return self.project(guide, 1., status, deadline, masks)
@@ -276,13 +263,12 @@ class Relax:
                 points[i] = position
         if not all(trials.valid([points[i] for i in face], normal, deadline, native=False)
                    for face in self.faces):
-            raise geometry.CircleRetry('Moving the existing vertices failed the projected '
-                + 'face checks near the border. Relax Patch preserves every connection, '
-                + 'so it cannot repair this layout. Simple Fill can rebuild those connections.')
-        maps = tuple((mask, reflection.mapping(
-            points, self.faces, mask, symmetry.MIRROR_DISTANCE,
+            raise geometry.CircleRetry('Moving the existing vertices would fold or collapse a face near the border. '
+                + 'A fill that rebuilds the connections may work here.')
+        maps = tuple((mask, reflection.disk_mapping(
+            points, self.faces, self.boundary, mask, symmetry.MIRROR_DISTANCE,
             lambda: geometry.check_deadline(deadline, 'matching reflected layout vertices'),
-            symmetry.SymmetryMismatch, result_name='relaxed patch')) for mask in masks
+            symmetry.SymmetryMismatch)) for mask in masks
                      ) if guide is not None else ()
         movable = {i: points[i] for i in range(len(points)) if i not in fixed}
         shaped = (guide.project(

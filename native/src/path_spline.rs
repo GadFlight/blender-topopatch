@@ -7,15 +7,12 @@ use crate::{
     region_context::Problem,
     vector::{mathutils_length, scale as mul, sub},
 };
-use pyo3::prelude::*;
 
-#[pyclass(frozen)]
 pub(crate) struct PathShape {
     pub source: crate::region_context::RegionContext,
     pub chain: Vec<usize>,
     pub original: Vec<Point>,
     pub goals: Vec<Point>,
-    #[pyo3(get)]
     pub damaged: bool,
     pub maps: crate::source_constraints::Maps,
     pub constrained: bool,
@@ -110,18 +107,6 @@ impl PathShape {
         })
     }
 }
-#[pymethods]
-impl PathShape {
-    fn complete(
-        &self,
-        py: Python<'_>,
-        surrounding: usize,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::path_finish::PathFinished> {
-        crate::path_finish::complete(self, py, surrounding, seconds)
-    }
-}
-
 pub(crate) struct Spline {
     pub poles: Vec<Point>,
     knots: Vec<f64>,

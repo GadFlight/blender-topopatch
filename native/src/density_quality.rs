@@ -1,7 +1,5 @@
 //! Uniform cell-size and corner-shape metrics on an already projected quad layout.
 use crate::vector::{cross, dot, sub};
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
 use std::collections::HashMap;
 
 use crate::Point64;
@@ -84,16 +82,6 @@ pub(crate) fn measure(
             (jump_sum / jump_count as f64).sqrt()
         },
     ))
-}
-
-#[pyfunction(signature = (points, faces, target_area=None))]
-pub fn density_quality(
-    py: Python<'_>,
-    points: Vec<Point64>,
-    faces: Vec<[usize; 4]>,
-    target_area: Option<f64>,
-) -> PyResult<Metrics> {
-    py.detach(|| measure(&points, &faces, target_area).map_err(PyValueError::new_err))
 }
 
 #[cfg(test)]

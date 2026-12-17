@@ -4,39 +4,23 @@ from math import isfinite
 import numpy as np
 from numpy.typing import NDArray
 from mathutils import Vector
-from .geometry_core import remaining_seconds, native_call
 from .batch_data import Floats, FloatVector, Integers, MeshData, integer_list
-from .batch_area import Area
+from .batch_area import Area, NO_FACE_AREA
 from .batch_geometry import triangles as mesh_triangles
 from .geometry import CircleRetry, check_deadline
-from .analysis_engine import current_engine
 
 
 @dataclass(frozen=True)
 class Measure:
-    face_area: float  # Blender's displayed polygon area; Exact Circle preserves this value.
+    face_area: float  # Blender's displayed polygon area; TopoCircle preserves this value.
     area: float  # Triangulated surface area, used to weight the centroid.
     center: Vector
 
 
 def surface(data: MeshData, faces: tuple[int, ...], deadline: float | None = None) -> Measure:
-    """Measure captured faces without native handles; source IDs remain unchanged."""
+    """Measure captured faces without mesh handles; source IDs remain unchanged."""
     check_deadline(deadline, 'measuring the selected circle patch')
     source = data.source
-    native = data.native_input()
-    if native is not None:
-        if not faces:
-            raise CircleRetry('Select a filled surface patch or its closed boundary.')
-        if any(f<0 or f>=len(source.face_offsets)-1 for f in faces):
-            raise ValueError('Surface measurement names a face outside the captured mesh')
-        engine = current_engine()
-        assert engine is not None
-        with native_call('measuring the selected circle patch', retry=True):
-            face_area, area, center = native.measure_surface(list(faces),
-                remaining_seconds(deadline))
-        if face_area<=0 or area<=0:
-            raise CircleRetry('The selected patch has no measurable surface area.')
-        return Measure(face_area,area,Vector(center))
     rows = np.array(sorted(set(faces)), dtype=np.int32)
     if len(rows) == 0:
         raise CircleRetry('Select a filled surface patch or its closed boundary.')
@@ -50,7 +34,7 @@ def surface(data: MeshData, faces: tuple[int, ...], deadline: float | None = Non
     local = inverse.astype(np.int32)
     positions: Floats = source.positions[vertices]
     if not np.all(np.isfinite(positions)):
-        raise CircleRetry('The selected patch has no measurable surface area.')
+        raise CircleRetry(NO_FACE_AREA)
     starts = offsets[:-1]
     triangle_faces = np.flatnonzero(np.equal(sizes, 3))
     triangle_counts: Integers = sizes-2
@@ -102,6 +86,6 @@ def surface(data: MeshData, faces: tuple[int, ...], deadline: float | None = Non
         accumulated.item(-1, axis))*np.float32(1./np.float32(area)))
         for axis in range(3)) if area > 0 else (0., 0., 0.)
     if not isfinite(face_area) or face_area <= 0 or not isfinite(area) or area <= 0:
-        raise CircleRetry('The selected patch has no measurable surface area.')
+        raise CircleRetry(NO_FACE_AREA)
     check_deadline(deadline, 'measuring the selected circle patch')
     return Measure(face_area, area, Vector(center))

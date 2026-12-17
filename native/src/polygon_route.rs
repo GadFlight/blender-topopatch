@@ -330,45 +330,14 @@ impl PolygonInput {
     fn corners(&self) -> Vec<usize> {
         self.frame.rows.clone()
     }
-    fn sides(&self) -> Vec<Vec<usize>> {
-        self.outline.sides.clone()
-    }
-    fn faces(&self) -> BTreeSet<usize> {
-        self.outline.faces.clone()
-    }
-    fn compatible(
-        &self,
-        py: Python<'_>,
-        source: &RegionContext,
-        maps: &Bound<'_, PyAny>,
-    ) -> PyResult<bool> {
-        if self.constrained == maps.is_none()
-            || !std::sync::Arc::ptr_eq(&self.source.flags, &source.flags)
-            || !std::sync::Arc::ptr_eq(&self.source.mesh.positions, &source.mesh.positions)
-            || !std::sync::Arc::ptr_eq(&self.source.mesh.topology, &source.mesh.topology)
-        {
-            return Ok(false);
-        }
-        if maps.is_none() {
-            return Ok(true);
-        }
-        let maps = crate::source_constraints::read_maps(
-            py,
-            maps,
-            &source.mesh.topology,
-            source.flags.hidden_vertices.len(),
-            &Budget::start(None),
-        )?;
-        Ok(self.maps == maps)
-    }
-    fn shape(
-        &self,
-        py: Python<'_>,
-        angles: f64,
-        equal: f64,
-        goal: &str,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::polygon_shape::PolygonShape> {
-        crate::polygon_shape::shape(self, py, angles, equal, goal, seconds)
+}
+impl PolygonInput {
+    /// Whether this outline still belongs to `source` and its mirror maps.
+    pub(crate) fn reusable(&self, source: &RegionContext, constrained: bool, maps: &Maps) -> bool {
+        self.constrained == constrained
+            && std::sync::Arc::ptr_eq(&self.source.flags, &source.flags)
+            && std::sync::Arc::ptr_eq(&self.source.mesh.positions, &source.mesh.positions)
+            && std::sync::Arc::ptr_eq(&self.source.mesh.topology, &source.mesh.topology)
+            && (!constrained || self.maps == *maps)
     }
 }

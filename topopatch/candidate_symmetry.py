@@ -1,8 +1,13 @@
 """Deadline-aware reflection correspondence for owned Adaptive candidate geometry."""
-from .geometry_core import remaining_seconds, native_call
+from collections.abc import Sequence
 from .adaptive_topology import Patch, reflection_maps as reference_maps
-from .analysis_engine import current_engine, using_native
 from .geometry import check_deadline
+from .symmetry import MIRROR_DISTANCE
+
+
+def reversed_winding(face: Sequence[int]) -> tuple[int,...]:
+    """Reflect winding about corner zero so a nonplanar quad keeps its diagonal."""
+    return (*face[:1],*reversed(face[1:]))
 
 
 def reflection_maps(patch: Patch, masks: tuple[int, ...], tolerance: float,
@@ -12,21 +17,15 @@ def reflection_maps(patch: Patch, masks: tuple[int, ...], tolerance: float,
     check()
     if not masks:
         return ()
-    engine = current_engine() if using_native() else None
-    if engine is None:
-        return reference_maps(patch, masks, tolerance, check)
-    with native_call('matching adaptive symmetry'):
-        result = engine.reflection_maps(patch.points, patch.faces, masks, tolerance,
-            remaining_seconds(deadline))
-    check()
-    return None if result is None else tuple(tuple(mapping) for mapping in result)
+    return reference_maps(patch, masks, tolerance, check)
 
 
 def invariant(patch: Patch, masks: tuple[int, ...], tolerance: float,
               deadline: float | None = None) -> bool:
-    if patch.owner is not None and masks and using_native():
-        engine = current_engine()
-        assert engine is not None
-        with native_call('matching adaptive symmetry'):
-            return engine.retains_reflection(patch.owner,masks,tolerance,remaining_seconds(deadline))
     return reflection_maps(patch, masks, tolerance, deadline) is not None
+
+
+def preserves_seam(patch: Patch, axes: tuple[int, ...]) -> bool:
+    return all(not (min(patch.points[v][axis] for v in face) < -MIRROR_DISTANCE
+                    and max(patch.points[v][axis] for v in face) > MIRROR_DISTANCE)
+               for face in patch.faces for axis in axes)

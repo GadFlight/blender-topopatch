@@ -18,10 +18,8 @@ pub(crate) mod plan;
 #[path = "region_repair.rs"]
 mod repair;
 
-type Moved = (usize, Point);
 const PARALLEL_ITEMS: usize = 4096;
 
-#[pyclass]
 pub struct Region {
     base: Vec<Point>,
     source_rows: HashMap<usize, usize>,
@@ -137,19 +135,6 @@ impl Region {
         }
         Ok(true)
     }
-    fn proposed(&self, moved: &[Moved]) -> Result<Vec<Point>, Error> {
-        let mut coords = self.base.clone();
-        for &(row, point) in moved {
-            if row >= coords.len() {
-                return Err(Error::Invalid("A moved vertex row is outside the region"));
-            }
-            if point.iter().any(|x| !x.is_finite()) {
-                return Err(Error::Invalid("A moved vertex position is not finite"));
-            }
-            coords[row] = point;
-        }
-        Ok(coords)
-    }
 }
 
 fn length(a: Point, b: Point) -> f64 {
@@ -189,281 +174,7 @@ pub(crate) fn suspects(region: &Region, rows: &[usize], coords: &[Point]) -> Vec
     }
 }
 
-fn folded_candidate(region: &Region, row: usize, coords: &[Point], fixed: &[bool]) -> bool {
-    let corners = &region.corners[row];
-    // Non-quads keep Blender's source triangulation in Python.
-    if corners.len() != 4 {
-        return true;
-    }
-    let normal = region.normals[row];
-    let area = region.areas[row];
-    if area <= 0.0 || !area.is_finite() || normal.iter().any(|x| !x.is_finite()) {
-        return true;
-    }
-    let [a, b, c, d] = std::array::from_fn(|i| corners[i]);
-    let triangle_normal = |a: usize, b: usize, c: usize, points: &[Point]| {
-        cross(sub(points[b], points[a]), sub(points[c], points[a]))
-    };
-    // Use edge products, not just the resulting cross length: cancellation can make
-    // a nearly collinear triangle's cross tiny while its rounding error is larger.
-    let cross_scale = |a: usize, b: usize, c: usize, points: &[Point]| {
-        vector_length(sub(points[b], points[a])) * vector_length(sub(points[c], points[a]))
-    };
-    let suspect = |[a, b, c]: [usize; 3]| {
-        let proposed = triangle_normal(a, b, c, coords);
-        let original = triangle_normal(a, b, c, &region.base);
-        let signed = vector_dot(normal, proposed);
-        let magnitude = vector_length(proposed);
-        let threshold = vector_dot(normal, original).abs() * 0.02;
-        let proposed_scale = cross_scale(a, b, c, coords).max(magnitude);
-        let original_scale = cross_scale(a, b, c, &region.base).max(vector_length(original));
-        let scale = (proposed_scale.max(original_scale) * vector_length(normal))
-            .max(signed.abs())
-            .max(threshold)
-            .max(1e-30);
-        let margin = scale * f64::from(f32::EPSILON) * 64.0;
-        if !signed.is_finite() || !magnitude.is_finite() || !margin.is_finite() {
-            return true;
-        }
-        if fixed[a] && fixed[b] && fixed[c] {
-            let limit = 0.04 * area;
-            let length_margin =
-                proposed_scale.max(limit).max(1e-30) * f64::from(f32::EPSILON) * 64.0;
-            signed <= margin && magnitude >= limit - length_margin
-        } else {
-            signed <= threshold + margin
-        }
-    };
-    let first = triangle_normal(a, b, c, coords);
-    let third = triangle_normal(a, d, c, coords);
-    let diagonal = vector_dot(first, third);
-    let first_scale = cross_scale(a, b, c, coords).max(vector_length(first));
-    let third_scale = cross_scale(a, d, c, coords).max(vector_length(third));
-    let margin = first_scale * third_scale * f64::from(f32::EPSILON) * 64.0;
-    if !diagonal.is_finite() || !margin.is_finite() {
-        return true;
-    }
-    // A nearly degenerate diagonal gets both possibilities; Python selects the exact one.
-    if diagonal > margin {
-        suspect([a, b, d]) || suspect([b, c, d])
-    } else if diagonal < -margin {
-        suspect([a, b, c]) || suspect([a, c, d])
-    } else {
-        suspect([a, b, c]) || suspect([a, c, d]) || suspect([a, b, d]) || suspect([b, c, d])
-    }
-}
-
 impl Region {
-    /// Mark validated region rows as fixed; `message` names the caller's invalid input.
-    fn fixed_mask(&self, rows: Vec<usize>, message: &'static str) -> PyResult<Vec<bool>> {
-        let mut fixed = vec![false; self.base.len()];
-        for row in rows {
-            *fixed
-                .get_mut(row)
-                .ok_or_else(|| PyValueError::new_err(message))? = true;
-        }
-        Ok(fixed)
-    }
-}
-
-#[pymethods]
-impl Region {
-    #[new]
-    fn new() -> Self {
-        Region {
-            base: Vec::new(),
-            source_rows: HashMap::new(),
-            source_edges: HashSet::new(),
-            source: None,
-            normals: Vec::new(),
-            areas: Vec::new(),
-            corners: Vec::new(),
-            edges: Vec::new(),
-        }
-    }
-
-    fn add_source_faces(
-        &mut self,
-        py: Python<'_>,
-        mesh: &MeshInput,
-        faces: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<(usize, Vec<(usize, usize)>)> {
-        if !crate::budget::valid_seconds(seconds)
-            || faces.iter().any(|&f| f >= mesh.topology.offsets.len() - 1)
-        {
-            return Err(Error::Invalid("Invalid source face registration").into());
-        }
-        let (normals, areas) = py.detach(|| {
-            let budget = crate::budget::Budget::start(seconds);
-            let mut normals = Vec::with_capacity(faces.len());
-            let mut areas = Vec::with_capacity(faces.len());
-            let mut points = Vec::new();
-            for &f in &faces {
-                budget.check()?;
-                points.clear();
-                points.extend(
-                    mesh.topology
-                        .face_vertices(f)
-                        .iter()
-                        .map(|&v| std::array::from_fn(|k| mesh.positions[3 * v as usize + k])),
-                );
-                normals.push(crate::validation::polygon_normal(&points));
-                areas.push(crate::validation::mathutils_area(&points));
-            }
-            Ok::<_, Error>((normals, areas))
-        })?;
-        self.add_mesh_faces(mesh, faces, normals, areas)
-    }
-    fn references(&self, rows: Vec<usize>) -> PyResult<Vec<(Point, f64)>> {
-        if rows.iter().any(|&f| f >= self.normals.len()) {
-            return Err(Error::Invalid("Unknown registered face").into());
-        }
-        Ok(rows
-            .into_iter()
-            .map(|f| (self.normals[f], self.areas[f]))
-            .collect())
-    }
-
-    fn repair(
-        &self,
-        py: Python<'_>,
-        rows: Vec<usize>,
-        moved: Vec<Moved>,
-        fixed_rows: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<(bool, Vec<Moved>)> {
-        if !crate::budget::valid_seconds(seconds)
-            || rows.iter().any(|&f| f >= self.normals.len())
-            || rows.iter().collect::<HashSet<_>>().len() != rows.len()
-        {
-            return Err(Error::Invalid("Invalid repair region faces").into());
-        }
-        let fixed = self.fixed_mask(fixed_rows, "A fixed vertex row is outside the region")?;
-        py.detach(|| repair::run(self, &rows, &moved, &fixed, seconds))
-            .map_err(Into::into)
-    }
-
-    /// Repair and close registered reflection orbits after each sweep, without Python callbacks.
-    #[allow(clippy::too_many_arguments)]
-    fn repair_projected(
-        &self,
-        py: Python<'_>,
-        rows: Vec<usize>,
-        moved: Vec<Moved>,
-        fixed_rows: Vec<usize>,
-        orbits: &crate::orbits::Orbits,
-        mapping: Vec<(usize, usize)>,
-        tolerance: f64,
-        seconds: Option<f64>,
-    ) -> PyResult<(bool, Vec<Moved>, Option<crate::orbits::Failure>)> {
-        if !crate::budget::valid_seconds(seconds)
-            || rows.iter().any(|&f| f >= self.normals.len())
-            || rows.iter().collect::<HashSet<_>>().len() != rows.len()
-        {
-            return Err(Error::Invalid("Invalid reflected repair faces").into());
-        }
-        let fixed = self.fixed_mask(fixed_rows, "A fixed vertex row is outside the region")?;
-        py.detach(|| {
-            repair::run_reflected(
-                self,
-                &rows,
-                &moved,
-                &fixed,
-                repair::Reflection {
-                    orbits,
-                    mapping: &mapping,
-                    tolerance,
-                    boundary: None,
-                },
-                seconds,
-            )
-        })
-        .map_err(Into::into)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn validate_pinned(
-        &self,
-        py: Python<'_>,
-        rows: Vec<usize>,
-        moved: Vec<Moved>,
-        inside: Vec<usize>,
-        normal: Point,
-        reference: Option<Vec<Moved>>,
-        seconds: Option<f64>,
-    ) -> PyResult<Option<usize>> {
-        if !crate::budget::valid_seconds(seconds)
-            || rows.iter().chain(&inside).any(|&f| f >= self.normals.len())
-            || normal.iter().any(|v| !v.is_finite())
-        {
-            return Err(Error::Invalid("Invalid pinned face rows").into());
-        }
-        py.detach(|| {
-            let budget = crate::budget::Budget::start(seconds);
-            budget.check()?;
-            let coordinates = self.proposed(&moved)?;
-            let reference = reference
-                .as_ref()
-                .map(|rows| self.proposed(rows))
-                .transpose()?;
-            let inside: HashSet<_> = inside.into_iter().collect();
-            let mut points = Vec::new();
-            let mut base = Vec::new();
-            let mut scratch = crate::validation::PolygonCheck::default();
-            for f in rows {
-                budget.check()?;
-                let corners = &self.corners[f];
-                points.clear();
-                points.extend(corners.iter().map(|&v| coordinates[v]));
-                let is_inside = inside.contains(&f);
-                let normal = if is_inside { normal } else { self.normals[f] };
-                let area = if is_inside && let Some(reference) = &reference {
-                    base.clear();
-                    base.extend(corners.iter().map(|&v| reference[v]));
-                    crate::validation::mathutils_area(&base)
-                } else {
-                    self.areas[f]
-                };
-                if crate::screening::suspect(normal, area, &points)
-                    && !crate::validation::canonical_polygon(
-                        &points,
-                        normal,
-                        area,
-                        &mut scratch,
-                        &|| budget.check(),
-                    )?
-                {
-                    return Ok(Some(f));
-                }
-            }
-            Ok::<_, Error>(None)
-        })
-        .map_err(Into::into)
-    }
-
-    fn valid(
-        &self,
-        py: Python<'_>,
-        rows: Vec<usize>,
-        moved: Vec<Moved>,
-        fixed_rows: Vec<usize>,
-        intrinsic: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<bool> {
-        if !crate::budget::valid_seconds(seconds) || rows.iter().any(|&f| f >= self.normals.len()) {
-            return Err(Error::Invalid("Invalid region validation rows").into());
-        }
-        let fixed = self.fixed_mask(fixed_rows, "A fixed vertex row is outside the region")?;
-        py.detach(|| {
-            let budget = crate::budget::Budget::start(seconds);
-            budget.check()?;
-            let coordinates = self.proposed(&moved)?;
-            self.valid_points(&rows, &coordinates, &fixed, intrinsic, budget.remaining())
-        })
-        .map_err(Into::into)
-    }
-
     /// Register source faces once. Normals/areas retain Blender's reference semantics.
     fn add_mesh_faces(
         &mut self,
@@ -532,57 +243,54 @@ impl Region {
         self.areas.extend(areas);
         Ok((start, mappings))
     }
+}
 
-    /// Screen and measure one proposal without a second Python upload or coordinate copy.
-    fn assess(
-        &self,
-        py: Python<'_>,
-        rows: Vec<usize>,
-        moved: Vec<Moved>,
-        fixed_rows: Vec<usize>,
-    ) -> PyResult<(f64, Vec<usize>)> {
-        if rows.iter().any(|&row| row >= self.normals.len()) {
-            return Err(PyValueError::new_err("A face row is outside the region"));
+impl Region {
+    pub(crate) fn new() -> Self {
+        Region {
+            base: Vec::new(),
+            source_rows: HashMap::new(),
+            source_edges: HashSet::new(),
+            source: None,
+            normals: Vec::new(),
+            areas: Vec::new(),
+            corners: Vec::new(),
+            edges: Vec::new(),
         }
-        let fixed = self.fixed_mask(fixed_rows, "A fixed vertex row is outside the region")?;
-        let coords = self.proposed(&moved).map_err(PyErr::from)?;
-        Ok(py.detach(move || {
-            let edges = self.active_edges(&rows);
-            (
-                worst_stretch(&coords, &fixed, &edges),
-                suspects(self, &rows, &coords),
-            )
-        }))
     }
 
-    /// Conservative polygon/fold screening over one coordinate upload.
-    fn repair_candidates(
-        &self,
+    pub(crate) fn add_source_faces(
+        &mut self,
         py: Python<'_>,
-        rows: Vec<usize>,
-        moved: Vec<Moved>,
-        fixed_rows: Vec<usize>,
-        screen_polygons: bool,
-    ) -> PyResult<(Vec<usize>, Vec<usize>)> {
-        if rows.iter().any(|&row| row >= self.normals.len()) {
-            return Err(PyValueError::new_err("A repair row is outside the region"));
+        mesh: &MeshInput,
+        faces: Vec<usize>,
+        seconds: Option<f64>,
+    ) -> PyResult<(usize, Vec<(usize, usize)>)> {
+        if !crate::budget::valid_seconds(seconds)
+            || faces.iter().any(|&f| f >= mesh.topology.offsets.len() - 1)
+        {
+            return Err(Error::Invalid("Invalid source face registration").into());
         }
-        let fixed = self.fixed_mask(fixed_rows, "A repair row is outside the region")?;
-        let coords = self.proposed(&moved).map_err(PyErr::from)?;
-        Ok(py.detach(move || {
-            let polygons = if screen_polygons {
-                suspects(self, &rows, &coords)
-            } else {
-                Vec::new()
-            };
-            let check = |&row: &usize| folded_candidate(self, row, &coords, &fixed);
-            let folded = if rows.len() >= PARALLEL_ITEMS {
-                rows.par_iter().copied().filter(|row| check(row)).collect()
-            } else {
-                rows.iter().copied().filter(|row| check(row)).collect()
-            };
-            (polygons, folded)
-        }))
+        let (normals, areas) = py.detach(|| {
+            let budget = crate::budget::Budget::start(seconds);
+            let mut normals = Vec::with_capacity(faces.len());
+            let mut areas = Vec::with_capacity(faces.len());
+            let mut points = Vec::new();
+            for &f in &faces {
+                budget.check()?;
+                points.clear();
+                points.extend(
+                    mesh.topology
+                        .face_vertices(f)
+                        .iter()
+                        .map(|&v| std::array::from_fn(|k| mesh.positions[3 * v as usize + k])),
+                );
+                normals.push(crate::validation::polygon_normal(&points));
+                areas.push(crate::validation::mathutils_area(&points));
+            }
+            Ok::<_, Error>((normals, areas))
+        })?;
+        self.add_mesh_faces(mesh, faces, normals, areas)
     }
 }
 
@@ -602,7 +310,8 @@ mod tests {
     #[test]
     fn stretch_ignores_edges_with_both_ends_fixed() {
         let region = square_region();
-        let coords = region.proposed(&[(2, [3., 1., 0.])]).unwrap();
+        let mut coords = region.base.clone();
+        coords[2] = [3., 1., 0.];
         assert_eq!(worst_stretch(&coords, &[false; 4], &region.edges), 3.0);
         // Fixing rows 2 and 3 drops edge 2-3; edge 1-2 now spans (1,0)-(3,1).
         assert_eq!(
@@ -614,30 +323,11 @@ mod tests {
     #[test]
     fn crossed_proposal_is_suspect_and_valid_is_not() {
         let region = square_region();
-        let valid = region.proposed(&[]).unwrap();
-        assert!(suspects(&region, &[0], &valid).is_empty());
-        let crossed = region
-            .proposed(&[(1, [0., 1., 0.]), (3, [1., 0., 0.])])
-            .unwrap();
+        assert!(suspects(&region, &[0], &region.base).is_empty());
+        let mut crossed = region.base.clone();
+        crossed[1] = [0., 1., 0.];
+        crossed[3] = [1., 0., 0.];
         assert_eq!(suspects(&region, &[0], &crossed), vec![0]);
-        assert!(region.proposed(&[(9, [0.; 3])]).is_err());
-    }
-
-    #[test]
-    fn fold_screen_respects_pins_and_diagonal_changes() {
-        let region = square_region();
-        assert!(!folded_candidate(&region, 0, &region.base, &[false; 4]));
-        let crossed = region
-            .proposed(&[(1, [0., 1., 0.]), (3, [1., 0., 0.])])
-            .unwrap();
-        assert!(folded_candidate(&region, 0, &crossed, &[false; 4]));
-        let compressed: Vec<Point> = region
-            .base
-            .iter()
-            .map(|p| [p[0] * 0.001, p[1], p[2]])
-            .collect();
-        assert!(folded_candidate(&region, 0, &compressed, &[false; 4]));
-        assert!(!folded_candidate(&region, 0, &compressed, &[true; 4]));
     }
 
     #[test]

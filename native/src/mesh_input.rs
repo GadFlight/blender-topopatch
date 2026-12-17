@@ -4,7 +4,6 @@ use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyBufferError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
 use std::ffi::c_int;
 use std::sync::{Arc, OnceLock};
 
@@ -147,10 +146,6 @@ pub(crate) fn shared_composition(
         context.shared(),
     ))
 }
-pub(crate) fn composition(result: crate::splice::Composed) -> PyResult<Composition> {
-    shared_composition(&composed_context(result)?)
-}
-
 enum MeshStorage {
     Positions(Arc<Vec<f32>>),
     Topology(Arc<Topology>, usize),
@@ -348,13 +343,6 @@ impl Incidence {
     pub(crate) fn at(&self, row: usize) -> &[i32] {
         &self.edges[self.offsets[row] as usize..self.offsets[row + 1] as usize]
     }
-
-    fn buffers(&self) -> (IndexBuffer, IndexBuffer) {
-        (
-            IndexBuffer::shared(Arc::clone(&self.offsets)),
-            IndexBuffer::shared(Arc::clone(&self.edges)),
-        )
-    }
 }
 
 /// Packed polygon rows: offsets start at 0, end at the corner count, every polygon has at
@@ -524,63 +512,6 @@ impl MeshInput {
         })
         .map_err(Into::into)
     }
-    #[allow(clippy::too_many_arguments)]
-    fn relax_outward(
-        &self,
-        py: Python<'_>,
-        context: &crate::repair_topology::RepairContext,
-        ring: Vec<usize>,
-        interior: std::collections::HashSet<usize>,
-        layers: usize,
-        move_boundary: bool,
-        maps: &Bound<'_, PyAny>,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<(usize, crate::Point)>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid outward relaxation budget").into());
-        }
-        let maps = crate::source_constraints::read_maps(
-            py,
-            maps,
-            &self.topology,
-            self.positions.len() / 3,
-            &crate::budget::Budget::start(seconds),
-        )?;
-        py.detach(|| {
-            crate::local_relaxation::outward::plan(
-                self,
-                context,
-                &ring,
-                &interior,
-                layers,
-                move_boundary,
-                maps,
-                seconds,
-            )
-        })
-    }
-    fn local_relaxation(
-        &self,
-        py: Python<'_>,
-        moving: Vec<usize>,
-        extras: Vec<usize>,
-        neighbors: Option<std::collections::HashMap<usize, Vec<usize>>>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::local_relaxation::LocalRelaxation> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid source relaxation capture budget").into());
-        }
-        py.detach(|| {
-            crate::local_relaxation::LocalRelaxation::from_source(
-                self,
-                moving,
-                extras,
-                neighbors,
-                &crate::budget::Budget::start(seconds),
-            )
-        })
-        .map_err(Into::into)
-    }
 
     #[new]
     fn new(
@@ -591,14 +522,14 @@ impl MeshInput {
         corners: PyBuffer<i32>,
         corner_edges: PyBuffer<i32>,
     ) -> PyResult<Self> {
-        Self::from_owned(
-            read(py, positions, 3)?,
-            read(py, edges, 2)?,
-            read(py, offsets, 1)?,
-            read(py, corners, 1)?,
-            read(py, corner_edges, 1)?,
-        )
-        .map_err(Into::into)
+        let positions = read(py, positions, 3)?;
+        let edges = read(py, edges, 2)?;
+        let offsets = read(py, offsets, 1)?;
+        let corners = read(py, corners, 1)?;
+        let corner_edges = read(py, corner_edges, 1)?;
+        // Validation is pure; other engine threads may be waiting for Python.
+        py.detach(|| Self::from_owned(positions, edges, offsets, corners, corner_edges))
+            .map_err(Into::into)
     }
 
     /// New coordinates share immutable topology and its already constructed incidence.
@@ -612,217 +543,6 @@ impl MeshInput {
             owner: MeshStorage::Positions(mesh.positions.clone()),
         };
         Ok((mesh, buffer))
-    }
-
-    /// New coordinates share immutable topology and its already constructed incidence.
-    fn with_positions(&self, py: Python<'_>, positions: PyBuffer<f32>) -> PyResult<Self> {
-        let positions = read(py, positions, 3)?;
-        if positions.len() != self.positions.len() {
-            return Err(PyValueError::new_err("Position count changed topology"));
-        }
-        Ok(Self {
-            positions: Arc::new(positions),
-            topology: Arc::clone(&self.topology),
-        })
-    }
-
-    /// Adaptive graph assembly shares this capture and its lazy incidence tables.
-    fn adaptive_context(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        hidden: PyBuffer<u8>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::graph_context::GraphContext> {
-        let hidden = read(py, hidden, 1)?;
-        py.detach(|| {
-            crate::neighborhood::build(self, &ring, &hidden, seconds)
-                .map(crate::graph_context::GraphContext::captured)
-                .map_err(Into::into)
-        })
-    }
-
-    /// Both vertex tables share the caches used by adaptive graph acquisition.
-    fn incident_vertex_buffers(&self, py: Python<'_>) -> PyResult<Vec<IndexBuffer>> {
-        py.detach(|| {
-            self.prepare_neighborhood(&|| Ok(()))?;
-            let source = &self.topology;
-            let (edge_offsets, edges) = source.vertex_edges.get().unwrap().buffers();
-            let (face_offsets, faces) = source.vertex_faces.get().unwrap().buffers();
-            Ok(vec![edge_offsets, edges, face_offsets, faces])
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn surface_projector(
-        &self,
-        py: Python<'_>,
-        hidden_vertices: PyBuffer<u8>,
-        hidden_faces: PyBuffer<u8>,
-        region: Vec<usize>,
-        boundary: Vec<crate::Point>,
-        normal: crate::Point,
-        factor: f64,
-        local_only: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::surface_projector::SurfaceProjector> {
-        let (hv, hf) = (read(py, hidden_vertices, 1)?, read(py, hidden_faces, 1)?);
-        py.detach(|| {
-            crate::surface_projector::SurfaceProjector::from_mesh(
-                self, hv, hf, region, boundary, normal, factor, local_only, seconds,
-            )
-        })
-        .map_err(Into::into)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn inner_targets(
-        &self,
-        py: Python<'_>,
-        faces: Vec<usize>,
-        ring: Vec<usize>,
-        fixed: Vec<(usize, crate::Point)>,
-        hidden_vertices: PyBuffer<u8>,
-        hidden_edges: PyBuffer<u8>,
-        hidden_faces: PyBuffer<u8>,
-        seconds: Option<f64>,
-    ) -> PyResult<(Vec<(usize, crate::Point)>, usize)> {
-        let (vertices, edges, faces_hidden) = (
-            read(py, hidden_vertices, 1)?,
-            read(py, hidden_edges, 1)?,
-            read(py, hidden_faces, 1)?,
-        );
-        let flags = crate::inner::Flags {
-            vertices: &vertices,
-            edges: &edges,
-            faces: &faces_hidden,
-        };
-        crate::inner::targets(self, py, flags, faces, ring, fixed, true, seconds, None)
-    }
-
-    /// Ordinary source correspondence over retained topology and positions.
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(ring, faces, normal, masks, moved, seconds, concave_chart=true))]
-    fn surface_coordinates(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        faces: Vec<usize>,
-        normal: crate::Point,
-        masks: Vec<u8>,
-        moved: std::collections::HashMap<usize, crate::Point>,
-        seconds: Option<f64>,
-        concave_chart: bool,
-    ) -> PyResult<Option<crate::surface_coordinates::Chart>> {
-        py.detach(|| {
-            crate::surface_coordinates::prepare(
-                self,
-                &ring,
-                &faces,
-                normal,
-                &masks,
-                &moved,
-                concave_chart,
-                seconds,
-            )
-        })
-        .map_err(Into::into)
-    }
-
-    /// Whole-face alternatives over retained topology; no vertex coordinates cross this call.
-    fn boundary_variants(
-        &self,
-        py: Python<'_>,
-        faces: Vec<usize>,
-        hidden: PyBuffer<u8>,
-        seconds: Option<f64>,
-    ) -> PyResult<Vec<Vec<usize>>> {
-        let hidden = read(py, hidden, 1)?;
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid boundary recovery budget").into());
-        }
-        let budget = crate::budget::Budget::start(seconds);
-        py.detach(|| {
-            crate::border_recovery::variants(&self.topology, &faces, &hidden, &budget)
-                .map(|rows| rows.into_iter().collect())
-                .map_err(Into::into)
-        })
-    }
-
-    fn border_recoveries(
-        &self,
-        py: Python<'_>,
-        faces: Vec<usize>,
-        hidden: PyBuffer<u8>,
-        seconds: Option<f64>,
-        singles_first: bool,
-        original: bool,
-    ) -> PyResult<crate::border_recovery::BorderRecoveries> {
-        let hidden = read(py, hidden, 1)?;
-        py.detach(|| {
-            crate::border_recovery::BorderRecoveries::new(
-                &self.topology,
-                faces,
-                &hidden,
-                seconds,
-                singles_first,
-                original,
-            )
-            .map_err(Into::into)
-        })
-    }
-
-    /// Face traversal needs only edge-to-face rows, not full vertex neighborhoods.
-    fn incident_face_buffers(&self, py: Python<'_>) -> (IndexBuffer, IndexBuffer) {
-        py.detach(|| {
-            let source = &self.topology;
-            source.edge_faces().buffers()
-        })
-    }
-
-    /// One connected face fan, no wire or overfull edges; boundary fans are allowed.
-    fn manifold_flags<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        let flags = py.detach(|| self.topology.manifold_flags());
-        PyBytes::new(py, &flags)
-    }
-
-    /// Displayed polygon area and independently triangulated surface area/centroid.
-    fn measure_surface(
-        &self,
-        py: Python<'_>,
-        mut faces: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<(f64, f64, (f64, f64, f64))> {
-        if faces.is_empty()
-            || faces.iter().any(|&f| f >= self.topology.offsets.len() - 1)
-            || !crate::budget::valid_seconds(seconds)
-        {
-            return Err(PyValueError::new_err("Invalid surface measurement rows"));
-        }
-        faces.sort_unstable();
-        faces.dedup();
-        py.detach(|| {
-            let budget = crate::budget::Budget::start(seconds);
-            budget.check()?;
-            crate::mesh_measure::surface(self, &faces, &budget)
-        })
-        .map_err(Into::into)
-    }
-
-    fn circle_patch(
-        &self,
-        py: Python<'_>,
-        ring: Vec<usize>,
-        faces: Vec<usize>,
-        seconds: Option<f64>,
-    ) -> PyResult<crate::circle_patch::CirclePatch> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(PyValueError::new_err("Invalid Exact Circle budget"));
-        }
-        py.detach(|| {
-            crate::circle_patch::prepare(self, ring, faces, &crate::budget::Budget::start(seconds))
-        })
-        .map_err(Into::into)
     }
 }
 
@@ -885,64 +605,6 @@ impl Topology {
     }
 }
 impl Topology {
-    fn manifold_flags(&self) -> Vec<u8> {
-        // Each edge endpoint is a node. Face corners join the two incident nodes;
-        // disconnected fans at a shared vertex consequently retain distinct roots.
-        fn root(parent: &mut [usize], mut node: usize) -> usize {
-            while parent[node] != node {
-                parent[node] = parent[parent[node]];
-                node = parent[node];
-            }
-            node
-        }
-        let mut parent: Vec<usize> = (0..self.edges.len()).collect();
-        let mut users = vec![0usize; self.edges.len() / 2];
-        for face in self.offsets.windows(2) {
-            let start = face[0] as usize;
-            let end = face[1] as usize;
-            for corner in start..end {
-                let vertex = self.corners[corner];
-                let edge = self.corner_edges[corner] as usize;
-                let previous =
-                    self.corner_edges[if corner == start { end - 1 } else { corner - 1 }] as usize;
-                users[edge] += 1;
-                let a = edge * 2 + usize::from(self.edges[edge * 2] != vertex);
-                let b = previous * 2 + usize::from(self.edges[previous * 2] != vertex);
-                let a = root(&mut parent, a);
-                let b = root(&mut parent, b);
-                parent[a] = b;
-            }
-        }
-        let mut flags = vec![1; self.vertices];
-        let mut boundaries = vec![0u8; self.vertices];
-        let mut roots = vec![None; self.vertices];
-        for (node, &vertex) in self.edges.iter().enumerate() {
-            let vertex = vertex as usize;
-            let count = users[node / 2];
-            if count == 0 || count > 2 {
-                flags[vertex] = 0;
-            }
-            if count == 1 {
-                boundaries[vertex] = boundaries[vertex].saturating_add(1);
-                if boundaries[vertex] > 2 {
-                    flags[vertex] = 0;
-                }
-            }
-            let component = root(&mut parent, node);
-            match roots[vertex] {
-                None => roots[vertex] = Some(component),
-                Some(previous) if previous != component => flags[vertex] = 0,
-                _ => {}
-            }
-        }
-        for (vertex, component) in roots.iter().enumerate() {
-            if component.is_none() {
-                flags[vertex] = 0;
-            }
-        }
-        flags
-    }
-
     /// The owning face of each corner, in corner order.
     pub(crate) fn corner_faces(&self) -> impl Iterator<Item = usize> + '_ {
         self.offsets
@@ -996,29 +658,6 @@ impl Topology {
         }
         Ok(())
     }
-}
-
-#[pyfunction]
-pub fn selected_rows(
-    py: Python<'_>,
-    selected: PyBuffer<u8>,
-    hidden: PyBuffer<u8>,
-) -> PyResult<Vec<usize>> {
-    let selected = read(py, selected, 1)?;
-    let hidden = read(py, hidden, 1)?;
-    if selected.len() != hidden.len() {
-        return Err(PyValueError::new_err(
-            "Selection and visibility sizes differ",
-        ));
-    }
-    Ok(py.detach(|| {
-        selected
-            .iter()
-            .zip(&hidden)
-            .enumerate()
-            .filter_map(|(row, (&select, &hide))| (select != 0 && hide == 0).then_some(row))
-            .collect()
-    }))
 }
 
 impl MeshInput {

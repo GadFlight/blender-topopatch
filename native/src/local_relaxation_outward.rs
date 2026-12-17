@@ -151,7 +151,7 @@ pub(crate) fn plan(
     )?;
     owner.reflection.as_mut().unwrap().all = true;
     let tolerance = super::source::tolerance(&owner, ring, &budget)?;
-    let points = match owner.run_owned(tolerance, true, None, &budget) {
+    let points = match owner.run_owned(tolerance, true, None, super::sweep_passes(true), &budget) {
         Ok(points) => points,
         Err(Failure::Calculation(error)) => return Err(error.into()),
         Err(Failure::Projection(_)) => {

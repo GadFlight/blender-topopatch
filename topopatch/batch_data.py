@@ -2,6 +2,7 @@
 from collections.abc import Buffer,Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from math import sqrt
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 import numpy as np
@@ -9,8 +10,8 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from .adaptive_topology import Point
 from .geometry_core import remaining_seconds
-from .analysis_engine import (Engine, NativeDiskInput, NativeMesh, NativeRepair, NativeRegionContext,
-                              NativePolygonShape,NativeCircleCoordinates,NativeSourceConstraints,
+from .analysis_engine import (Engine, NativeMesh, NativeRegionContext,
+                              NativeSourceConstraints,
                               current_engine, using_native)
 
 if TYPE_CHECKING:
@@ -32,6 +33,22 @@ class Surface:
                    for a,b,c in self.triangles)
 
     @cached_property
+    def planar_normal(self) -> Point | None:
+        if not self.triangles:
+            return None
+        points = tuple(map(Vector,self.points))
+        normals = [(points[b]-points[a]).cross(points[c]-points[a])
+                   for a,b,c in self.triangles]
+        normal = sum(normals,Vector()).normalized()
+        origin=points[self.triangles[0][0]]
+        offsets=[points[v]-origin for v in {v for face in self.triangles for v in face}]
+        height=max(abs(p.dot(normal)) for p in offsets)
+        span=sqrt(max(p.length_squared for p in offsets))
+        if height<=1e-6*span and all(n.dot(normal)>0. for n in normals):
+            return normal.x,normal.y,normal.z
+        return None
+
+    @cached_property
     def samples(self) -> tuple[Vector,...]:
         points = tuple(map(Vector,self.points))
         corners = tuple(points[i] for i in sorted({i for tri in self.triangles for i in tri}))
@@ -40,9 +57,6 @@ class Surface:
 
 
 def cycle_keys(cycles: list[tuple[int, ...]]) -> list[tuple[int, ...]]:
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        return [tuple(key) for key in engine.face_cycle_keys(cycles)]
     keys: list[tuple[int, ...]] = []
     for cycle in cycles:
         start = cycle.index(min(cycle))
@@ -115,7 +129,6 @@ class MeshData:
     _edges_ready: bool = False
     _neighbors_ready: bool = False
     _native: NativeMesh | None = field(default=None, init=False, repr=False)
-    row_sources: dict[tuple[object,...],NativeDiskInput] = field(default_factory=dict,init=False,repr=False)
     row_surfaces: dict[tuple[tuple[int,...],tuple[int,...]],Surface] = field(
         default_factory=dict,init=False,repr=False)
     # Python fallback: inset ring counts whose every grid core was refused. The refusal
@@ -124,13 +137,9 @@ class MeshData:
     inset_refusals: dict[object,tuple[str,int]] = field(default_factory=dict,init=False,repr=False)
     inset_trials: dict[object,dict[tuple[int,int,bool | None],tuple[str,int]]] = field(
         default_factory=dict,init=False,repr=False)
-    _native_topology: NativeMesh | None = field(default=None, init=False, repr=False)
     _native_engine: Engine | None = field(default=None, init=False, repr=False)
-    _native_repair: NativeRepair | None = field(default=None, init=False, repr=False)
-    _native_repair_engine: Engine | None = field(default=None, init=False, repr=False)
     _native_regions: NativeRegionContext | None = field(default=None, init=False, repr=False)
     _native_regions_engine: Engine | None = field(default=None, init=False, repr=False)
-    _native_regions_template: NativeRegionContext | None = field(default=None, init=False, repr=False)
     _source_maps: tuple[Engine,tuple[tuple[int,Integers],...],NativeSourceConstraints] | None = field(
         default=None,init=False,repr=False)
 
@@ -170,21 +179,6 @@ class MeshData:
             result._native_regions,result._native_regions_engine = regions,engine
         return result
 
-    def native_repair(self, deadline: float | None = None) -> NativeRepair | None:
-        """Share immutable eligibility/repair indices across consumers of this exact phase."""
-        engine = current_engine() if using_native() else None
-        if engine is None:
-            return None
-        if self._native_repair is not None and self._native_repair_engine is engine:
-            return self._native_repair
-        if self._native_repair_engine is not engine:
-            context = self.native_regions(deadline)
-            assert context is not None
-            self._native_repair = context.repair_context(
-                remaining_seconds(deadline))
-            self._native_repair_engine = engine
-        return self._native_repair
-
     def native_regions(self, deadline: float | None = None) -> NativeRegionContext | None:
         """Retain immutable selection/visibility and source incidence for region consumers."""
         engine = current_engine() if using_native() else None
@@ -193,14 +187,10 @@ class MeshData:
         if self._native_regions is None or self._native_regions_engine is not engine:
             mesh = self.native_input()
             assert mesh is not None
-            if self._native_regions_template is not None and self._native_engine is engine:
-                self._native_regions = self._native_regions_template.repositioned(mesh)
-                self._native_regions_template = None
-            else:
-                flags = self.source.flags
-                self._native_regions = mesh.region_context([flags[name].view(np.uint8) for name in
-                    ('.hide_vert','.hide_edge','.hide_poly','.select_vert','.select_edge','.select_poly')],
-                    remaining_seconds(deadline))
+            flags = self.source.flags
+            self._native_regions = mesh.region_context([flags[name].view(np.uint8) for name in
+                ('.hide_vert','.hide_edge','.hide_poly','.select_vert','.select_edge','.select_poly')],
+                remaining_seconds(deadline))
             self._native_regions_engine = engine
         return self._native_regions
 
@@ -216,11 +206,8 @@ class MeshData:
             return None
         if self._native is None or self._native_engine is not engine:
             source = self.source
-            self._native = (self._native_topology.with_positions(source.positions)
-                if self._native_topology is not None and self._native_engine is engine else
-                engine.MeshInput(source.positions, source.edges, source.face_offsets,
-                                 source.corner_vertices, source.corner_edges))
-            self._native_topology = None
+            self._native = engine.MeshInput(source.positions, source.edges, source.face_offsets,
+                                            source.corner_vertices, source.corner_edges)
             self._native_engine = engine
         return self._native
 
@@ -239,19 +226,11 @@ class MeshData:
             return
         mesh = self.source
         self.index_edges()
-        native = self.native_input()
-        if native is None:
-            self.vertex_edges = Incidence.build(
-                mesh.edges.reshape(-1), np.repeat(np.arange(len(mesh.edges), dtype=np.int32), 2),
-                len(mesh.positions))
-            self.vertex_faces = Incidence.build(mesh.corner_vertices, self.corner_faces,
-                                                len(mesh.positions))
-        else:
-            offsets, rows, face_offsets, faces = native.incident_vertex_buffers()
-            self.vertex_edges = Incidence(np.frombuffer(offsets, dtype=np.int32),
-                                          np.frombuffer(rows, dtype=np.int32))
-            self.vertex_faces = Incidence(np.frombuffer(face_offsets, dtype=np.int32),
-                                          np.frombuffer(faces, dtype=np.int32))
+        self.vertex_edges = Incidence.build(
+            mesh.edges.reshape(-1), np.repeat(np.arange(len(mesh.edges), dtype=np.int32), 2),
+            len(mesh.positions))
+        self.vertex_faces = Incidence.build(mesh.corner_vertices, self.corner_faces,
+                                            len(mesh.positions))
         hidden = mesh.flags['.hide_vert'].copy()
         np.logical_or.at(hidden, mesh.corner_vertices, mesh.flags['.hide_poly'][self.corner_faces])
         self.hidden = frozen(hidden)
@@ -267,14 +246,8 @@ class MeshData:
         """Face traversal needs edge incidence, not every vertex neighborhood."""
         if not self._edges_ready:
             _ = self.face_rows()
-            native = self.native_input()
-            if native is None:
-                self.edge_faces = Incidence.build(self.source.corner_edges, self.corner_faces,
-                                                  len(self.source.edges))
-            else:
-                offsets, rows = native.incident_face_buffers()
-                self.edge_faces = Incidence(np.frombuffer(offsets, dtype=np.int32),
-                                            np.frombuffer(rows, dtype=np.int32))
+            self.edge_faces = Incidence.build(self.source.corner_edges, self.corner_faces,
+                                              len(self.source.edges))
             self._edges_ready = True
 
     def index_neighbors(self) -> None:
@@ -322,7 +295,7 @@ class MeshData:
         return np.unique(self.vertex_faces.gather(np.asarray(vertices, dtype=np.int32)))
 
     def positioned(self, positions: Floats) -> 'MeshData':
-        """Derive coordinates while sharing ready immutable incidence and native topology."""
+        """Derive coordinates while sharing ready immutable incidence."""
         if positions.shape != self.source.positions.shape:
             raise ValueError('A coordinate phase must preserve the vertex array shape')
         result = MeshData(replace(self.source, positions=frozen(positions)))
@@ -336,17 +309,6 @@ class MeshData:
             result.vertex_edges, result.vertex_faces = self.vertex_edges, self.vertex_faces
             result.hidden, result.hidden_geometry = self.hidden, self.hidden_geometry
             result.open_rim, result._ready = self.open_rim, True
-        engine = current_engine() if using_native() else None
-        if engine is not None and self._native_engine is engine:
-            # Upload coordinates only if this phase actually enters Rust computation.
-            result._native_topology = (
-                self._native if self._native is not None else self._native_topology)
-            result._native_engine = engine
-            # Eligibility and neighborhood indices depend on topology/visibility, not positions.
-            result._native_repair = self._native_repair
-            result._native_repair_engine = self._native_repair_engine
-            result._native_regions_template = (self._native_regions if self._native_regions is not None
-                                               else self._native_regions_template)
         return result
 
     def updated(self, coordinates: dict[int,tuple[float,float,float]]) -> 'MeshData':
@@ -402,11 +364,16 @@ class MeshData:
                       '.select_poly': frozen(chosen)})
         result = self.positioned(coordinates)
         result.source = replace(result.source, flags=MappingProxyType(flags))
-        result._native_regions_template = None
         return result
 
     def bind_prepared(self, context:NativeRegionContext, mesh:NativeMesh,
-                      points:'Buffer', flags_view:list['Buffer'], engine:Engine) -> 'MeshData':
+                      points:'Buffer', flags_view:list['Buffer'], engine:Engine, *,
+                      rebind: bool = True) -> 'MeshData':
+        """Bind a prepared phase the Rust helper returned.
+
+        With `rebind` the source's mirror maps are bound to the phase through a new owner;
+        a caller whose Rust call returned the phase's owner binds that instead.
+        """
         names=('.hide_vert','.hide_edge','.hide_poly','.select_vert','.select_edge','.select_poly')
         flags=dict(self.source.flags)
         flags.update({name:np.frombuffer(buffer,dtype=np.bool_) for name,buffer in
@@ -415,7 +382,7 @@ class MeshData:
             positions=np.frombuffer(points,dtype=np.float32).reshape(-1,3),
             flags=MappingProxyType(flags)),mesh,engine,context)
         cached=self._source_maps
-        if cached is not None and cached[0] is engine:
+        if rebind and cached is not None and cached[0] is engine:
             result.bind_source_maps(cached[1],context.source_constraints(cached[2],None))
         return result
 
@@ -452,35 +419,20 @@ class CoordinatePlan:
 
 @dataclass(frozen=True)
 class Preparation:
-    """Coordinates and face selection passed between operations as arrays or a retained owner.
+    """Coordinates and face selection passed between operations as arrays.
 
     `original` holds the source selection flags the publication copy starts from, so the
     prepared selection can be written as a difference instead of element by element.
     """
-    coordinates: CoordinatePlan | None
+    coordinates: CoordinatePlan
     faces: Integers
     original: Mapping[str, Flags] | None = None
-    native: NativePolygonShape | NativeCircleCoordinates | None = None
 
     def plan(self) -> CoordinatePlan:
-        if self.coordinates is not None:
-            return self.coordinates
-        assert self.native is not None
-        return CoordinatePlan.from_positions({v:Vector(p) for v,p in self.native.positions()})
+        return self.coordinates
 
     def apply(self, data:MeshData, *, vertex_mode:bool, edge_mode:bool) -> MeshData:
-        engine=current_engine() if using_native() else None
-        if self.coordinates is None and self.native is not None and engine is not None:
-            source=data.native_regions()
-            assert source is not None
-            context,mesh,points,flags=self.native.prepared(source,self.faces,vertex_mode,edge_mode)
-            return data.bind_prepared(context,mesh,points,flags,engine)
         return data.prepared(self.plan(),self.faces,vertex_mode=vertex_mode,edge_mode=edge_mode)
-
-    @classmethod
-    def retained(cls, owner: NativePolygonShape | NativeCircleCoordinates,
-                 original: Mapping[str, Flags]) -> 'Preparation':
-        return cls(None, np.frombuffer(owner.faces_view(), dtype=np.int32), original, owner)
 
     @classmethod
     def capture(cls, positions: dict[int, Vector], faces: set[int], *,

@@ -29,64 +29,71 @@ pub(crate) fn repair(
         || flat.input.1.len() != shaped.input.1.len()
         || flat.input.2 != shaped.input.2
     {
-        return Err(Error::Invalid("Invalid retained Circle transition layouts").into());
+        return Err(Error::Invalid("Invalid retained TopoCircle transition layouts").into());
     }
     let budget = Budget::start(seconds);
-    ctx.prepare(&budget)?;
-    let origin = ctx.origin.as_ref().ok_or(Error::Invalid(
-        "Circle transition has no composed source maps",
-    ))?;
-    if origin.rings.len() != 1
-        || origin.created_vertices.len() != 1
-        || origin.created.len() != 1
-        || origin.rings[0].len() != flat.input.0
-    {
-        return Err(
-            Error::Invalid("Circle transition phase does not match its construction").into(),
-        );
-    }
-    crate::source_constraints::validate_maps(maps, origin.vertices.len(), &budget)?;
-    let ring: Vec<_> = origin.rings[0]
-        .iter()
-        .map(|&v| origin.vertices[v] as usize)
-        .collect();
-    let rows: Vec<_> = ring
-        .iter()
-        .copied()
-        .chain(origin.created_vertices[0].iter().map(|&v| v as usize))
-        .collect();
-    if rows.len() != flat.input.1.len()
-        || rows.iter().any(|&v| v >= ctx.flags.hidden_vertices.len())
-    {
-        return Err(Error::Invalid("Circle transition has invalid construction rows").into());
-    }
-    let indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-    let center = crate::vector::mean(shaped.input.1[..flat.input.0].iter().copied());
-    let radius = shaped.input.1[..ring.len()]
-        .iter()
-        .map(|&p| mathutils_length(sub(p, center)))
-        .sum::<f64>()
-        / ring.len() as f64;
-    if !radius.is_finite() || radius <= 1e-12 {
-        return Err(Error::Solve("The selection does not define a usable circle", 0).into());
-    }
-    let fixed: HashSet<_> = rows.iter().copied().collect();
-    let pinned: BTreeSet<_> = rows
-        .iter()
-        .flat_map(|&v| ctx.mesh.vertex_face_rows(v).iter().map(|&f| f as usize))
-        .filter(|&f| {
-            ctx.corners(f)
-                .iter()
-                .all(|&v| fixed.contains(&(v as usize)))
-        })
-        .collect();
-    let inside: HashSet<_> = origin.created[0].iter().map(|&f| f as usize).collect();
-    let normal = mathutils_normalized(cross(
-        sub(flat.input.1[1], flat.input.1[0]),
-        sub(flat.input.1[2], flat.input.1[1]),
-    ));
-    let failure = py.detach(|| {
+    // Concurrent searches may be waiting for Python: hold it only to build errors.
+    let (origin, ring, rows, radius, pinned, failure) = py.detach(|| {
+        ctx.prepare(&budget)?;
+        let origin = ctx.origin.as_ref().ok_or(Error::Invalid(
+            "TopoCircle transition has no composed source maps",
+        ))?;
+        if origin.rings.len() != 1
+            || origin.created_vertices.len() != 1
+            || origin.created.len() != 1
+            || origin.rings[0].len() != flat.input.0
+        {
+            return Err(Error::Invalid(
+                "TopoCircle transition phase does not match its construction",
+            ));
+        }
+        crate::source_constraints::validate_maps(maps, origin.vertices.len(), &budget)?;
+        let ring: Vec<_> = origin.rings[0]
+            .iter()
+            .map(|&v| origin.vertices[v] as usize)
+            .collect();
+        let rows: Vec<_> = ring
+            .iter()
+            .copied()
+            .chain(origin.created_vertices[0].iter().map(|&v| v as usize))
+            .collect();
+        if rows.len() != flat.input.1.len()
+            || rows.iter().any(|&v| v >= ctx.flags.hidden_vertices.len())
+        {
+            return Err(Error::Invalid(
+                "TopoCircle transition has invalid construction rows",
+            ));
+        }
+        let indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+        let center = crate::vector::mean(shaped.input.1[..flat.input.0].iter().copied());
+        let radius = shaped.input.1[..ring.len()]
+            .iter()
+            .map(|&p| mathutils_length(sub(p, center)))
+            .sum::<f64>()
+            / ring.len() as f64;
+        if !radius.is_finite() || radius <= 1e-12 {
+            return Err(Error::Solve(
+                "The selection does not define a usable circle",
+                0,
+            ));
+        }
+        let fixed: HashSet<_> = rows.iter().copied().collect();
+        let pinned: BTreeSet<_> = rows
+            .iter()
+            .flat_map(|&v| ctx.mesh.vertex_face_rows(v).iter().map(|&f| f as usize))
+            .filter(|&f| {
+                ctx.corners(f)
+                    .iter()
+                    .all(|&v| fixed.contains(&(v as usize)))
+            })
+            .collect();
+        let inside: HashSet<_> = origin.created[0].iter().map(|&f| f as usize).collect();
+        let normal = mathutils_normalized(cross(
+            sub(flat.input.1[1], flat.input.1[0]),
+            sub(flat.input.1[2], flat.input.1[1]),
+        ));
         let mut scratch = crate::validation::PolygonCheck::default();
+        let mut failure = None;
         for &f in &pinned {
             budget.check()?;
             let current: Vec<_> = ctx
@@ -124,66 +131,77 @@ pub(crate) fn repair(
                     &|| budget.check(),
                 )?
             {
-                return Ok(Some((is_inside, proposed, normal, area)));
+                let source = if is_inside {
+                    Vec::new()
+                } else {
+                    ctx.source_face_corners(f)
+                };
+                failure = Some(((is_inside, proposed, normal, area), source));
+                break;
             }
         }
-        Ok::<_, Error>(None)
+        Ok((origin, ring, rows, radius, pinned, failure))
     })?;
-    if let Some(failure) = failure {
+    if let Some((failure, source)) = failure {
         let error = crate::errors::SolveError::new_err(
-            "The Circle transition contains an invalid fixed face",
+            "The TopoCircle transition contains an invalid fixed face",
         );
-        crate::errors::failure(py, &error)?.pinned_face(py, failure)?;
+        let mut details = crate::errors::failure(py, &error)?;
+        details.pinned_face(py, failure)?;
+        details.vertices(py, source)?;
         return Err(error);
     }
-    let perimeter = (0..ring.len())
-        .map(|i| {
-            mathutils_length(sub(
-                ctx.point(ring[i]),
-                ctx.point(ring[(i + 1) % ring.len()]),
-            ))
-        })
-        .sum::<f64>();
-    if perimeter <= 1e-12 {
-        return Err(Error::Solve("The boundary has no measurable perimeter", 0).into());
-    }
-    let goal = (0..ring.len())
-        .map(|i| mathutils_length(sub(shaped.input.1[i], shaped.input.1[(i + 1) % ring.len()])))
-        .sum::<f64>();
-    let limit = 3. * (goal / perimeter).max(1.);
-    let context = ctx.eligibility(&budget)?;
-    let mut plan = RepairPlan::new(&ctx.mesh);
-    if !maps.is_empty() {
-        let active: Vec<_> = origin
-            .originals
-            .iter()
-            .map(|&v| u8::from(v >= 0 && !excluded.contains(&(v as usize))))
-            .collect();
-        let maps: Vec<_> = maps
-            .iter()
-            .map(|(axis, map)| {
-                let current: Vec<i32> = origin
-                    .originals
-                    .iter()
-                    .map(|&old| {
-                        if old < 0 {
-                            -1
-                        } else {
-                            let other = map[old as usize];
-                            if other < 0 {
+    let (limit, context, mut plan, mut diffusion) = py.detach(|| -> PyResult<_> {
+        let perimeter = (0..ring.len())
+            .map(|i| {
+                mathutils_length(sub(
+                    ctx.point(ring[i]),
+                    ctx.point(ring[(i + 1) % ring.len()]),
+                ))
+            })
+            .sum::<f64>();
+        if perimeter <= 1e-12 {
+            return Err(Error::Solve("The boundary has no measurable perimeter", 0).into());
+        }
+        let goal = (0..ring.len())
+            .map(|i| mathutils_length(sub(shaped.input.1[i], shaped.input.1[(i + 1) % ring.len()])))
+            .sum::<f64>();
+        let limit = 3. * (goal / perimeter).max(1.);
+        let context = ctx.eligibility(&budget)?;
+        let mut plan = RepairPlan::new(&ctx.mesh);
+        if !maps.is_empty() {
+            let active: Vec<_> = origin
+                .originals
+                .iter()
+                .map(|&v| u8::from(v >= 0 && !excluded.contains(&(v as usize))))
+                .collect();
+            let maps: Vec<_> = maps
+                .iter()
+                .map(|(axis, map)| {
+                    let current: Vec<i32> = origin
+                        .originals
+                        .iter()
+                        .map(|&old| {
+                            if old < 0 {
                                 -1
                             } else {
-                                origin.vertices[other as usize]
+                                let other = map[old as usize];
+                                if other < 0 {
+                                    -1
+                                } else {
+                                    origin.vertices[other as usize]
+                                }
                             }
-                        }
-                    })
-                    .collect();
-                (*axis, current)
-            })
-            .collect();
-        plan.phase_owned(maps, &context, active, ring.iter().copied().collect())?;
-    }
-    let mut diffusion = Diffusion::new(&ctx.mesh, radius * 1e-7)?;
+                        })
+                        .collect();
+                    (*axis, current)
+                })
+                .collect();
+            plan.phase_owned(maps, &context, active, ring.iter().copied().collect())?;
+        }
+        let diffusion = Diffusion::new(&ctx.mesh, radius * 1e-7)?;
+        Ok((limit, context, plan, diffusion))
+    })?;
     let outcome = plan.grow(
         py,
         &mut diffusion,

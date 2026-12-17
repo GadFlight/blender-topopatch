@@ -124,7 +124,7 @@ fn outer(
     let ring = &rings[chosen];
     let Some(axes) = axes(ctx, ring) else {
         return Err(Problem::vertices(
-            "The outer border does not define a stable facing direction for a replacement surface. This does not prove self-intersection.",
+            "Topopatch could not find a stable viewing direction to check which openings lie inside the outer border. Show Problem Vertices highlights that border.",
             ring.iter().copied(),
         ));
     };
@@ -139,8 +139,9 @@ fn outer(
             .iter()
             .any(|&e| ctx.ends(e).iter().any(|v| inner.contains(v)) && ctx.linked(e).len() != 1)
         {
-            return Err(Problem::message(
-                "There are unselected existing faces inside the selected area. Filling over them would create overlapping surfaces. Select the complete area to replace, including those faces.",
+            return Err(Problem::vertices(
+                "This opening borders existing unselected faces. Show Problem Vertices highlights its border. To replace those faces too, include them in the selection.",
+                inner,
             ));
         }
         if hole.iter().any(|v| vertices.contains(v)) {
@@ -149,8 +150,9 @@ fn outer(
             ));
         }
         if !inside(ctx, hole, ring, axes, budget)? {
-            return Err(Problem::message(
-                "One opening lies outside the apparent outer border when viewed toward the patch. Filling both would cross that border; Topopatch cannot tell which surface you intended to replace.",
+            return Err(Problem::vertices(
+                "In the projected view used to check the patch, an opening falls outside the apparent outer border. This can happen on curved surfaces. Show Problem Vertices highlights the opening.",
+                inner,
             ));
         }
     }
@@ -159,30 +161,24 @@ fn outer(
 fn expanded(
     ctx: &RegionContext,
     faces: &mut BTreeSet<usize>,
+    touching: BTreeSet<usize>,
     budget: &Budget,
 ) -> Result<Option<Vec<usize>>, Problem> {
-    let mut candidate = faces.clone();
-    for _ in 0..2 {
-        budget.check()?;
-        let vertices: BTreeSet<_> = candidate
-            .iter()
-            .flat_map(|&f| ctx.corners(f).iter().map(|&v| v as usize))
-            .collect();
-        for v in vertices {
-            budget.check()?;
-            candidate.extend(ctx.mesh.vertex_face_rows(v).iter().map(|&f| f as usize));
-        }
-        if candidate.difference(faces).count() > 250 {
-            return Ok(None);
-        }
-        match resolve(ctx, &mut candidate, true, false, false, None, budget) {
-            Ok(ring) => {
+    let added: BTreeSet<_> = touching.difference(faces).copied().collect();
+    if added.is_empty() || added.len() > 8 {
+        return Ok(None);
+    }
+    let mut candidate = faces.union(&added).copied().collect();
+    match resolve(ctx, &mut candidate, true, false, false, None, budget) {
+        Ok(ring) => {
+            let boundary = ctx.facts(&candidate, budget)?.boundary;
+            if trace(&ctx.mesh.topology, &boundary).0.len() == 1 {
                 *faces = candidate;
                 return Ok(Some(ring));
             }
-            Err(Problem::Calculation(error)) => return Err(error.into()),
-            Err(_) => continue,
         }
+        Err(Problem::Calculation(error)) => return Err(error.into()),
+        Err(_) => (),
     }
     Ok(None)
 }
@@ -215,7 +211,7 @@ pub(crate) fn resolve(
             "Hidden geometry touches this repair area. Topopatch will not change faces you cannot see. Reveal them with Alt+H if they should be repaired too.",
         ));
     }
-    let junctions: BTreeSet<_> = facts
+    let junction_edges: Vec<_> = facts
         .edges
         .iter()
         .filter(|&&e| {
@@ -226,12 +222,20 @@ pub(crate) fn resolve(
                         .iter()
                         .any(|&f| !faces.contains(&(f as usize))))
         })
-        .flat_map(|&e| ctx.ends(e))
+        .copied()
         .collect();
-    if !junctions.is_empty() {
+    if !junction_edges.is_empty() {
         if allow_holes
             && expand
-            && let Some(ring) = expanded(ctx, faces, budget)?
+            && let Some(ring) = expanded(
+                ctx,
+                faces,
+                junction_edges
+                    .iter()
+                    .flat_map(|&e| ctx.linked(e).iter().map(|&f| f as usize))
+                    .collect(),
+                budget,
+            )?
         {
             return Ok(ring);
         }
@@ -240,11 +244,14 @@ pub(crate) fn resolve(
             message.push_str("Topopatch tried including their neighboring faces but could not find a safe outer border. ");
         }
         message.push_str("Inspect the selected junctions for stray attached faces, overlapping sheets or duplicate faces.");
-        return Err(Problem::vertices(&message, junctions));
+        return Err(Problem::vertices(
+            &message,
+            junction_edges.iter().flat_map(|&e| ctx.ends(e)),
+        ));
     }
     if ctx.components(faces, budget)?.first() != Some(faces) {
-        return Err(Problem::message(
-            "The selected faces form separate patches. This command needs one connected area or matching copies under the enabled mesh symmetry axes.",
+        return Err(Problem::SeparatePatches(
+            "The selected faces form separate patches. This command needs one connected area or matching copies under the enabled mesh symmetry axes.".into(),
         ));
     }
     let boundary = facts.boundary;
@@ -253,25 +260,38 @@ pub(crate) fn resolve(
             "The selection covers a whole closed surface, so there is no outside border for a local patch to attach to. Topopatch does not rebuild whole objects.",
         ));
     }
-    if !allow_hidden
-        && boundary.iter().any(|&e| {
-            ctx.linked(e)
-                .iter()
-                .any(|&f| ctx.flags.hidden_faces[f as usize] != 0)
-        })
-    {
-        return Err(Problem::message(
-            "The patch border touches hidden faces. Repairing that join could alter faces you cannot see. Reveal them with Alt+H to include them in the repair.",
-        ));
-    }
     if !allow_hidden {
+        let hidden_join: BTreeSet<_> = boundary
+            .iter()
+            .copied()
+            .filter(|&e| {
+                ctx.linked(e)
+                    .iter()
+                    .any(|&f| ctx.flags.hidden_faces[f as usize] != 0)
+            })
+            .flat_map(|e| ctx.ends(e))
+            .collect();
+        if !hidden_join.is_empty() {
+            return Err(Problem::vertices(
+                "The patch border touches hidden faces. Show Problem Vertices highlights the join. Reveal the neighboring faces with Alt+H to inspect it.",
+                hidden_join,
+            ));
+        }
         ctx.require_visible(facts.vertices.iter().copied(), budget)?;
     }
     let (rings, branches) = trace(&ctx.mesh.topology, &boundary);
     if !branches.is_empty() {
         if allow_holes
             && expand
-            && let Some(ring) = expanded(ctx, faces, budget)?
+            && let Some(ring) = expanded(
+                ctx,
+                faces,
+                branches
+                    .iter()
+                    .flat_map(|&v| ctx.mesh.vertex_face_rows(v).iter().map(|&f| f as usize))
+                    .collect(),
+                budget,
+            )?
         {
             return Ok(ring);
         }
@@ -283,12 +303,13 @@ pub(crate) fn resolve(
         return Err(Problem::vertices(&message, branches));
     }
     if rings.len() > 1 && !allow_holes {
-        return Err(Problem::message(
-            "The selection has holes or more than one border. This circle command cannot preserve its boundary and area while filling them. Topopatch can rebuild the area and fill missing faces.",
-        ));
+        return Err(Problem::message(&format!(
+            "This operation needs one closed border. The selected patch has {}. Select a filled patch with one border.",
+            rings.len()
+        )));
     }
-    let (hinted, candidate, inner, constrained) = if rings.len() == 1 {
-        (None, 0, BTreeSet::new(), false)
+    let (hinted, candidate, constrained_inner) = if rings.len() == 1 {
+        (None, 0, BTreeSet::new())
     } else {
         let bordered: Vec<_> = rings
             .iter()
@@ -315,30 +336,29 @@ pub(crate) fn resolve(
             .filter(|(i, _)| *i != candidate)
             .flat_map(|(_, r)| r.iter().copied())
             .collect();
-        let constrained = boundary
+        let constrained_inner = boundary
             .iter()
-            .any(|&e| ctx.linked(e).len() == 2 && ctx.ends(e).iter().all(|v| inner.contains(v)));
-        (hinted, candidate, inner, constrained)
+            .copied()
+            .filter(|&e| ctx.linked(e).len() == 2 && ctx.ends(e).iter().all(|v| inner.contains(v)))
+            .flat_map(|e| ctx.ends(e))
+            .collect();
+        (hinted, candidate, constrained_inner)
     };
+    if allow_holes && !constrained_inner.is_empty() {
+        return Err(Problem::vertices(
+            &format!(
+                "The selected patch has {} borders. Some inner borders meet adjoining unselected faces that a fill would need to keep. Show Problem Vertices highlights those joins.",
+                rings.len()
+            ),
+            constrained_inner,
+        ));
+    }
     if facts.vertices.len() as isize - facts.edges.len() as isize + faces.len() as isize
         != 2 - rings.len() as isize
-        || allow_holes && constrained
     {
-        let message = if allow_holes && constrained {
-            format!(
-                "Topopatch cannot yet rebuild this selection across its {} borders while preserving the adjoining unselected faces. Show Problem Vertices selects the inner borders.",
-                rings.len()
-            )
-        } else {
-            "Topopatch cannot lay out this connected surface as a disk with holes. Show Problem Vertices selects the affected vertices.".to_string()
-        };
         return Err(Problem::vertices(
-            &message,
-            if inner.is_empty() {
-                facts.vertices
-            } else {
-                inner
-            },
+            "The connections inside the selected patch prevent rebuilding it as one patch with open holes. Show Problem Vertices highlights its borders.",
+            rings.iter().flatten().copied(),
         ));
     }
     let mut ring = if rings.len() == 1 {

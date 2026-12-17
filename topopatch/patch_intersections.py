@@ -97,7 +97,8 @@ def triangles_overlap(left: tuple[Point,...], right: tuple[Point,...], shared: b
 def triangles_clear(layout: Patch, deadline: float | None,
                     crossing: Callable[[int,int],None] | None = None, *,
                     active_faces: int | None = None, exterior_only: bool = False,
-                    measured: Callable[[int,int,tuple[float,float]],None] | None = None) -> bool:
+                    measured: Callable[[int,int,tuple[float,float]],None] | None = None,
+                    stop_at_first: bool = False) -> bool:
     """Check pairs containing a face in the active prefix, or all pairs by default."""
     vertices = [Vector(point) for point in layout.points]
     indices: list[tuple[int, int, int]] = []
@@ -147,7 +148,9 @@ def triangles_clear(layout: Patch, deadline: float | None,
                         measured(owners[a],owners[b],contact(
                             tuple(layout.points[i] for i in u),tuple(layout.points[i] for i in v),
                             any(i in v for i in u)))
-                _=intersecting_pairs(triangles,indices_array,left,right,deadline,record)
+                if intersecting_pairs(triangles,indices_array,left,right,deadline,record,
+                                      stop_at_first=stop_at_first):
+                    return False
     return True
 
 
@@ -156,7 +159,8 @@ type Indices = np.ndarray[tuple[int,...],np.dtype[np.intp]]
 
 
 def intersecting_pairs(triangles: Floats,indices: Indices,left: Indices,right: Indices,
-                       deadline: float | None = None, crossing: Callable[[int,int],None] | None = None) -> bool:
+                       deadline: float | None = None, crossing: Callable[[int,int],None] | None = None,
+                       *, stop_at_first: bool = False) -> bool:
     """Discard well-separated pairs together; resolve numerical ties with the scalar predicate."""
     a: Floats=triangles[left]
     b: Floats=triangles[right]
@@ -200,4 +204,6 @@ def intersecting_pairs(triangles: Floats,indices: Indices,left: Indices,right: I
             if crossing is None:
                 return True
             crossing(left.item(i),right.item(i))
+            if stop_at_first:
+                return True
     return False

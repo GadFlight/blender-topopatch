@@ -1,4 +1,4 @@
-//! Source-bound Exact Circle measurement, plane fitting and representative seed selection.
+//! Source-bound TopoCircle measurement, plane fitting and representative seed selection.
 use crate::{
     Point,
     budget::Budget,
@@ -52,7 +52,7 @@ pub(crate) fn prepare(
         || ring.iter().any(|&v| v >= mesh.positions.len() / 3)
         || faces.iter().any(|&f| f >= mesh.topology.offsets.len() - 1)
     {
-        return Err(Error::Invalid("Invalid Exact Circle source rows"));
+        return Err(Error::Invalid("Invalid TopoCircle source rows"));
     }
     if faces.is_empty() {
         return Err(Error::Solve(

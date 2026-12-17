@@ -64,21 +64,28 @@ pub(crate) fn assemble(
         faces.push(face.iter().map(|&v| mapping[v]).collect());
     }
     let input: Input = (count, points, faces);
-    let symmetric = |points: &[Point]| {
-        let points: Vec<_> = points.iter().map(|p| p.map(f64::from)).collect();
-        crate::reflection::maps(&points, &input.2, masks, tolerance, budget.remaining())
-            .map(|maps| maps.is_some())
+    let symmetric = |points: &mut [Point]| {
+        crate::reflection::fit_disk(count, points, &input.2, masks, tolerance, budget)
     };
     if added.is_none() {
-        return symmetric(&input.1)
-            .map(|valid| valid.then(|| Expanded::mapped(count, input.1.clone(), input.2.clone())));
+        if masks.is_empty() {
+            return Ok(Some(Expanded::mapped(count, input.1, input.2)));
+        }
+        let mut points = input.1.clone();
+        if symmetric(&mut points)?
+            && crate::validation::trial_checks_owned(&points, &input.2, normal, &|| budget.check())?
+                == Some(true)
+        {
+            return Ok(Some(Expanded::mapped(count, points, input.2)));
+        }
+        return Ok(None);
     }
     let mut trials =
         crate::adaptive::FitTrials::new(&input, normal, budget.remaining(), &|| budget.check())?;
-    while let Some(points) = trials.next(&|| budget.check())? {
-        if crate::validation::trial_checks_owned(&points, &input.2, normal, &|| budget.check())?
-            == Some(true)
-            && symmetric(&points)?
+    while let Some(mut points) = trials.next(&|| budget.check())? {
+        if symmetric(&mut points)?
+            && crate::validation::trial_checks_owned(&points, &input.2, normal, &|| budget.check())?
+                == Some(true)
         {
             return Ok(Some(Expanded::mapped(count, points, input.2.clone())));
         }

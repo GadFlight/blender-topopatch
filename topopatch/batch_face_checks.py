@@ -2,13 +2,16 @@
 from math import fsum
 from mathutils import Vector
 import numpy as np
-from .geometry_core import native_call
 from .batch_arrays import Floats, Integers
-from .analysis_engine import current_engine, using_native
-from .geometry_core import check_deadline, triangle_indices, remaining_seconds
+from .geometry_core import check_deadline, triangle_indices
 
 
 FLOAT32_EPSILON = float(np.finfo(np.float32).eps)
+# A face no wider than this fraction of its longest edge has collapsed: its corners
+# differ only by float32 rounding, so its consistent orientation means nothing.
+COLLAPSED_WIDTH = 16*FLOAT32_EPSILON
+FITTED_FACE_FAILURE = ('A face in this proposed fill could not be split into stable, consistently '
+                       'oriented triangles after fitting to the surface.')
 
 
 def quad_edge_rotations(face: tuple[int,...], other: tuple[int,...], j: int
@@ -27,11 +30,6 @@ def quad_edge_rotations(face: tuple[int,...], other: tuple[int,...], j: int
 
 
 def failures(points: Floats, offsets: Integers, deadline: float | None) -> list[int]:
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        with native_call('checking intrinsic face geometry'):
-            return engine.intrinsic_faces(points, offsets,
-                remaining_seconds(deadline))
     result: list[int] = []
     pending = list(range(len(offsets)-1))
     rows = np.flatnonzero(np.equal(np.diff(offsets),4))
@@ -39,7 +37,7 @@ def failures(points: Floats, offsets: Integers, deadline: float | None) -> list[
         # Both diagonals pass on convex quads with a clear margin. Keep the scalar
         # policy for other polygons and borderline corners, including extremely short
         # Boolean edges.
-        check_deadline(deadline, 'checking intrinsic face geometry')
+        check_deadline(deadline, 'checking for folded or collapsed faces')
         corners = np.add(offsets[rows][:,None],np.arange(4))
         quads = np.asarray(points[corners],dtype=np.float64)
         local = quads-quads[:,:1]
@@ -47,15 +45,19 @@ def failures(points: Floats, offsets: Integers, deadline: float | None) -> list[
         edges = np.roll(local,-1,axis=1)-local
         turns = np.cross(edges,np.roll(edges,-1,axis=1))
         products = np.sum(np.multiply(turns,normals[:,None,:]),axis=2,dtype=np.float64)
-        margins = np.multiply(np.sum(np.square(normals),axis=1,dtype=np.float64),
-                              16*FLOAT32_EPSILON)
-        passed = np.asarray(np.all(np.greater(products,margins[:,None]),axis=1),dtype=np.bool_)
+        squared = np.sum(np.square(normals),axis=1,dtype=np.float64)
+        margins = np.multiply(squared,16*FLOAT32_EPSILON)
+        longest = np.asarray(np.max(np.sum(np.square(edges),axis=2,dtype=np.float64),axis=1),
+                             dtype=np.float64)
+        passed = np.asarray(np.all(np.greater(products,margins[:,None]),axis=1)
+                            & np.greater(squared,np.square(longest*COLLAPSED_WIDTH)),
+                            dtype=np.bool_)
         checked = np.zeros(len(offsets)-1,dtype=np.bool_)
         checked[rows[passed]] = True
         indices = np.flatnonzero(np.logical_not(checked))
         pending = [indices.item(i) for i in range(len(indices))]
     for face in pending:
-        check_deadline(deadline, 'checking intrinsic face geometry')
+        check_deadline(deadline, 'checking for folded or collapsed faces')
         polygon = points[offsets.item(face):offsets.item(face+1)]
         source = [Vector((polygon.item(i, 0), polygon.item(i, 1), polygon.item(i, 2)))
                   for i in range(len(polygon))]
@@ -75,7 +77,8 @@ def valid_polygon(source: list[Vector]) -> bool:
     normal=(nx,ny,nz)
     squared=fsum(x*x for x in normal)
     margin=squared*8*FLOAT32_EPSILON
-    valid=squared>0
+    longest=max(fsum((a-b)**2 for a,b in zip(p,q)) for p,q in zip(local,local[1:]+local[:1]))
+    valid=squared>(longest*COLLAPSED_WIDTH)**2
     for a,b,c in triangle_indices(source):
         ax,ay,az=local[a]
         bx,by,bz=local[b]

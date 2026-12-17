@@ -1,6 +1,5 @@
 //! Existing-edge routes: retained source corridor, nearest samples, search and stations.
 use crate::point_index::Samples;
-use crate::region_context::report;
 use crate::{
     Point,
     budget::Budget,
@@ -8,87 +7,10 @@ use crate::{
     region_context::{Problem, RegionContext},
     vector::{mathutils_dot, sub},
 };
-use pyo3::prelude::*;
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
 };
-
-#[pyclass(frozen)]
-pub(crate) struct PathContext {
-    corridor: Corridor,
-    guide: Vec<usize>,
-}
-impl PathContext {
-    pub(crate) fn new(
-        source: &RegionContext,
-        guide: Vec<usize>,
-        budget: &Budget,
-    ) -> Result<Self, Problem> {
-        if guide.len() < 2
-            || guide
-                .iter()
-                .any(|&v| v >= source.flags.hidden_vertices.len())
-        {
-            return Err(Error::Invalid("Invalid path guide").into());
-        }
-        Ok(Self {
-            corridor: Corridor::new(source, &guide, budget)?,
-            guide,
-        })
-    }
-}
-#[pymethods]
-impl PathContext {
-    fn route(
-        &self,
-        py: Python<'_>,
-        curve: Vec<Point>,
-        seconds: Option<f64>,
-    ) -> PyResult<PathResult> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid path budget").into());
-        }
-        let chain = report(
-            py,
-            py.detach(|| route(&self.corridor, &self.guide, &curve, &Budget::start(seconds))),
-        )?;
-        Ok(PathResult {
-            source: self.corridor.source.shared(),
-            guide: self.guide.clone(),
-            chain,
-        })
-    }
-}
-#[pyclass(frozen)]
-pub(crate) struct PathResult {
-    source: RegionContext,
-    guide: Vec<usize>,
-    chain: Vec<usize>,
-}
-#[pymethods]
-impl PathResult {
-    #[getter]
-    fn vertices(&self) -> Vec<usize> {
-        self.chain.clone()
-    }
-    fn stations(&self, py: Python<'_>, seconds: Option<f64>) -> PyResult<Vec<f64>> {
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid path budget").into());
-        }
-        report(
-            py,
-            py.detach(|| {
-                fractions(
-                    &self.source,
-                    &self.guide,
-                    &self.chain,
-                    &Budget::start(seconds),
-                )
-            }),
-        )
-    }
-}
 
 fn length(a: Point, b: Point) -> f64 {
     mathutils_dot(sub(a, b), sub(a, b)).sqrt()
@@ -463,7 +385,10 @@ pub(crate) fn fractions(
     }
     let total = *lengths.last().unwrap();
     if total == 0. {
-        return Err(Error::Invalid("Collapsed path guide").into());
+        return Err(Problem::vertices(
+            "The selected path has zero length. Its vertices occupy the same position. Show Problem Vertices marks them.",
+            guide.iter().copied().collect::<BTreeSet<_>>(),
+        ));
     }
     let mut stations: HashMap<_, _> = guide
         .iter()

@@ -2,12 +2,10 @@
 from dataclasses import dataclass
 from math import log
 from statistics import median
-import numpy as np
 from mathutils import Vector
 from . import batch_coordinates as coordinates
 from . import geometry
 from .geometry_core import area as area, triangles as triangles, triangles_forward
-from .analysis_engine import current_engine,using_native
 
 
 def valid(points: list[Vector], normal: Vector, deadline: float | None, *,
@@ -50,10 +48,6 @@ class Layout:
             self.points[i] = point
 
     def score(self) -> float:
-        engine = current_engine() if using_native() else None
-        if engine is not None:
-            return engine.score_layout(np.asarray(self.points,dtype=np.float32), self.faces,
-                                       self.boundary, None)
         ring = self.points[:self.boundary]
         spacing = median((a-b).length for a, b in zip(ring, ring[1:]+ring[:1]))
         half = self.boundary//2

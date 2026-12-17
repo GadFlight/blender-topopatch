@@ -8,7 +8,8 @@ from mathutils import Vector
 from .geometry_core import remaining_seconds, native_call
 from .geometry import CircleRetry, check_deadline
 from .selection_goal import centered_points
-from .surface import ProjectionStatus, SurfaceGuide
+from .surface import GoalShape, ProjectionStatus, SurfaceGuide
+from .batch_boundary import native_refusal
 from .batch_data import MeshData, Integers, integer_list
 from . import batch_region_input
 from .batch_regions import Selection
@@ -16,7 +17,9 @@ from . import batch_region_resolve
 from .symmetric_regions import project_correspondence
 from . import batch_area
 from . import batch_measure
-from .analysis_engine import NativeCirclePatch, current_engine, using_native
+from .analysis_engine import (NativeCircled, NativeCirclePatch, NativeDensityBrowser,
+                              NativeRegionContext, NativeSourceMaps)
+from .adaptive_topology import Point
 from .batch_arrays import Floats
 
 
@@ -45,9 +48,64 @@ class ExactPatch:
         return self._targets
 
 
+@dataclass
+class Resolution:
+    """The circle patch a Rust helper call resolved from the selection, for the caller's
+    report; Python Code Only resolves it beforehand with `selected_patch`."""
+    patch: ExactPatch | None = None
+
+
+def native_patch(owned: NativeCirclePatch) -> ExactPatch:
+    ring, faces = owned.rows()
+    return ExactPatch(ring, set(faces), None, Vector(owned.center), owned.area, owned.seed, owned)
+
+
+def circle_request(interior: str, goal: GoalShape = 'FLAT', *, constrained: bool = False,
+                   replacement: bool = False, relax: bool = False, layers: int = 0,
+                   tangent: bool = False, exact: bool = False, allow_tris: bool = False,
+                   finish: dict[str, object] | None = None) -> dict[str, object]:
+    """A TopoCircle request for `RegionContext.circle` (`region_circle.rs`), which resolves the
+    patch from the selection as `selected_patch` does. `finish` is a replaced interior's
+    finishing request (`batch_rebuild.Finishing.request`)."""
+    return {'interior': interior, 'goal': goal, 'constrained': constrained,
+            'replacement': replacement, 'relax': relax, 'layers': layers, 'tangent': tangent,
+            'exact': exact, 'allow_tris': allow_tris, 'fill': None, 'finish': finish}
+
+
+def native_circle(context: NativeRegionContext, request: dict[str, object],
+                  maps: NativeSourceMaps, deadline: float | None, *,
+                  select_mode: tuple[bool, bool, bool] = (False, False, True),
+                  slots: Integers | None = None,
+                  browser: NativeDensityBrowser | None = None) -> NativeCircled:
+    """A TopoCircle request's one Rust helper call."""
+    return context.circle(request, select_mode, maps, slots, browser, remaining_seconds(deadline))
+
+
+# How each patch stage of a Circle request reports its failure (`selected_patch`).
+PATCH_STAGES = {'finding selected patches': False, 'routing the circle boundary': False,
+                'matching mirrored regions': False, 'preparing the selected circle patch': True}
+
+
+def take_patch(circled: NativeCircled, resolution: Resolution | None = None) -> ExactPatch:
+    """Raise a failure of the request's patch stages, else return the patch it resolved."""
+    failure = circled.failure
+    if failure is not None and circled.stage in PATCH_STAGES:
+        retry = PATCH_STAGES[circled.stage]
+        with native_call(circled.stage, retry=retry,
+                         refusal=None if retry else native_refusal):
+            raise failure
+    assert circled.patch is not None, 'A TopoCircle request past its patch stages has its patch'
+    patch = native_patch(circled.patch)
+    if resolution is not None:
+        resolution.patch = patch
+    return patch
+
+
 def selected_patch(data: MeshData, reflections: tuple[tuple[int, Integers], ...] = (), *,
                    deadline: float | None = None, replacement: bool = False) -> ExactPatch:
-    """Ignore loose selection fringe, but never fill holes or join distinct selected regions."""
+    """Ignore loose selection fringe, but never fill holes or join distinct selected regions.
+
+    Python Code Only; the Rust helper resolves the patch inside its Circle call."""
     check_deadline(deadline, 'measuring the selected circle patch')
     try:
         owned = batch_region_resolve.selected(data, deadline, allow_holes=False,
@@ -57,7 +115,7 @@ def selected_patch(data: MeshData, reflections: tuple[tuple[int, Integers], ...]
             raise
         owned = batch_region_input.circle_regions(data, deadline)
     if not owned:
-        raise CircleRetry('Select one filled patch or a closed boundary.')
+        raise CircleRetry('Select a filled surface patch or its closed boundary.')
     ring_ids, face_ids = next(iter(owned))
     if len(owned) > 1:
         batch_region_input.require_images(Selection(data), owned, reflections, deadline, replacement=replacement)
@@ -68,16 +126,6 @@ def prepare(data: MeshData, ring_ids: list[int], face_ids: set[int], *,
             deadline: float | None = None) -> ExactPatch:
     """Measure and fit an already resolved region, using only retained source rows."""
     check_deadline(deadline, 'preparing the selected circle patch')
-    mesh = data.native_input()
-    if mesh is not None:
-        engine = current_engine()
-        assert engine is not None
-        with native_call('preparing the selected circle patch', retry=True):
-            owned = mesh.circle_patch(ring_ids,sorted(face_ids),
-                remaining_seconds(deadline))
-        ring,faces = owned.rows()
-        return ExactPatch(ring,set(faces),None,
-                          Vector(owned.center),owned.area,owned.seed,owned)
     measured = batch_measure.surface(data, tuple(face_ids), deadline)
     area = measured.face_area
     targets = dict(zip(ring_ids, fit_boundary(data.source.positions[ring_ids])))
@@ -106,7 +154,7 @@ def fit_area(data: MeshData, faces: tuple[int, ...], targets: dict[int, Vector],
              reflection_maps: tuple[tuple[int, dict[int, int]], ...] = (),
              deadline: float | None = None) -> dict[int, Vector]:
     """Fit owned source rows and project without native faces, vertices or mutations."""
-    check_deadline(deadline, 'fitting the exact circle area')
+    check_deadline(deadline, 'matching the selected area in TopoCircle')
     region = batch_area.Region(data, faces, list(targets))
     indices, area = region.indices, region.area
     proposed = region.local(targets)
@@ -116,21 +164,35 @@ def fit_area(data: MeshData, faces: tuple[int, ...], targets: dict[int, Vector],
     order: dict[int, tuple[float, float, float, int]] = {
              i: (source.item(v, 0), source.item(v, 1), source.item(v, 2), v)
              for v, i in indices.items()}
+    last_miss: list[Point] = []
     def project(positions: dict[int, Vector]) -> dict[int, Vector]:
         assert guide is not None
         candidate_status = ProjectionStatus()
         positions = guide.project(positions, strength, candidate_status,
-            check=lambda: check_deadline(deadline, 'fitting the exact circle area'), deadline=deadline)
+            check=lambda: check_deadline(deadline, 'matching the selected area in TopoCircle'), deadline=deadline)
         positions = project_correspondence(positions, maps, order.__getitem__)
+        last_miss.clear()
+        if candidate_status.missed_example is not None:
+            last_miss.append(candidate_status.missed_example[0])
         # Match the previous trial's geometric ordering without changing source vertices.
         order.update((v, (p.x, p.y, p.z, order[v][3])) for v, p in positions.items())
         if status is not None:
             status.outside, status.missed = candidate_status.outside, candidate_status.missed
             status.projection_started |= candidate_status.projection_started
         return positions
-    result = (batch_area.fit(area,proposed,patch.center,normal,patch.area,deadline,None)
-              if guide is None else batch_area.fit_surface(area,proposed,patch.center,normal,
-                  patch.area,deadline,guide,strength,maps,order,status,project))
+    if guide is None:
+        result = batch_area.fit(area,proposed,patch.center,normal,patch.area,deadline,None)
+    else:
+        try:
+            result = batch_area.fit(area,proposed,patch.center,normal,patch.area,deadline,project)
+        except CircleRetry as error:
+            if last_miss:
+                x,y,z = last_miss[0]
+                detail = (f'One point missed in the last projection at ({x:.6e}, {y:.6e}, {z:.6e}) '
+                          + f"in the object's local coordinates. Projection searched {guide.distance:.6e} "
+                          + 'mesh units in each direction.')
+                error.diagnostic = '\n'.join(filter(None,(error.diagnostic,detail)))
+            raise
     return {region.vertices.item(i): co for i, co in result.items()}
 
 
@@ -138,7 +200,9 @@ def verify_area(actual: float, target: float) -> None:
     if not isfinite(actual) or abs(actual / target - 1) > 5e-6:
         raise CircleRetry('The final faces do not preserve the requested area closely enough. This '
                           + 'command promises exact area, so the result was discarded. Another '
-                          + 'Interior layout or Goal Shape may meet that constraint.')
+                          + 'Interior layout or Goal Shape may meet that constraint.',
+                          f'Requested area {target:.6e}. Final area {actual:.6e}. Areas are in squared '
+                          + 'mesh units. The accepted relative error is at most 0.0005%.')
 
 
 type Rows = np.ndarray[tuple[int, int], np.dtype[np.float64]]
@@ -156,12 +220,6 @@ def fit_boundary(points: Floats, radius: float = 0.) -> list[Vector]:
         raise CircleRetry('Radius must be a finite nonnegative distance')
     if len(points) < 3 or points.shape[1:] != (3,) or not np.isfinite(points).all():
         raise CircleRetry('The boundary needs at least three finite positions')
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        try:
-            return [Vector(p) for p in engine.circle_fit(np.ascontiguousarray(points), radius)]
-        except engine.SolveError as error:
-            raise CircleRetry(str(error)) from error
     source: Rows = points.astype(np.float64)
     weights: Values = np.full(len(points), 1/len(points), dtype=np.float64)
     center: Values = weights @ source
@@ -174,7 +232,8 @@ def fit_boundary(points: Floats, radius: float = 0.) -> list[Vector]:
     determinant = float(cross @ cross)
     # A near-line boundary has no stable plane; avoid an ill-conditioned polar inverse.
     if determinant <= (a+c)**2*1e-12 or a+c <= 1e-24:
-        raise CircleRetry('The boundary does not define a usable circle plane')
+        raise CircleRetry('Topopatch could not fit a stable plane for the circle. '
+                          + 'Check that the selected border encloses a patch with area.')
     root = sqrt(determinant)
     trace = sqrt(a+c+2*root)
     inverse: Rows = np.array(((c+root, -b), (-b, a+root)))/(root*trace)

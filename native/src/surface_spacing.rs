@@ -1,4 +1,4 @@
-//! Retained source spacing with chart pullback or tangent-plane displacement.
+//! Retained source spacing with tangent-plane displacement.
 use crate::vector::{add, scale};
 use crate::vector::{mathutils_dot as dot, mathutils_length as length, sub};
 use crate::{
@@ -6,44 +6,16 @@ use crate::{
     adaptive::Input,
     budget::Budget,
     errors::Error,
-    flow::{LayoutAssessment, OutsideInput},
-    surface_coordinates::Chart,
+    flow::{LayoutAssessment, OutsideContext},
     work_queue::Expanded,
 };
 use std::{collections::BTreeSet, sync::Arc};
 type Improved = Option<(Expanded, LayoutAssessment, usize, usize)>;
-pub(crate) fn polish(
-    chart: &Chart,
-    input: Arc<Input>,
-    outside: &OutsideInput,
-    strength: f32,
-    seconds: Option<f64>,
-) -> Result<Option<(Expanded, LayoutAssessment, usize)>, Error> {
-    if !crate::budget::valid_seconds(seconds)
-        || input.0 > input.1.len()
-        || !chart.matches_boundary(&input.1[..input.0])
-    {
-        return Err(Error::Invalid("Invalid surface spacing input"));
-    }
-    run(
-        input,
-        outside,
-        seconds,
-        |input, budget| {
-            Ok(chart
-                .project_checked(&input.1, &input.2, strength, budget)?
-                .map(|(points, faces)| (Expanded::mapped(input.0, points, faces), 0, 0)))
-        },
-        |point, delta| chart.pullback(point, delta, strength),
-    )
-    .map(|result| result.map(|(candidate, score, accepted, _)| (candidate, score, accepted)))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn polish_projector(
     guide: &crate::surface_projector::SurfaceProjector,
     input: Arc<Input>,
-    outside: &OutsideInput,
+    outside: &OutsideContext,
     boundary: &[Point],
     normal: Point,
     strength: f32,
@@ -78,20 +50,19 @@ pub(crate) fn polish_projector(
 
 pub(crate) fn run(
     input: Arc<Input>,
-    outside: &OutsideInput,
+    outside: &OutsideContext,
     seconds: Option<f64>,
     project: impl Fn(&Arc<Input>, &Budget) -> Result<Option<(Expanded, usize, usize)>, Error>,
     step: impl Fn(Point, Point) -> Result<Option<Point>, Error>,
 ) -> Result<Improved, Error> {
     let budget = Budget::start(seconds);
-    let outside = crate::flow::OutsideContext::new(outside.clone());
     let mut incumbent = None;
     let result = (|| {
         budget.check()?;
         let Some((mut physical, mut missed, mut outside_hits)) = project(&input, &budget)? else {
             return Ok(());
         };
-        let mut score = crate::flow::rank_input(&physical.input, &outside, &|| budget.check())?;
+        let mut score = crate::flow::rank_input(&physical.input, outside, &|| budget.check())?;
         let mut raw = input;
         let mut accepted = 0;
         let mut neighbors = vec![BTreeSet::new(); raw.1.len()];
@@ -160,7 +131,7 @@ pub(crate) fn run(
                 }) {
                     continue;
                 }
-                let rank = crate::flow::rank_input(&mapped.input, &outside, &|| budget.check())?;
+                let rank = crate::flow::rank_input(&mapped.input, outside, &|| budget.check())?;
                 let old = crate::preview_plan::layout_rank(score)[0];
                 if crate::preview_plan::layout_rank(rank)[0] >= old - 1e-5 * old.abs().max(1.) {
                     continue;

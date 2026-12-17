@@ -4,7 +4,6 @@ from math import ceil, isfinite, sqrt
 import numpy as np
 from numpy.typing import NDArray
 from .adaptive_topology import Patch
-from .analysis_engine import current_engine, using_native
 
 
 @dataclass(frozen=True)
@@ -24,9 +23,6 @@ def measure(patch: Patch, target_area: float | None = None) -> Quality:
     """Measure uniformity about the candidate mean, or an explicit diagnostic target."""
     if target_area is not None and (not isfinite(target_area) or target_area <= 0):
         raise ValueError('Uniform density requires a finite positive target cell area')
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        return Quality(*engine.density_quality(patch.points, patch.faces, target_area))
     points = np.asarray(patch.points, dtype=np.float64)
     faces = np.asarray(patch.faces, dtype=np.int32)
     if not len(faces) or faces.ndim != 2 or faces.shape[-1] != 4:

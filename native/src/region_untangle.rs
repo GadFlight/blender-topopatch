@@ -11,6 +11,16 @@ pub(crate) fn worsened(
     after: &Contacts,
     map_row: impl Fn(usize) -> usize,
 ) -> BTreeSet<usize> {
+    worsened_pairs(before, after, map_row)
+        .map(|(inside, _)| inside)
+        .collect()
+}
+
+pub(crate) fn worsened_pairs<'a>(
+    before: &Contacts,
+    after: &'a Contacts,
+    map_row: impl Fn(usize) -> usize,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
     fn totals(
         contacts: &Contacts,
         map_row: impl Fn(usize) -> usize,
@@ -38,8 +48,90 @@ pub(crate) fn worsened(
         .collect();
     after
         .keys()
-        .filter_map(|&(inside, outside)| worse.contains(&outside).then_some(inside))
-        .collect()
+        .copied()
+        .filter(move |&(_, outside)| worse.contains(&outside))
+}
+
+/// The corners of the `members` faces that intersect one another.
+pub(crate) fn crossing_vertices(
+    ctx: &RegionContext,
+    members: impl IntoIterator<Item = usize>,
+    budget: &Budget,
+) -> Result<Vec<usize>, Error> {
+    let mut vertices = Vec::new();
+    let mut indices = std::collections::HashMap::new();
+    let mut faces = Vec::new();
+    for f in members {
+        budget.check()?;
+        if f >= ctx.flags.hidden_faces.len() {
+            return Err(Error::Invalid("Invalid intersection face"));
+        }
+        faces.push(
+            ctx.corners(f)
+                .iter()
+                .map(|&v| {
+                    *indices.entry(v).or_insert_with(|| {
+                        vertices.push(v as usize);
+                        vertices.len() - 1
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let points = vertices.iter().map(|&v| ctx.point(v)).collect::<Vec<_>>();
+    let mut found = BTreeSet::new();
+    crate::band_intersection::visit(
+        &points,
+        &faces,
+        budget,
+        |_, _| true,
+        |a, b| {
+            found.extend(faces[a].iter().chain(&faces[b]).map(|&v| vertices[v]));
+            true
+        },
+    )?;
+    Ok(found.into_iter().collect())
+}
+
+/// Why a fill that follows the selected surface could not be made from `members`, when
+/// those faces already intersect each other or an unselected face: the refusal names the
+/// corners involved. `action`, when not empty, leads the message.
+pub(crate) fn crossing_evidence(
+    ctx: &RegionContext,
+    members: &BTreeSet<usize>,
+    action: &str,
+    budget: &Budget,
+) -> Result<Option<Problem>, Error> {
+    let crossed = crossing_vertices(ctx, members.iter().copied(), budget)?;
+    let (message, vertices) = if crossed.is_empty() {
+        let contacts = exterior_contacts(ctx, members, &[], budget)?;
+        if contacts.is_empty() {
+            return Ok(None);
+        }
+        let vertices: BTreeSet<usize> = contacts
+            .keys()
+            .flat_map(|&(a, b)| [a, b])
+            .flat_map(|f| ctx.corners(f).iter().map(|&v| v as usize))
+            .collect();
+        (
+            format!(
+                "Selected faces already intersect unselected faces ({} face pairs). Show Problem Vertices highlights the corners involved. Enable Repair Intersections to let Topopatch adjust the starting surface.",
+                contacts.len()
+            ),
+            vertices.into_iter().collect(),
+        )
+    } else {
+        (
+            "Faces in the selected patch already intersect. Show Problem Vertices highlights their corners. Enable Repair Intersections to let Topopatch adjust the starting surface.".to_owned(),
+            crossed,
+        )
+    };
+    let message = if action.is_empty() {
+        message
+    } else {
+        format!("{action} {message}")
+    };
+    Ok(Some(Problem::Refused(message, Some(vertices), None)))
 }
 
 /// Fit against the mesh neighborhood, including faces outside the selected rim.
@@ -66,6 +158,12 @@ pub(super) fn smooth(
     let members = members.iter().copied().collect();
     append_neighbors(ctx, &original, &mut polygons, &members, &[], budget)?;
     let mut crossed = BTreeSet::new();
+    for polygon in &polygons[..count] {
+        budget.check()?;
+        if !crate::face_checks::valid_indexed(&original, polygon) {
+            crossed.extend(polygon.iter().copied());
+        }
+    }
     crate::band_intersection::visit(
         &original,
         &polygons,
@@ -159,10 +257,10 @@ pub(super) fn smooth(
             cursor += 1;
         }
         component.sort_unstable();
-        let local: Vec<_> = component.iter().map(|&i| bands[i].as_slice()).collect();
-        let Some(result) = fit_bands(ctx, &original, &local, &anchors, budget)? else {
+        let mut local: Vec<_> = component.iter().map(|&i| bands[i].clone()).collect();
+        let Some(result) = fit_bands(ctx, &original, &mut local, &anchors, budget)? else {
             return Err(Problem::vertices(
-                "Could not separate the crossing faces within five surrounding edge rings.",
+                "Topopatch could not move the affected faces into a usable shape. Show Problem Vertices marks their corners.",
                 local.iter().flat_map(|rings| rings[0].iter().copied()),
             ));
         };
@@ -170,6 +268,9 @@ pub(super) fn smooth(
         groups += 1;
     }
     if groups > 1 && !validate(ctx, &repairs, budget)? {
+        if let Some(result) = fit_bands(ctx, &original, &mut bands, &anchors, budget)? {
+            return Ok(result);
+        }
         return Err(Problem::vertices(
             "The combined repair still intersects or collapses a face.",
             crossed,
@@ -181,7 +282,7 @@ pub(super) fn smooth(
 fn fit_bands(
     ctx: &RegionContext,
     original: &[Point],
-    bands: &[&[BTreeSet<usize>]],
+    bands: &mut [Vec<BTreeSet<usize>>],
     anchors: &[(usize, Point)],
     budget: &Budget,
 ) -> Result<Option<Vec<(usize, Point)>>, Problem> {
@@ -191,7 +292,7 @@ fn fit_bands(
             if a == v { b } else { a }
         })
     };
-    let footprint = |widths: &[usize]| -> BTreeSet<usize> {
+    let footprint = |bands: &[Vec<BTreeSet<usize>>], widths: &[usize]| -> BTreeSet<usize> {
         bands
             .iter()
             .zip(widths)
@@ -199,12 +300,22 @@ fn fit_bands(
             .collect()
     };
     let zero = vec![0; bands.len()];
-    let mut queue = BTreeSet::from([(footprint(&zero).len(), zero.clone())]);
+    let mut queue = BTreeSet::from([(footprint(bands, &zero).len(), zero.clone())]);
     let mut seen = BTreeSet::from([zero]);
+    let mut exhausted = vec![false; bands.len()];
+    let mut hidden_contact = None;
     while let Some((_, widths)) = queue.pop_first() {
         budget.check()?;
-        let mut moving = footprint(&widths);
-        ctx.require_visible(moving.iter().copied(), budget)?;
+        let mut moving = footprint(bands, &widths);
+        match ctx.require_visible(moving.iter().copied(), budget) {
+            Ok(()) => {}
+            Err(error @ Problem::Refused(..)) => {
+                // Widening this combination cannot remove the hidden contact.
+                hidden_contact = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
         moving.retain(|&v| {
             ctx.mesh
                 .vertex_edge_rows(v)
@@ -275,16 +386,33 @@ fn fit_bands(
             }
         }
         for (i, &w) in widths.iter().enumerate() {
+            if w + 1 == bands[i].len() && !exhausted[i] {
+                let last = &bands[i][w];
+                let mut expanded = last.clone();
+                let previous = w.checked_sub(1).map(|row| &bands[i][row]);
+                let frontier = last
+                    .iter()
+                    .filter(|v| previous.is_none_or(|set| !set.contains(v)));
+                for &v in frontier {
+                    budget.check()?;
+                    expanded.extend(adjacent(v));
+                }
+                if expanded == *last {
+                    exhausted[i] = true;
+                } else {
+                    bands[i].push(expanded);
+                }
+            }
             if w + 1 < bands[i].len() {
                 let mut next = widths.clone();
                 next[i] += 1;
                 if seen.insert(next.clone()) {
-                    queue.insert((footprint(&next).len(), next));
+                    queue.insert((footprint(bands, &next).len(), next));
                 }
             }
         }
     }
-    Ok(None)
+    hidden_contact.map_or(Ok(None), Err)
 }
 
 /// Compare incident faces with every potentially overlapping sheet, including the
@@ -359,6 +487,13 @@ fn append_neighbors(
         }
     }
     let mut outside = Vec::new();
+    let retained = |face: &usize| {
+        !nearby.contains(face)
+            && !ctx
+                .contact_replacements
+                .as_ref()
+                .is_some_and(|replaced| replaced.contains(face))
+    };
     // Only blocks with moved retained faces can exceed their source bounds.
     let mut changed = BTreeSet::new();
     for &(vertex, _) in moved {
@@ -368,7 +503,7 @@ fn append_neighbors(
                 .vertex_face_rows(vertex)
                 .iter()
                 .map(|&f| f as usize)
-                .filter(|f| !nearby.contains(f))
+                .filter(retained)
                 .map(|f| f / CONTACT_BLOCK_SIZE),
         );
     }
@@ -383,7 +518,7 @@ fn append_neighbors(
             continue;
         }
         let end = (start + CONTACT_BLOCK_SIZE).min(ctx.flags.hidden_faces.len());
-        for f in (start..end).filter(|f| !nearby.contains(f)) {
+        for f in (start..end).filter(retained) {
             let q = ctx.corners(f);
             if (0..3).all(|k| {
                 q.iter().any(|&v| points[v as usize][k] >= lo[k])
@@ -482,17 +617,38 @@ impl LayoutBoundary<'_> {
         budget: &Budget,
     ) -> Result<bool, Error> {
         let current: Vec<_> = points.iter().map(|p| p.map(|x| x as f32)).collect();
-        if maps.len() > 1 {
-            return self.clear(&current, faces, budget);
-        }
-        let crossed = self.crossings(&current, faces, budget)?;
+        let exterior = self.crossings(&current, faces, budget)?;
+        let mut crossed = exterior.clone();
+        let mut internal = BTreeSet::new();
+        crate::band_intersection::visit(
+            &current,
+            faces,
+            budget,
+            |_, _| true,
+            |a, b| {
+                crossed.extend([a, b]);
+                internal.insert(crate::vector::edge(a, b));
+                true
+            },
+        )?;
         if crossed.is_empty() {
             return Ok(true);
         }
+        if std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some() {
+            eprintln!(
+                "joined fill faces={} exterior contacts on {} generated faces, internal pairs={}",
+                faces.len(),
+                exterior.len(),
+                internal.len()
+            );
+        }
+        if maps.len() > 1 {
+            return Ok(false);
+        }
         let mirror = maps.first().map(Vec::as_slice);
-        if let Some(relaxed) =
-            self.relax_crossing(&current, faces, slots, masks, maps, &crossed, budget)?
-        {
+        if let Some(relaxed) = self.relax_crossing(
+            &current, faces, slots, masks, maps, &crossed, &exterior, &internal, budget,
+        )? {
             for (i, p) in relaxed
                 .into_iter()
                 .enumerate()
@@ -505,7 +661,7 @@ impl LayoutBoundary<'_> {
         join_material(self, &current, faces, slots, mirror, &crossed, budget)
     }
 
-    fn crossings(
+    pub(crate) fn crossings(
         self,
         points: &[Point],
         faces: &[Vec<usize>],
@@ -534,6 +690,8 @@ impl LayoutBoundary<'_> {
         masks: &[u8],
         maps: &[Vec<usize>],
         crossed: &BTreeSet<usize>,
+        exterior: &BTreeSet<usize>,
+        internal: &BTreeSet<(usize, usize)>,
         budget: &Budget,
     ) -> Result<Option<Vec<Point>>, Error> {
         use crate::physical_relax::normal;
@@ -567,7 +725,7 @@ impl LayoutBoundary<'_> {
             .filter(|&v| free(v))
             .filter(|&v| mirror.is_none_or(|map| free(map[v])))
             .collect();
-        if crossed
+        if exterior
             .iter()
             .any(|&f| faces[f].iter().all(|v| !moving.contains(v)))
         {
@@ -594,13 +752,43 @@ impl LayoutBoundary<'_> {
             }
         }
         let directions: Vec<_> = normals.into_iter().map(|(v, n)| (v, unit(n))).collect();
+        let mut separating = BTreeMap::<_, [f64; 3]>::new();
+        for &(a, b) in internal {
+            budget.check()?;
+            let center = |face: usize| {
+                crate::vector::mean(faces[face].iter().map(|&v| points[v])).map(f64::from)
+            };
+            let delta = crate::vector::sub(center(a), center(b));
+            for (f, direction) in [(a, delta), (b, delta.map(|x| -x))] {
+                let n = unit(normal(points, &faces[f]));
+                let sign = crate::vector::dot(n, direction).signum();
+                for &v in faces[f].iter().filter(|v| moving.contains(v)) {
+                    let total = separating.entry(v).or_default();
+                    for axis in 0..3 {
+                        total[axis] += sign * n[axis];
+                    }
+                }
+            }
+        }
+        let separating: Vec<_> = directions
+            .iter()
+            .map(|&(v, n)| (v, separating.get(&v).copied().map_or(n, unit)))
+            .collect();
         let width =
             crate::disk_input::fitted_face_width(self.source, self.replaced, faces.len(), budget)?;
         let mut proposed = points.to_vec();
         for fraction in [0.0125, 0.025, 0.05, 0.1, 0.2, 0.4] {
-            for distance in [fraction * width, -fraction * width] {
+            for (distance, directions) in [
+                (fraction * width, &directions),
+                (-fraction * width, &directions),
+                (fraction * width, &separating),
+                (-fraction * width, &separating),
+            ]
+            .into_iter()
+            .take(if internal.is_empty() { 2 } else { 4 })
+            {
                 budget.check()?;
-                for &(v, n) in &directions {
+                for &(v, n) in directions {
                     proposed[v] =
                         std::array::from_fn(|k| (f64::from(points[v][k]) + distance * n[k]) as f32);
                 }
@@ -617,16 +805,6 @@ impl LayoutBoundary<'_> {
                         masks,
                         maps,
                         crate::reflection::MIRROR_DISTANCE,
-                        budget,
-                    )?
-                    && crate::disk_input::covers_region(
-                        self.source,
-                        self.replaced,
-                        &crate::work_queue::Expanded::mapped(
-                            self.rim.len(),
-                            proposed.clone(),
-                            faces.to_vec(),
-                        ),
                         budget,
                     )?
                 {
@@ -650,7 +828,7 @@ pub(crate) fn layout_clear(
         source: ctx,
         rim: ring,
         replaced,
-        baseline: &OnceLock::new(),
+        baseline: &ctx.row_cache.contact_baseline(replaced),
     }
     .clear(layout_points, layout_faces, budget)
 }
@@ -689,8 +867,7 @@ fn layout_contacts(
 
 /// Rotate the common edge of crossed quads within a material domain, keeping its curves,
 /// all coordinates and the face count. Each reflected copy uses the same rotation.
-#[allow(clippy::too_many_arguments)]
-fn join_material(
+pub(crate) fn join_material(
     exterior: LayoutBoundary<'_>,
     points: &[Point],
     faces: &mut Vec<Vec<usize>>,
@@ -698,6 +875,79 @@ fn join_material(
     mirror: Option<&[usize]>,
     crossed: &BTreeSet<usize>,
     budget: &Budget,
+) -> Result<bool, Error> {
+    let contacts = |rows: &[Vec<usize>]| -> Result<_, Error> {
+        let outside = exterior.crossings(points, rows, budget)?;
+        let mut internal = BTreeSet::new();
+        crate::band_intersection::visit(
+            points,
+            rows,
+            budget,
+            |_, _| true,
+            |a, b| {
+                internal.insert(crate::vector::edge(a, b));
+                true
+            },
+        )?;
+        Ok((outside, internal))
+    };
+    let mut trial = faces.clone();
+    let (mut outside, mut internal) = contacts(&trial)?;
+    let mut crossed = crossed.clone();
+    while !outside.is_empty() || !internal.is_empty() {
+        let mut admit = |rows: &[Vec<usize>]| {
+            let (new_outside, new_internal) = contacts(rows)?;
+            let improved = new_outside.len() + new_internal.len() < outside.len() + internal.len()
+                && new_outside.is_subset(&outside)
+                && new_internal.is_subset(&internal);
+            if improved {
+                outside = new_outside;
+                internal = new_internal;
+            }
+            Ok(improved)
+        };
+        if !rotate_material(
+            points, &mut trial, slots, mirror, &crossed, budget, &mut admit,
+        )? {
+            return Ok(false);
+        }
+        crossed = outside
+            .iter()
+            .copied()
+            .chain(internal.iter().flat_map(|&(a, b)| [a, b]))
+            .collect();
+    }
+    *faces = trial;
+    Ok(true)
+}
+
+/// Apply the first shared-edge rotation among `eligible` quads that leaves the layout
+/// free of exterior and internal crossings. Unlike `join_material`, this changes the
+/// connectivity of a layout that is already clear.
+pub(crate) fn rotate_clear(
+    exterior: LayoutBoundary<'_>,
+    points: &[Point],
+    faces: &mut Vec<Vec<usize>>,
+    slots: &[i32],
+    mirror: Option<&[usize]>,
+    eligible: &BTreeSet<usize>,
+    budget: &Budget,
+) -> Result<bool, Error> {
+    let mut admit = |rows: &[Vec<usize>]| {
+        Ok(exterior.clear(points, rows, budget)?
+            && crate::band_intersection::valid(points, rows, budget)?)
+    };
+    rotate_material(points, faces, slots, mirror, eligible, budget, &mut admit)
+}
+
+fn rotate_material(
+    points: &[Point],
+    faces: &mut Vec<Vec<usize>>,
+    slots: &[i32],
+    mirror: Option<&[usize]>,
+    crossed: &BTreeSet<usize>,
+    budget: &Budget,
+    admit: &mut impl FnMut(&[Vec<usize>]) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
     let mut owners = std::collections::HashMap::<_, Vec<usize>>::new();
     let mut keys = std::collections::HashMap::new();
@@ -723,7 +973,7 @@ fn join_material(
                 continue;
             }
             let other = alongside[usize::from(alongside[0] == i)];
-            if other <= i || !crossed.contains(&other) || slots[i] != slots[other] {
+            if (other <= i && crossed.contains(&other)) || slots[i] != slots[other] {
                 continue;
             }
             let Some(choices) = crate::band_build::quad_edge_rotations(a, &faces[other], j) else {
@@ -767,9 +1017,7 @@ fn join_material(
                 for (row, cycle) in [i, other].into_iter().zip(pair) {
                     trial[row] = cycle;
                 }
-                if exterior.clear(points, &trial, budget)?
-                    && crate::band_intersection::valid(points, &trial, budget)?
-                {
+                if admit(&trial)? {
                     *faces = trial;
                     return Ok(true);
                 }
@@ -901,3 +1149,7 @@ pub(super) fn validate(
     }
     clear_nearby(ctx, &points, &faces, &nearby, budget)
 }
+
+#[cfg(test)]
+#[path = "../../tests/native_material_rotation.rs"]
+mod tests;

@@ -16,10 +16,12 @@ class _TopopatchPatch(OperatorFunction, Protocol):
                  goal_shape: Literal['FLAT', 'DOME', 'ORIGINAL'] = ...,
                  density: float = ..., relax_interior: bool = ..., allowances: str = ..., time_limit: float = ..., coarse_spacing: int = ..., allow_tris: bool = ...,
                  allow_partial_projection: bool = ..., allow_cleanse_border: bool = ...,
+                 allow_whatever_works: bool = ...,
                  allow_boundary_adaptation: bool = ..., surrounding_layers: int = ...,
-                 allow_repair_intersections: bool = ..., surface_tolerance: float = ...,
+                 allow_repair_intersections: bool = ..., surface_tolerance: float = ..., surface_fit_weight: float = ...,
                  allow_ignore_symmetry: bool = ..., allow_cross_mirror: bool = ...,
                  coarse_auto: bool = ..., allow_material_changes: bool = ...,
+                 search_effort: Literal['FIRST', 'EXHAUST', 'SINCERE'] = ...,
                  relax_boundary: bool = ...) -> OperatorResult: ...
 
 class _TopopatchRelax(OperatorFunction, Protocol):
@@ -42,7 +44,7 @@ class _TopopatchPath(OperatorFunction, Protocol):
 class _TopopatchToMaterial(OperatorFunction, Protocol):
     def __call__(self, context: ExecutionContext = ..., undo: int = ..., /, *,
                  create_face_set: bool = ..., clean_up_unused: bool = ..., preserve_specialized: bool = ...,
-                 base_slot: int = ...) -> OperatorResult: ...
+                 base_slot: int = ..., material_name: str = ...) -> OperatorResult: ...
 
 class _TopopatchReference(OperatorFunction, Protocol):
     def __call__(self, context: ExecutionContext = ..., undo: int = ..., /, *,
@@ -55,10 +57,12 @@ class _TopopatchClear(OperatorFunction, Protocol):
 class _TopopatchPolygon(OperatorFunction, Protocol):
     def __call__(self, context: ExecutionContext = ..., undo: int = ..., /, *,
                  angle_regularity: float = ..., equal_sides: float = ...,
+                 surface_tolerance: float = ..., surface_fit_weight: float = ...,
                  interior: Literal['ADAPTIVE', 'DENSITY', 'INSET_DENSITY', 'RELAX', 'CONCENTRIC',
                                    'CONCENTRIC_GRID'] = ..., coarse_spacing: int = ...,
                  goal_shape: Literal['FLAT', 'ORIGINAL'] = ...,
                  surrounding_layers: int = ..., density_scan: int = ..., density_station: float = ...,
+                 search_effort: Literal['FIRST', 'EXHAUST', 'SINCERE'] = ...,
                  density: float = ..., relax_interior: bool = ..., allowances: str = ..., time_limit: float = ..., allow_tris: bool = ...) -> OperatorResult: ...
 
 class _TopopatchExact(OperatorFunction, Protocol):

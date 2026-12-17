@@ -2,15 +2,13 @@
 use crate::{
     budget::Budget,
     errors::Error,
-    mesh_input::{IndexBuffer, MeshInput, Topology, read},
+    mesh_input::{MeshInput, Topology},
 };
-use pyo3::{buffer::PyBuffer, prelude::*, types::PyBytes};
 use std::{
     collections::{BTreeSet, HashSet},
     sync::Arc,
 };
 
-#[pyclass(frozen, skip_from_py_object)]
 #[derive(Clone)]
 pub(crate) struct RepairContext {
     topology: Arc<Topology>,
@@ -139,142 +137,5 @@ impl RepairContext {
             hidden: Arc::new(hidden),
             open_rim: Arc::new(open_rim),
         })
-    }
-    fn validate(&self, vertices: &[i32]) -> Result<(), Error> {
-        if vertices
-            .iter()
-            .any(|&v| v < 0 || v as usize >= self.movable.len())
-        {
-            return Err(Error::Invalid("Repair vertex outside source"));
-        }
-        Ok(())
-    }
-    fn budget(&self, vertices: &[i32], seconds: Option<f64>) -> Result<Budget, Error> {
-        self.validate(vertices)?;
-        if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid repair query budget"));
-        }
-        let budget = Budget::start(seconds);
-        budget.check()?;
-        Ok(budget)
-    }
-}
-#[pymethods]
-impl RepairContext {
-    fn flags<'py>(&self, py: Python<'py>) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
-        (
-            PyBytes::new(py, &self.movable),
-            PyBytes::new(py, &self.junctions),
-        )
-    }
-    fn edges(
-        &self,
-        py: Python<'_>,
-        vertices: PyBuffer<i32>,
-        seconds: Option<f64>,
-    ) -> PyResult<IndexBuffer> {
-        let vertices = read(py, vertices, 1)?;
-        py.detach(|| {
-            let budget = self.budget(&vertices, seconds)?;
-            let mut rows = Vec::new();
-            for v in vertices {
-                budget.check()?;
-                rows.extend_from_slice(self.topology.vertex_edges().at(v as usize));
-            }
-            Ok::<_, Error>(IndexBuffer::owned(rows))
-        })
-        .map_err(Into::into)
-    }
-    fn faces(
-        &self,
-        py: Python<'_>,
-        vertices: PyBuffer<i32>,
-        pinned: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<IndexBuffer> {
-        let vertices = read(py, vertices, 1)?;
-        py.detach(|| {
-            let budget = self.budget(&vertices, seconds)?;
-            let mut faces = BTreeSet::new();
-            let members: HashSet<_> = vertices.iter().copied().collect();
-            for v in vertices {
-                budget.check()?;
-                faces.extend(self.topology.vertex_faces().at(v as usize));
-            }
-            let mut result = Vec::with_capacity(faces.len());
-            for &f in faces {
-                budget.check()?;
-                let corners = self.topology.face_vertices(f as usize);
-                if !pinned || corners.iter().all(|v| members.contains(v)) {
-                    result.push(f);
-                }
-            }
-            Ok::<_, Error>(IndexBuffer::owned(result))
-        })
-        .map_err(Into::into)
-    }
-    fn layer(
-        &self,
-        py: Python<'_>,
-        frontier: PyBuffer<i32>,
-        reached: PyBuffer<i32>,
-        seconds: Option<f64>,
-    ) -> PyResult<IndexBuffer> {
-        let (frontier, reached) = (read(py, frontier, 1)?, read(py, reached, 1)?);
-        py.detach(|| {
-            let budget = self.budget(&frontier, seconds)?;
-            self.validate(&reached)?;
-            let reached = reached.into_iter().map(|v| v as usize).collect();
-            let frontier: Vec<_> = frontier.into_iter().map(|v| v as usize).collect();
-            Ok::<_, Error>(IndexBuffer::owned(
-                self.next_layer(&frontier, &reached, &budget)?
-                    .into_iter()
-                    .map(|v| v as i32)
-                    .collect(),
-            ))
-        })
-        .map_err(Into::into)
-    }
-    fn junctions(
-        &self,
-        py: Python<'_>,
-        vertices: PyBuffer<i32>,
-        seconds: Option<f64>,
-    ) -> PyResult<IndexBuffer> {
-        let vertices = read(py, vertices, 1)?;
-        py.detach(|| {
-            let budget = self.budget(&vertices, seconds)?;
-            let vertices: Vec<_> = vertices.into_iter().map(|v| v as usize).collect();
-            Ok::<_, Error>(IndexBuffer::owned(
-                self.junction_rows(&vertices, &budget)?
-                    .into_iter()
-                    .map(|v| v as i32)
-                    .collect(),
-            ))
-        })
-        .map_err(Into::into)
-    }
-    fn movable(
-        &self,
-        py: Python<'_>,
-        vertices: Vec<i32>,
-        fixed: Vec<i32>,
-        seconds: Option<f64>,
-    ) -> PyResult<IndexBuffer> {
-        py.detach(|| {
-            let budget = self.budget(&vertices, seconds)?;
-            self.validate(&fixed)?;
-            let fixed: HashSet<_> = fixed.into_iter().collect();
-            let mut rows = Vec::new();
-            for v in vertices {
-                budget.check()?;
-                if self.movable[v as usize] != 0 && !fixed.contains(&v) {
-                    rows.push(v);
-                }
-            }
-            rows.sort_unstable();
-            Ok::<_, Error>(IndexBuffer::owned(rows))
-        })
-        .map_err(Into::into)
     }
 }

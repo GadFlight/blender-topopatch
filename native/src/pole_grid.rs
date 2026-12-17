@@ -1,12 +1,10 @@
 //! Reconstruct three-sector pole layouts from complete outside quad fans.
-use crate::{Point, adaptive::Input, budget::Budget, errors::Error, layout::BoundaryFit};
+use crate::{Point, adaptive::Input, budget::Budget, errors::Error};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::f64::consts::TAU;
 type Quad = [usize; 4];
 
 struct Atlas {
     indices: HashMap<(usize, usize, usize), usize>,
-    points: Vec<[f64; 2]>,
     sectors: Vec<usize>,
     faces: Vec<Quad>,
     turn: HashMap<(usize, usize), usize>,
@@ -26,21 +24,15 @@ impl Atlas {
         if let Some(&index) = self.indices.get(&key) {
             return index;
         }
-        let index = self.points.len();
+        let index = self.indices.len();
         self.indices.insert(key, index);
         self.sectors.push(key.0);
-        let (a, b) = (sector as f64 * TAU / 3., (sector + 1) as f64 * TAU / 3.);
-        self.points.push([
-            x as f64 * a.cos() + y as f64 * b.cos(),
-            x as f64 * a.sin() + y as f64 * b.sin(),
-        ]);
         self.neighbors.push(HashSet::new());
         index
     }
     fn new(radius: usize, budget: &Budget) -> Result<Self, Error> {
         let mut atlas = Self {
             indices: HashMap::new(),
-            points: Vec::new(),
             sectors: Vec::new(),
             faces: Vec::new(),
             turn: HashMap::new(),
@@ -194,10 +186,7 @@ pub(crate) fn build(
         }) {
             continue;
         }
-        let uv: Vec<_> = vertices.iter().map(|&v| atlas.points[v]).collect();
-        let fitted = BoundaryFit::new(&uv[..ring.len()], ring)?;
-        let mut points = ring.to_vec();
-        points.extend(uv[ring.len()..].iter().map(|&p| fitted.position(p)));
+        let points = crate::clipped_grid::diffuse(ring, vertices.len(), &faces, budget)?;
         results.push((ring.len(), points, faces));
     }
     Ok(results)

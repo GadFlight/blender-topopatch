@@ -1,31 +1,28 @@
 """Recognize selected annuli and visible band borders from owned mesh arrays."""
 from collections import deque
 import numpy as np
-from .geometry_core import remaining_seconds, native_call
 from .batch_data import MeshData, integer_list
-from .batch_boundary import Facts, ends, native_refusal, require_visible, trace_rings
+from .batch_boundary import Facts, ends, require_visible, trace_rings
 from .batch_regions import Band, edge_components, face_components, selected_edges
-from .geometry import check_deadline
-from .analysis_engine import using_native
+from .geometry import SeparatePatches, check_deadline
 
 
 def manifold(data: MeshData, vertices: set[int], deadline: float | None) -> bool:
     """A vertex needs one face fan, with either zero or two boundary edges and no wires."""
-    if using_native():
-        with native_call('checking band vertex fans'):
-            context = data.native_regions(deadline)
-            if context is not None:
-                return context.manifold(sorted(vertices),remaining_seconds(deadline))
+    return broken_fan(data, vertices, deadline) is None
+
+
+def broken_fan(data: MeshData, vertices: set[int], deadline: float | None) -> int | None:
     data.index()
-    for vertex in vertices:
+    for vertex in sorted(vertices):
         check_deadline(deadline, 'checking band vertex fans')
         edges = integer_list(data.vertex_edges.at(vertex))
         counts = [len(data.edge_faces.at(edge)) for edge in edges]
         if any(count not in (1, 2) for count in counts) or counts.count(1) not in (0, 2):
-            return False
+            return vertex
         faces = set(integer_list(data.vertex_faces.at(vertex)))
         if len(faces) == 0:
-            return False
+            return vertex
         neighbors = {face: set[int]() for face in faces}
         for edge in edges:
             linked = integer_list(data.edge_faces.at(edge))
@@ -40,53 +37,65 @@ def manifold(data: MeshData, vertices: set[int], deadline: float | None) -> bool
                     faces.remove(neighbor)
                     pending.append(neighbor)
         if len(faces) > 0:
-            return False
-    return True
+            return vertex
+    return None
 
 
-def selected(data: MeshData, deadline: float | None) -> tuple[Band, ...] | None:
-    if using_native():
-        with native_call('finding selected bands', refusal=native_refusal):
-            context = data.native_regions(deadline)
-            if context is not None:
-                resolved = context.bands(remaining_seconds(deadline))
-                return (None if resolved is None else
-                        tuple((tuple(tuple(ring) for ring in rings),frozenset(faces))
-                              for rings,faces in resolved))
+def selected(data: MeshData, deadline: float | None, *, multiple: bool = False
+             ) -> tuple[tuple[Band, ...] | None, str]:
     source = data.source
     selected_faces = set(integer_list(np.flatnonzero(
         source.flags['.select_poly'] & ~source.flags['.hide_poly']).astype(np.int32)))
     if len(selected_faces) == 0:
-        selected_faces = between_borders(data, deadline)
+        selected_faces, border_count = between_borders(data, deadline, multiple=multiple)
+        if not selected_faces and border_count:
+            return None, (f'No connected set of visible faces had exactly the {border_count} selected '
+                          'loops as its border.')
     result: list[Band] = []
+    disk_sizes: list[int] = []
     for faces in face_components(data, selected_faces, deadline, stage='finding selected bands'):
         facts = Facts.capture(data, faces)
         edges, vertices = facts.edges, facts.vertices
         edge_rows = np.array(sorted(edges), dtype=np.int32)
-        counts = data.edge_faces.offsets[edge_rows + 1] - data.edge_faces.offsets[edge_rows]
-        if (len(vertices) - len(edges) + len(faces) != 0
-                or any(c!=2 and (c!=1 or e not in facts.boundary) for e,c in zip(sorted(edges),integer_list(counts),strict=True))
-                or np.any(source.flags['.hide_edge'][edge_rows])
+        chi=len(vertices)-len(edges)+len(faces)
+        if multiple and chi==1:
+            disk_sizes.append(len(faces))
+            continue
+        if chi > 0 or (not multiple and chi != 0):
+            return None, ''
+        if (np.any(source.flags['.hide_edge'][edge_rows])
                 or np.any(source.flags['.hide_vert'][list(vertices)])):
-            return None
+            return None, 'The selected band contains hidden edges or vertices.'
+        counts = data.edge_faces.offsets[edge_rows + 1] - data.edge_faces.offsets[edge_rows]
+        invalid = sum(c != 2 and (c != 1 or e not in facts.boundary)
+                      for e,c in zip(integer_list(edge_rows),integer_list(counts),strict=True))
+        if invalid:
+            affected = 'One edge has' if invalid == 1 else f'{invalid} edges have'
+            return None, (f'{affected} unexpected face connections in the selected band. '
+                          'Interior edges need two faces and border edges need one or two.')
         rings, branches = trace_rings(data, facts.boundary)
-        if len(branches) > 0 or len(rings) != 2:
-            return None
+        if branches:
+            return None, (f'The band border opens or branches at {len(branches)} vertices. '
+                          'Each border needs a closed loop.')
+        if len(rings) != 2-chi:
+            return None, (f'The selected band has {len(rings)} closed borders. Its face connections '
+                          f'would require {2-chi} for a surface without handles.')
         require_visible(data, vertices)
-        if not manifold(data, vertices, deadline):
-            return None
+        vertex = broken_fan(data, vertices, deadline)
+        if vertex is not None:
+            return None, (f'The faces and edges meeting at vertex {vertex} do not form one '
+                          'continuous surface around that point.')
         result.append((tuple(tuple(ring) for ring in rings), frozenset(faces)))
-    return tuple(result) if len(result) > 0 else None
+    if disk_sizes and result:
+        sizes=sorted([*disk_sizes,*(len(fs) for _,fs in result)],reverse=True)
+        raise SeparatePatches('Select one patch at a time. The selection includes separate single-border '
+            +f'and multi-border regions ({", ".join(map(str,sizes))} faces). '
+            +'Select Largest Patch keeps the largest connected selection.')
+    return (tuple(result) if result else None), ''
 
 
 def reflected_band(data: MeshData, rings: tuple[tuple[int,...],...], empty: bool,
                    deadline: float | None) -> frozenset[int] | None:
-    context = data.native_regions(deadline)
-    if context is not None:
-        with native_call('finding the reflected band',refusal=native_refusal):
-            rows = context.reflected_band([list(ring) for ring in rings],empty,
-                                          remaining_seconds(deadline))
-        return None if rows is None else frozenset(rows)
     data.index()
     barriers: set[int] = set()
     hidden = data.source.flags['.hide_edge']
@@ -101,13 +110,14 @@ def reflected_band(data: MeshData, rings: tuple[tuple[int,...],...], empty: bool
             barriers.add(edges[0])
     if empty:
         return frozenset() if all(len(data.edge_faces.at(e))<=1 for e in barriers) else None
-    faces = between_borders(data,deadline,barriers)
+    faces, _ = between_borders(data,deadline,barriers,multiple=len(rings)>2)
     return frozenset(faces) if faces else None
 
 
 def between_borders(data: MeshData, deadline: float | None,
-                    barriers: set[int] | None = None) -> set[int]:
-    """Resolve the band between two explicitly selected rims."""
+                    barriers: set[int] | None = None, *, multiple: bool = False
+                    ) -> tuple[set[int], int]:
+    """Return the band and the number of eligible selected loops."""
     if barriers is None:
         barriers = selected_edges(data)
     neighbors: dict[int, set[int]] = {}
@@ -116,10 +126,11 @@ def between_borders(data: MeshData, deadline: float | None,
         neighbors.setdefault(first, set()).add(edge)
         neighbors.setdefault(second, set()).add(edge)
     if len(neighbors) == 0 or any(len(edges) != 2 for edges in neighbors.values()):
-        return set()
+        return set(), 0
     source = data.source
-    if sum(1 for _ in edge_components(data, barriers, deadline)) != 2:
-        return set()
+    count=sum(1 for _ in edge_components(data, barriers, deadline))
+    if count<2 or (not multiple and count!=2):
+        return set(), 0
     require_visible(data, neighbors)
     data.index_neighbors()
     seed = min(barriers)
@@ -140,15 +151,11 @@ def between_borders(data: MeshData, deadline: float | None,
             if len(queue) == 0:
                 boundary = Facts.capture(data, faces).boundary
                 if boundary == barriers:
-                    return faces
-    return set()
+                    return faces, count
+    return set(), count
 
 def open_rims(data: MeshData, deadline: float | None) -> tuple[tuple[int,...],...] | None:
-    context = data.native_regions(deadline)
-    if context is not None:
-        with native_call('finding open bridge rims',refusal=native_refusal):
-            rings = context.open_band_rims(remaining_seconds(deadline))
-        return None if rings is None else tuple(tuple(r) for r in rings)
+    check_deadline(deadline, 'finding open bridge rims')
     data.index()
     edges = selected_edges(data)
     if len(edges)<6 or any(len(data.edge_faces.at(e))>1 for e in edges):

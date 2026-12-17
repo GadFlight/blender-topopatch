@@ -1,16 +1,17 @@
 """Fit labeled material interfaces on a replacement with a different crossing count."""
 from collections import defaultdict
+from collections.abc import Sequence
 from itertools import pairwise
-from math import dist
+from math import dist, inf, isfinite, sqrt
 from sys import maxsize
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from .surface_nearest import nearest_point
 from .adaptive_topology import Patch, Point
-from .analysis_engine import current_engine, using_native
-from .geometry_core import check_deadline, native_call, remaining_seconds
+from .geometry_core import check_deadline
 
 type Layout = tuple[tuple[Point,...],tuple[tuple[int,...],...],tuple[int,...]]
-type Key = tuple[int,int,int,int]
+type Key = tuple[int,int,int,int,int]
 
 
 def arcs(points: tuple[Point,...], faces: tuple[tuple[int,...],...], slots: tuple[int,...], rim: int,
@@ -60,78 +61,101 @@ def arcs(points: tuple[Point,...], faces: tuple[tuple[int,...],...], slots: tupl
                 v = nxt
             path.append(v)
             a,b = anchors.get(start,maxsize),anchors.get(v,maxsize)
-            key = x,y,min(a,b),max(a,b)
-            if key in paths:
-                return None
+            prefix = x,y,min(a,b),max(a,b)
+            key = (*prefix,0)
+            while key in paths:
+                if a!=maxsize or b!=maxsize:
+                    return None
+                key=(*prefix,key[4]+1)
             paths[key] = path if a<=b else path[::-1]
     return paths,border
 
 
-def fit(old: list[Point], target: list[Point], deadline: float | None) -> list[Point] | None:
-    parts = max(2,(len(target)+len(old)-2)//(len(old)-1))
+def sub(a: Point,b: Point) -> Point:
+    return a[0]-b[0],a[1]-b[1],a[2]-b[2]
+
+
+def dot(a: Point,b: Point) -> float:
+    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+
+
+def d2(a: Point,b: Point) -> float:
+    d = sub(a,b)
+    return dot(d,d)
+
+
+def mix(a: Point,b: Point,t: float) -> Point:
+    return a[0]+t*(b[0]-a[0]),a[1]+t*(b[1]-a[1]),a[2]+t*(b[2]-a[2])
+
+
+def fit(old: Sequence[Point],target: Sequence[Point],deadline: float | None) -> list[Point] | None:
+    """Fit increasing stations along the old polyline (`material_crossings::fit`).
+
+    A chord is admissible only if the whole skipped subarc lies in its tolerance tube.
+    Distances avoid math.dist, whose extra precision can break ties differently from Rust."""
+    if len(old)<2 or len(target)<2:
+        return None
+    parts = max(2,-(-len(target)//(len(old)-1)))
     n = (len(old)-1)*parts+1
     if n>513:
         return None
     stations: list[Point] = []
     limits: list[float] = []
-    lengths = [dist(a,b) for a,b in pairwise(old)]
-    if min(lengths)<=1e-12:
-        return None
-    for i,(a,b) in enumerate(pairwise(old)):
+    for i,(p,q) in enumerate(pairwise(old)):
+        length = sqrt(d2(p,q))
+        if length<=1e-12:
+            return None
         for j in range(parts):
-            t = j/parts
-            stations.append((a[0]+t*(b[0]-a[0]),a[1]+t*(b[1]-a[1]),a[2]+t*(b[2]-a[2])))
-            limits.append((.01*(lengths[i]+lengths[i-1 if i and not j else i]))**2)
+            stations.append(mix(p,q,j/parts))
+            adjacent = sqrt(d2(old[i-1],old[i])) if j==0 and i>0 else length
+            limit = .01*(length+adjacent)
+            limits.append(limit*limit)
     stations.append(old[-1])
-    links: list[list[int]] = [[] for _ in stations]
+    limits.append(0.)
+    links: list[list[int]] = [[] for _ in range(n)]
     for j in range(1,n):
         check_deadline(deadline,'fitting material curves')
-        x,y,z = stations[j]
         for i in range(j-1,-1,-1):
-            a,b,c = stations[i]
-            u,v,w = x-a,y-b,z-c
-            den = u*u+v*v+w*w
-            if den==0:
+            d = sub(stations[j],stations[i])
+            span = dot(d,d)
+            if span<=0.:
                 continue
             for k in range(i+1,j):
-                dx,dy,dz = stations[k][0]-a,stations[k][1]-b,stations[k][2]-c
-                t = min(1.,max(0.,(dx*u+dy*v+dz*w)/den))
-                if (dx-t*u)**2+(dy-t*v)**2+(dz-t*w)**2>limits[k]:
+                # Clamp keeps a NaN, as Rust's f64::clamp does.
+                t = min(max(dot(sub(stations[k],stations[i]),d)/span,0.),1.)
+                s = stations[i]
+                if not d2(stations[k],(s[0]+t*d[0],s[1]+t*d[1],s[2]+t*d[2]))<=limits[k]:
                     break
             else:
                 links[j].append(i)
-    costs = [0.]+[float('inf')]*(n-1)
-    parents: list[list[int]] = []
-    for k,point in enumerate(target[1:],1):
+    costs = [inf]*n
+    costs[0] = 0.
+    parents = [[0]*n for _ in target]
+    for k in range(1,len(target)):
         check_deadline(deadline,'placing material crossings')
-        parent = [0]*n
-        following = [float('inf')]*n
+        following = [inf]*n
         for j in range(k,n-(len(target)-k)+1):
-            if links[j]:
-                i = min(links[j],key=costs.__getitem__)
-                parent[j] = i
-                following[j] = costs[i]+dist(stations[j],point)**2
-        parents.append(parent)
+            best = inf
+            for i in links[j]:
+                if costs[i]<best:
+                    best = costs[i]
+                    parents[k][j] = i
+            following[j] = best+d2(stations[j],target[k])
         costs = following
-    if costs[-1]==float('inf'):
+    if not isfinite(costs[n-1]):
         return None
+    result = list(target)
     j = n-1
-    result: list[Point] = []
-    for parent in reversed(parents):
-        result.append(stations[j])
-        j = parent[j]
-    return [old[0],*reversed(result)]
+    for k in range(len(target)-1,0,-1):
+        result[k] = stations[j]
+        j = parents[k][j]
+    result[0] = old[0]
+    return result
 
 
 def candidate(source: Layout, trial: Patch, deadline: float | None) -> Layout | None:
     points,faces,slots = source
     rim = trial.boundary
-    engine = current_engine() if using_native() else None
-    if engine is not None:
-        # The caller treats a refused challenger as absent; an untyped solve error would end the fill.
-        with native_call('fitting material crossings',retry=True):
-            result = engine.material_crossings(rim,source,(trial.points,trial.faces),remaining_seconds(deadline))
-        return None if result is None else (tuple((p[0],p[1],p[2]) for p in result[0]),trial.faces,tuple(result[1]))
     if points[:rim]!=trial.points[:rim]:
         return None
     before = arcs(points,faces,slots,rim,deadline)
@@ -142,17 +166,30 @@ def candidate(source: Layout, trial: Patch, deadline: float | None) -> Layout | 
     for face in trial.faces:
         check_deadline(deadline,'locating material domains')
         center = sum((Vector(trial.points[v]) for v in face),Vector())/len(face)
-        row = tree.find_nearest(center)[2]
+        row = nearest_point(tree,center)[2]
         if row is None:
             return None
         labels.append(slots[row])
     after = arcs(trial.points,trial.faces,tuple(labels),rim,deadline)
-    if (after is None or before[1]!=after[1] or before[0].keys()!=after[0].keys()
-            or all(len(p)==len(after[0][k]) for k,p in before[0].items())):
+    if after is None or before[1]!=after[1] or before[0].keys()!=after[0].keys():
         return None
     fitted = list(trial.points)
     for key,path in before[0].items():
-        other = after[0][key]
+        matched=key
+        if key[2]==maxsize:
+            def curve_center(coords: tuple[Point,...], ids: list[int]) -> Vector:
+                weighted=Vector()
+                length=0.
+                for i,j in pairwise(ids):
+                    a,b=Vector(coords[i]),Vector(coords[j])
+                    w=(a-b).length
+                    weighted+=(a+b)*(.5*w)
+                    length+=w
+                return weighted/max(length,1e-30)
+            at=curve_center(points,path)
+            matched=min((k for k in after[0] if k[:4]==key[:4]),
+                        key=lambda k:(at-curve_center(trial.points,after[0][k])).length_squared)
+        other = after[0].pop(matched)
         if key[2]==key[3]:
             cycle = other[:-1]
             if key[2]==maxsize:

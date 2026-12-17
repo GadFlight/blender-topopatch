@@ -203,6 +203,100 @@ fn material_orbit(row: usize, maps: &Maps) -> Result<Vec<Option<usize>>, Problem
     }
 }
 
+/// What Patch to Material assigns: the faces, the selected faces with a missing or
+/// ambiguous mirror image, and the one-based slot at the patch border or why there is no
+/// single one. `failure` is the refusal that ended the request.
+#[pyo3::pyclass(frozen, get_all, module = "_analysis")]
+#[derive(Default)]
+pub(crate) struct MaterialPatch {
+    pub faces: Vec<usize>,
+    pub unmatched: Vec<usize>,
+    pub slot: Option<usize>,
+    pub slot_refusal: Option<&'static str>,
+    pub failure: Option<pyo3::Py<pyo3::PyAny>>,
+}
+
+const NO_BORDER: &str = "This patch has no border to identify its main material. Select a patch with a border or turn off Preserve Other Materials.";
+const MIXED_BORDER: &str = "More than one material touches the patch border. Select a patch bounded by one material or turn off Preserve Other Materials.";
+
+/// The faces Patch to Material assigns (`patch_material.patch_faces` under Python Code
+/// Only): the selected visible faces, else the faces of the selected bands or of the
+/// regions the selected border encloses, with their mirror images. Given the mesh's face
+/// slots and slot count, also the slot Blender displays on the selected side of the
+/// patch border (`patch_material.border_material_slot`).
+pub(super) fn material_patch(
+    ctx: &RegionContext,
+    maps: &Maps,
+    slots: Option<(&[i32], usize)>,
+    budget: &crate::budget::Budget,
+) -> Result<MaterialPatch, Problem> {
+    ctx.prepare(budget)?;
+    let mut faces: Vec<usize> = (0..ctx.flags.hidden_faces.len())
+        .filter(|&f| ctx.flags.selected_faces[f] != 0 && ctx.flags.hidden_faces[f] == 0)
+        .collect();
+    // Edit-mode selection flushing already marks complete faces in edge and vertex modes.
+    if faces.is_empty() {
+        let enclosed: BTreeSet<usize> = match super::bands::selected(ctx, budget, true)?.0 {
+            Some(bands) => bands.into_iter().flat_map(|(_, faces)| faces).collect(),
+            None => super::selection::selected(ctx, true, false, true, budget)?
+                .into_iter()
+                .flat_map(|(_, faces)| faces)
+                .collect(),
+        };
+        faces = enclosed.into_iter().collect();
+    }
+    let (faces, unmatched) = materials(ctx, faces, maps, budget)?;
+    if faces.is_empty() {
+        return Err(Problem::message(
+            "The patch contains no visible faces to assign a material to.",
+        ));
+    }
+    let (slot, slot_refusal) = match slots {
+        None => (None, None),
+        Some((slots, count)) => match border_slot(ctx, &faces, slots, count, budget)? {
+            Ok(slot) => (Some(slot), None),
+            Err(refusal) => (None, Some(refusal)),
+        },
+    };
+    Ok(MaterialPatch {
+        faces,
+        unmatched,
+        slot,
+        slot_refusal,
+        failure: None,
+    })
+}
+
+/// Blender's displayed slot for each border face, clamped as `effective_material_slot`.
+fn border_slot(
+    ctx: &RegionContext,
+    faces: &[usize],
+    slots: &[i32],
+    count: usize,
+    budget: &crate::budget::Budget,
+) -> Result<Result<usize, &'static str>, Problem> {
+    let members: BTreeSet<usize> = faces.iter().copied().collect();
+    let facts = ctx.facts(&members, budget)?;
+    let border: BTreeSet<usize> = facts
+        .boundary
+        .into_iter()
+        .flat_map(|edge| ctx.linked(edge).iter().map(|&face| face as usize))
+        .filter(|face| members.contains(face))
+        .collect();
+    let last = count.saturating_sub(1) as i64;
+    let shown = |face: &usize| i64::from(slots[*face]).min(last).max(0) as usize;
+    let candidates: BTreeSet<usize> = if border.is_empty() {
+        members.iter().map(shown).collect()
+    } else {
+        border.iter().map(shown).collect()
+    };
+    Ok(match (candidates.len(), border.is_empty()) {
+        (1, _) => Ok(candidates.first().copied().unwrap_or(0) + 1),
+        (_, true) => Err(NO_BORDER),
+        _ => Err(MIXED_BORDER),
+    })
+}
+
 pub(super) fn materials(
     ctx: &RegionContext,
     faces: Vec<usize>,

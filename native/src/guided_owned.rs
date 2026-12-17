@@ -2,7 +2,7 @@
 use super::{Point64, Quad, RotationSource};
 use crate::{
     budget::Budget, errors::Error, flow::LayoutAssessment, goal_projection::GoalProjection,
-    search_boundary::SearchBoundary, surface_coordinates::Chart, work_queue::Expanded,
+    search_boundary::SearchBoundary, work_queue::Expanded,
 };
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -10,6 +10,8 @@ use std::cmp::Ordering;
 /// Candidates fitted and ranked together between acceptance scans.
 const CHUNK: usize = 64;
 
+use crate::candidate_audit::{Link, Score};
+type Rated = ((LayoutAssessment, usize), Link);
 type Raw = (Vec<Point64>, Vec<Quad>);
 pub(crate) type ResultRows = (
     Option<(Expanded, LayoutAssessment, usize)>,
@@ -24,48 +26,58 @@ pub(crate) type ResultRows = (
 struct Search<'a> {
     boundary: usize,
     outside: &'a SearchBoundary,
-    chart: Option<&'a Chart>,
     goal: Option<&'a GoalProjection>,
-    strength: f32,
     normal: crate::Point,
     masks: Vec<u8>,
     budget: Budget,
 }
 impl Search<'_> {
-    fn assess(&self, raw: &Raw) -> Result<Option<(LayoutAssessment, usize)>, Error> {
+    fn assess(&self, raw: &Raw, parents: &[Link]) -> Result<Option<Rated>, Error> {
         self.budget.check()?;
-        let physical = if let Some(chart) = self.chart {
-            let points: Vec<_> = raw.0.iter().map(|p| p.map(|v| v as f32)).collect();
-            let faces: Vec<_> = raw.1.iter().map(|f| f.to_vec()).collect();
-            chart
-                .project_checked(&points, &faces, self.strength, &self.budget)?
-                .map(|(points, faces)| (Expanded::mapped(self.boundary, points, faces), 0))
-        } else if let Some(goal) = self.goal {
-            let candidate = Expanded::mapped(
-                self.boundary,
-                raw.0.iter().map(|p| p.map(|v| v as f32)).collect(),
-                raw.1.iter().map(|f| f.to_vec()).collect(),
-            );
-            goal.mapped(&candidate, &self.budget)?
-        } else {
-            let geometry = (raw.0.clone(), raw.1.iter().map(|f| f.to_vec()).collect());
-            return self
-                .outside
-                .flow
-                .rank(&geometry, &|| self.budget.check())
-                .map(|rank| Some((rank, 0)));
+        let candidate = Expanded::mapped(
+            self.boundary,
+            raw.0.iter().map(|p| p.map(|v| v as f32)).collect(),
+            raw.1.iter().map(|f| f.to_vec()).collect(),
+        );
+        let record = |input: crate::candidate_audit::Geometry, rank, missed| {
+            (
+                (rank, missed),
+                self.budget.journal.record(
+                    "guided rotation",
+                    input,
+                    &[],
+                    Score::layout(&self.budget, rank, missed),
+                    parents.iter().cloned(),
+                ),
+            )
         };
+        let physical =
+            if let Some(goal) = self.goal {
+                goal.mapped(&candidate, &self.budget)?
+            } else {
+                let geometry = (raw.0.clone(), raw.1.iter().map(|f| f.to_vec()).collect());
+                return self
+                    .outside
+                    .flow
+                    .rank(&geometry, &|| self.budget.check())
+                    .map(|rank| {
+                        let input = crate::candidate_audit::Geometry::Precise(std::sync::Arc::new(
+                            (self.boundary, geometry.0, geometry.1),
+                        ));
+                        Some(record(input, rank, 0))
+                    });
+            };
         physical
             .map(|(physical, missed)| {
                 crate::flow::rank_input(&physical.input, &self.outside.flow, &|| {
                     self.budget.check()
                 })
-                .map(|rank| (rank, missed))
+                .map(|rank| record(physical.input.into(), rank, missed))
             })
             .transpose()
     }
     fn valid(&self, raw: &Raw) -> Result<bool, Error> {
-        if self.chart.is_some() || self.goal.is_some() {
+        if self.goal.is_some() {
             return Ok(true);
         }
         let faces: Vec<_> = raw.1.iter().map(|f| f.to_vec()).collect();
@@ -107,22 +119,17 @@ fn order(
 fn better(new: (LayoutAssessment, usize), old: (LayoutAssessment, usize)) -> bool {
     order(new, old) == Ordering::Less
 }
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     source: &Expanded,
     outside: &SearchBoundary,
     normal: crate::Point,
     masks: Vec<u8>,
-    chart: Option<&Chart>,
-    strength: f32,
     goal: Option<&GoalProjection>,
     seconds: Option<f64>,
 ) -> Result<ResultRows, Error> {
     if !crate::budget::valid_seconds(seconds)
-        || chart.is_some() && goal.is_some()
         || source.input.0 != outside.points().len()
         || source.input.2.iter().any(|f| f.len() != 4)
-        || !strength.is_finite()
         || masks.iter().any(|&m| !(1..=7).contains(&m))
     {
         return Err(Error::Invalid("Invalid retained guided search"));
@@ -130,9 +137,7 @@ pub(crate) fn run(
     let mut search = Search {
         boundary: source.input.0,
         outside,
-        chart,
         goal,
-        strength,
         normal,
         masks,
         budget: Budget::start(seconds),
@@ -146,17 +151,20 @@ pub(crate) fn run(
             .map(|f| [f[0], f[1], f[2], f[3]])
             .collect(),
     );
-    let initial = match search.assess(&raw).and_then(|rank| {
-        Ok(match rank {
-            Some(rank) if search.valid(&raw)? => Some(rank),
-            _ => None,
-        })
-    }) {
-        Ok(Some(rank)) => rank,
-        Ok(None) => return Ok((None, false, false, 1, 0, 0, false, 0)),
-        Err(Error::Timeout) => return Ok((None, false, true, 0, 0, 0, false, 0)),
-        Err(error) => return Err(error),
-    };
+    let (initial, mut evidence) =
+        match search
+            .assess(&raw, source.candidate.as_slice())
+            .and_then(|rank| {
+                Ok(match rank {
+                    Some(rank) if search.valid(&raw)? => Some(rank),
+                    _ => None,
+                })
+            }) {
+            Ok(Some(rank)) => rank,
+            Ok(None) => return Ok((None, false, false, 1, 0, 0, false, 0)),
+            Err(Error::Timeout) => return Ok((None, false, true, 0, 0, 0, false, 0)),
+            Err(error) => return Err(error),
+        };
     search.budget = crate::budget::refined_budget(search.budget, initial.0.1.1);
     let mut best = initial;
     let (mut evaluated, mut accepted, mut passes, mut composed) = (1, 1, 0, 0);
@@ -176,20 +184,22 @@ pub(crate) fn run(
             let count = source.groups.len();
             // Moves that beat the topology this pass started from, for composition below.
             let start = best;
-            let mut improving: Vec<((LayoutAssessment, usize), usize)> = Vec::new();
+            let seed = [evidence.clone()];
+            let mut improving: Vec<(Rated, usize)> = Vec::new();
             // Compare rotations with the unchanged topology given the same fitting work.
             let proposal = (
                 source.fit(3, search.budget.remaining())?,
                 source.faces.clone(),
             );
-            let rank = search.assess(&proposal)?;
+            let rank = search.assess(&proposal, &seed)?;
             evaluated += 1;
-            if let Some(rank) = rank
+            if let Some((rank, link)) = rank
                 && better(rank, best)
                 && search.valid(&proposal)?
             {
                 raw = proposal;
                 best = rank;
+                evidence = link;
                 accepted += 1;
                 improved = true;
             }
@@ -206,10 +216,10 @@ pub(crate) fn run(
                         search.budget.check()?;
                         let candidate = source.evaluate(group, 3, &|| search.budget.expired());
                         let proposal = (candidate.points, candidate.faces);
-                        let rank = search.assess(&proposal)?;
+                        let rank = search.assess(&proposal, &seed)?;
                         // Only a possible new incumbent needs validation. Finish those
                         // candidates on the worker so a timed-out sibling cannot erase one.
-                        let valid = if rank.is_some_and(|rank| better(rank, best)) {
+                        let valid = if rank.as_ref().is_some_and(|(rank, _)| better(*rank, best)) {
                             search.valid(&proposal)?
                         } else {
                             false
@@ -226,17 +236,18 @@ pub(crate) fn run(
                     };
                     evaluated += 1;
                     since += 1;
-                    if let Some(rank) = rank
-                        && better(rank, start)
+                    if let Some((rank, link)) = &rank
+                        && better(*rank, start)
                     {
-                        improving.push((rank, group));
+                        improving.push(((*rank, link.clone()), group));
                     }
-                    if let Some(rank) = rank
+                    if let Some((rank, link)) = rank
                         && better(rank, best)
                         && valid
                     {
                         raw = proposal;
                         best = rank;
+                        evidence = link;
                         accepted += 1;
                         improved = true;
                         since = 0;
@@ -254,7 +265,7 @@ pub(crate) fn run(
             // One pass keeps a single move. Applying every compatible improving move at
             // once, best first, reaches in one fit what would otherwise take a pass each;
             // it is accepted only if it beats the best single move.
-            improving.sort_by(|a, b| order(a.0, b.0).then(a.1.cmp(&b.1)));
+            improving.sort_by(|a, b| order(a.0.0, b.0.0).then(a.1.cmp(&b.1)));
             let ranked: Vec<_> = improving.iter().map(|&(_, group)| group).collect();
             let chosen = source.select(&ranked);
             if chosen.len() >= 2 {
@@ -262,14 +273,22 @@ pub(crate) fn run(
                 let candidate = source.compose(&chosen, 3, &|| search.budget.expired());
                 search.budget.check()?;
                 let proposal = (candidate.points, candidate.faces);
-                let rank = search.assess(&proposal)?;
+                let mut parents = seed.to_vec();
+                parents.extend(
+                    improving
+                        .iter()
+                        .filter(|(_, i)| chosen.contains(i))
+                        .map(|((_, c), _)| c.clone()),
+                );
+                let rank = search.assess(&proposal, &parents)?;
                 evaluated += 1;
-                if let Some(rank) = rank
+                if let Some((rank, link)) = rank
                     && better(rank, best)
                     && search.valid(&proposal)?
                 {
                     raw = proposal;
                     best = rank;
+                    evidence = link;
                     accepted += 1;
                     composed += 1;
                     improved = true;
@@ -289,11 +308,12 @@ pub(crate) fn run(
         }
         stalled = false;
     }
-    let candidate = Expanded::mapped(
+    let mut candidate = Expanded::mapped(
         search.boundary,
         raw.0.into_iter().map(|p| p.map(|v| v as f32)).collect(),
         raw.1.into_iter().map(|f| f.to_vec()).collect(),
     );
+    candidate.candidate = Some(evidence);
     Ok((
         Some((candidate, best.0, best.1)),
         better(best, initial),
@@ -367,7 +387,7 @@ mod tests {
         ));
         let normal = [0., 0., 1.];
         let (result, improved, limited, _, _, _, _, composed) =
-            run(&source, &rows, normal, vec![], None, 1., None, None).unwrap();
+            run(&source, &rows, normal, vec![], None, None).unwrap();
         let (result, _, _) = result.expect("The damaged seed must be connected and valid");
         assert!(
             improved && !limited && composed > 0,

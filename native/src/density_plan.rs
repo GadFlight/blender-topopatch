@@ -22,99 +22,6 @@ pub(crate) use search::run;
 mod prefit_tests;
 type Partition = (usize, usize);
 
-/// Tile an orthogonal unit-step contour using only its boundary coordinates.
-pub(crate) fn lattice_fill(
-    rim: &[Point],
-    normal: Point,
-    budget: &crate::budget::Budget,
-) -> Result<Option<Expanded>, Error> {
-    use crate::vector::{cross, dot, mathutils_normalized, sub};
-    if rim.len() < 4 {
-        return Ok(None);
-    }
-    let u = sub(rim[1], rim[0]);
-    let scale = dot(u, u);
-    if scale <= 0. {
-        return Ok(None);
-    }
-    let v = mathutils_normalized(cross(normal, u)).map(|a| a * scale.sqrt());
-    let point =
-        |x: i32, y: i32| std::array::from_fn(|i| rim[0][i] + u[i] * x as f32 + v[i] * y as f32);
-    let mut keys = Vec::with_capacity(rim.len());
-    let mut ids = BTreeMap::new();
-    for (i, &p) in rim.iter().enumerate() {
-        let d = sub(p, rim[0]);
-        let x = (dot(d, u) / scale).round_ties_even();
-        let y = (dot(d, v) / scale).round_ties_even();
-        if x.abs() > 65536. || y.abs() > 65536. {
-            return Ok(None);
-        }
-        let key = (x as i32, y as i32);
-        let gap = sub(p, point(key.0, key.1));
-        if dot(gap, gap) > scale * 1e-8 || ids.insert(key, i).is_some() {
-            return Ok(None);
-        }
-        keys.push(key);
-    }
-    let mut crossings = BTreeMap::<i32, Vec<i32>>::new();
-    let mut signed = 0i64;
-    for (&(x, y), &(a, b)) in keys.iter().zip(keys.iter().cycle().skip(1)) {
-        if (x - a).abs() + (y - b).abs() != 1 {
-            return Ok(None);
-        }
-        if y != b {
-            crossings.entry(y.min(b)).or_default().push(x);
-        }
-        signed += i64::from(x) * i64::from(b) - i64::from(a) * i64::from(y);
-    }
-    let mut points = rim.to_vec();
-    let mut faces = Vec::new();
-    for (y, mut xs) in crossings {
-        budget.check()?;
-        xs.sort_unstable();
-        if !xs.len().is_multiple_of(2) {
-            return Ok(None);
-        }
-        for pair in xs.as_chunks::<2>().0 {
-            if faces.len() + (pair[1] - pair[0]) as usize > 65536 {
-                return Ok(None);
-            }
-            for x in pair[0]..pair[1] {
-                let mut face = Vec::with_capacity(4);
-                for key in [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)] {
-                    face.push(*ids.entry(key).or_insert_with(|| {
-                        points.push(point(key.0, key.1));
-                        points.len() - 1
-                    }));
-                }
-                if signed < 0 {
-                    face.reverse();
-                }
-                faces.push(face);
-            }
-        }
-    }
-    Ok((!faces.is_empty()).then(|| Expanded::mapped(rim.len(), points, faces)))
-}
-
-/// The quads of a minimum-face fill using only these rim vertices, or None when the rim
-/// is odd, longer than 100 vertices or has no convex subdivision.
-#[pyfunction]
-pub(crate) fn minimum_quads(
-    py: Python<'_>,
-    ring: Vec<Point>,
-    normal: Point,
-    seconds: Option<f64>,
-) -> PyResult<Option<Vec<Vec<usize>>>> {
-    if !crate::budget::valid_seconds(seconds)
-        || ring.iter().flatten().chain(&normal).any(|v| !v.is_finite())
-    {
-        return Err(Error::Invalid("Invalid fixed-rim quadrangulation input").into());
-    }
-    let budget = crate::budget::Budget::start(seconds);
-    py.detach(|| minimum::faces(&ring, normal, || budget.check()))
-        .map_err(Into::into)
-}
 #[derive(Clone)]
 struct Candidate {
     rows: Spec,
@@ -245,7 +152,6 @@ fn compatible(
     }
     true
 }
-#[pyclass(frozen)]
 pub(crate) struct DensityPlan {
     points: Arc<Vec<Point>>,
     target: usize,
@@ -395,33 +301,7 @@ impl DensityPlan {
         })
     }
 }
-#[pymethods]
 impl DensityPlan {
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(normal,masks,tolerance,reference,factor,target,source,goal,chart,strength,seconds))]
-    fn search(
-        &self,
-        py: Python<'_>,
-        normal: Point,
-        masks: Vec<u8>,
-        tolerance: f64,
-        reference: usize,
-        factor: f64,
-        target: usize,
-        source: Option<&Bound<'_, PyAny>>,
-        goal: Option<&crate::goal_projection::GoalProjection>,
-        chart: Option<&crate::surface_coordinates::Chart>,
-        strength: f64,
-        seconds: Option<f64>,
-    ) -> PyResult<(Expanded, bool)> {
-        let source = source.map(Expanded::from_python).transpose()?;
-        search::run(
-            self, py, normal, masks, tolerance, reference, factor, target, source, goal, chart,
-            strength, seconds,
-        )
-    }
-    #[pyo3(signature = (normal,masks,tolerance,seconds,near,source,direction=None))]
-    #[allow(clippy::too_many_arguments)]
     fn queue(
         &self,
         normal: Point,
@@ -429,7 +309,6 @@ impl DensityPlan {
         tolerance: f64,
         seconds: Option<f64>,
         near: bool,
-        source: Option<(usize, Vec<Point>, Vec<Vec<usize>>)>,
         direction: Option<(usize, f64)>,
     ) -> PyResult<DensityQueue> {
         if direction.is_some_and(|(reference, factor)| {
@@ -456,7 +335,6 @@ impl DensityPlan {
             specs: specs.into_iter(),
             target: self.target,
             max_error: f64::INFINITY,
-            source,
             try_minimum,
             normal,
             index: 0,
@@ -464,26 +342,19 @@ impl DensityPlan {
             direction,
         })
     }
-    #[getter]
-    fn counts(&self) -> (usize, usize) {
-        (self.near.len(), self.far.len())
-    }
 }
-#[pyclass]
 pub(crate) struct DensityQueue {
     queue: LayoutQueue,
     context: usize,
     specs: std::vec::IntoIter<Candidate>,
     target: usize,
     max_error: f64,
-    source: Option<crate::adaptive::Input>,
     try_minimum: bool,
     normal: Point,
     index: usize,
     pending: BTreeMap<usize, (usize, usize)>,
     direction: Option<(usize, f64)>,
 }
-#[pymethods]
 impl DensityQueue {
     pub(crate) fn limit_error(&mut self, error: f64) {
         self.max_error = self.max_error.min(error);
@@ -494,27 +365,17 @@ impl DensityQueue {
             if std::mem::take(&mut self.try_minimum) {
                 let ring = self.queue.boundary(self.context)?;
                 let count = ring.len() / 2 - 1;
+                let (normal, queue) = (self.normal, &self.queue);
+                // The minimum partition is a dynamic program over the rim: run it without
+                // Python, which the fits beside this queue need.
                 if (count as f64 / self.target as f64).ln().abs() <= self.max_error
-                    && let Some(faces) = minimum::faces(ring, self.normal, || self.queue.check())?
+                    && let Some(faces) =
+                        py.detach(|| minimum::faces(ring, normal, || queue.check()))?
                 {
                     let job = self.queue.submit_fit(self.context, ring.to_vec(), faces)?;
                     self.pending.insert(job, (self.specs.len() + 2, count));
                     pending_faces += count;
                 }
-            }
-            if let Some((boundary, points, faces)) = self.source.take() {
-                if boundary != self.queue.boundary(self.context)?.len() {
-                    return Err(Error::Invalid("Foreign Density source boundary").into());
-                }
-                if self.direction.is_none_or(|(reference, factor)| {
-                    direction_allowed(faces.len(), reference, factor)
-                }) {
-                    let count = faces.len();
-                    pending_faces += count;
-                    let job = self.queue.submit_fit(self.context, points, faces)?;
-                    self.pending.insert(job, (self.index, count));
-                }
-                self.index += 1;
             }
             while self.pending.len() < 16 {
                 if !self.pending.is_empty()
@@ -542,9 +403,12 @@ impl DensityQueue {
                 }
                 pending_faces += count;
                 let job = if let Some(pairs) = spec.band {
-                    let layout = band::layout(&spec.rows, pairs, || self.queue.check())?;
-                    let (_, points, faces) =
-                        crate::adaptive::position(self.queue.boundary(self.context)?, &layout);
+                    let (queue, boundary) = (&self.queue, self.queue.boundary(self.context)?);
+                    let (points, faces) = py.detach(|| -> Result<_, Error> {
+                        let layout = band::layout(&spec.rows, pairs, || queue.check())?;
+                        let (_, points, faces) = crate::adaptive::position(boundary, &layout);
+                        Ok((points, faces))
+                    })?;
                     self.queue.submit_fit(self.context, points, faces)?
                 } else {
                     self.queue.submit_layout(self.context, spec.rows)?
@@ -569,35 +433,7 @@ impl DensityQueue {
             }
         }
     }
-    #[pyo3(signature = (candidate, target=None))]
-    fn quality(
-        &self,
-        py: Python<'_>,
-        candidate: &Expanded,
-        target: Option<f64>,
-    ) -> PyResult<(f64, f64, f64, f64, f64)> {
-        py.detach(|| {
-            self.queue.check()?;
-            let points: Vec<_> = candidate.input.1.iter().map(|p| p.map(f64::from)).collect();
-            let faces: Result<Vec<[usize; 4]>, _> = candidate
-                .input
-                .2
-                .iter()
-                .map(|f| f.as_slice().try_into())
-                .collect();
-            let faces = faces.map_err(|_| Error::Invalid("Density requires quads"))?;
-            let result =
-                crate::density_quality::measure(&points, &faces, target).map_err(Error::Invalid)?;
-            self.queue.check()?;
-            Ok::<_, Error>(result)
-        })
-        .map_err(Into::into)
-    }
     fn close(&mut self, py: Python<'_>) {
         self.queue.close(py)
-    }
-    #[getter]
-    fn active_jobs(&self) -> usize {
-        self.queue.stats().3
     }
 }

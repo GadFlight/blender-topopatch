@@ -1,6 +1,5 @@
 //! Compact source domains and append complete replacement patches in one owned phase.
 use crate::{Point, errors::Error, mesh_input::MeshInput, vector::edge};
-use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -53,29 +52,7 @@ pub(crate) type Edit = (
     (usize, Vec<Point>, Vec<Vec<usize>>),
     bool,
 );
-pub(crate) type InputEdit = (
-    Vec<usize>,
-    Vec<usize>,
-    Vec<usize>,
-    Vec<usize>,
-    Py<PyAny>,
-    bool,
-);
 
-pub(crate) fn read_edits(py: Python<'_>, edits: Vec<InputEdit>) -> PyResult<Vec<Edit>> {
-    edits
-        .into_iter()
-        .map(|(ring, faces, edges, vertices, layout, selected)| {
-            let layout = layout.bind(py);
-            let input = if let Ok(owned) = layout.cast::<crate::work_queue::Expanded>() {
-                owned.borrow().input.as_ref().clone()
-            } else {
-                layout.extract::<(usize, Vec<Point>, Vec<Vec<usize>>)>()?
-            };
-            Ok((ring, faces, edges, vertices, input, selected))
-        })
-        .collect()
-}
 pub(crate) struct Composed {
     pub source: Arc<crate::mesh_input::Topology>,
     pub rings: Vec<Vec<usize>>,

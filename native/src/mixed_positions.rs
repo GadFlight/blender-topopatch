@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 type Reconstruction = (usize, Point, usize, usize);
 
-#[pyclass]
 pub(crate) struct EarPositions {
     pub(crate) graph: std::sync::Arc<crate::virtual_graph::Graph>,
     existing: HashSet<(usize, usize)>,
@@ -23,11 +22,9 @@ pub(crate) struct EarPositions {
     pub(crate) budget: Budget,
     reconstruction: usize,
     ear: usize,
-    pub(crate) physical: Option<HashMap<usize, (f64, f64, f64)>>,
     reflections: OnceLock<Option<Vec<Vec<usize>>>>,
 }
 impl EarPositions {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_shared(
         py: Python<'_>,
         graph: std::sync::Arc<crate::virtual_graph::Graph>,
@@ -36,7 +33,6 @@ impl EarPositions {
         masks: Vec<u8>,
         mirror_distance: f64,
         seconds: Option<f64>,
-        physical: Option<HashMap<usize, (f64, f64, f64)>>,
     ) -> PyResult<Self> {
         crate::virtual_graph::validate(&graph)?;
         if !crate::budget::valid_seconds(seconds)
@@ -51,11 +47,6 @@ impl EarPositions {
             || !mirror_distance.is_finite()
             || mirror_distance < 0.
             || masks.iter().any(|&m| !(1..=7).contains(&m))
-            || physical.as_ref().is_some_and(|rows| {
-                rows.iter().any(|(&v, &(x, y, z))| {
-                    v >= graph.points.len() || ![x, y, z].iter().all(|v| v.is_finite())
-                })
-            })
         {
             return Err(Error::Invalid("Invalid mixed placement source").into());
         }
@@ -93,7 +84,6 @@ impl EarPositions {
                 budget,
                 reconstruction: 0,
                 ear: 0,
-                physical,
                 reflections: OnceLock::new(),
             })
         })
@@ -188,80 +178,35 @@ impl EarPositions {
     }
 }
 
-#[cfg(test)]
-#[path = "../../tests/native_mixed_positions.rs"]
-mod tests;
-#[pymethods]
 impl EarPositions {
-    #[pyo3(signature=(chart=None,strength=1.,working_rows=None,goal=None))]
-    fn search(
-        &mut self,
-        py: Python<'_>,
-        chart: Option<crate::surface_coordinates::Chart>,
-        strength: f32,
-        working_rows: Option<Vec<usize>>,
-        goal: Option<crate::goal_projection::GoalProjection>,
-    ) -> PyResult<Option<(crate::full_search::Selected, usize, usize, usize)>> {
-        if self.reconstruction != 0 || self.ear != 0 {
-            return Err(Error::Invalid("Mixed search requires a fresh placement context").into());
-        }
-        crate::mixed_search::run(self, py, chart, strength, working_rows, goal)
-    }
-
     pub(crate) fn capture_retained(
         &self,
         py: Python<'_>,
         index: usize,
         reconstructed: bool,
-        added_physical: Option<(f64, f64, f64)>,
         seconds: Option<f64>,
     ) -> PyResult<crate::search_boundary::SearchBoundary> {
-        self.capture(py, index, reconstructed, added_physical, seconds)
+        self.capture(py, index, reconstructed, seconds)
             .map(crate::search_boundary::SearchBoundary::new)
     }
 
-    #[new]
-    #[pyo3(signature=(graph,ring,normal,masks,mirror_distance,seconds,physical=None))]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        py: Python<'_>,
-        graph: crate::virtual_graph::Graph,
-        ring: Vec<usize>,
-        normal: Point,
-        masks: Vec<u8>,
-        mirror_distance: f64,
-        seconds: Option<f64>,
-        physical: Option<HashMap<usize, (f64, f64, f64)>>,
-    ) -> PyResult<Self> {
-        Self::from_shared(
-            py,
-            std::sync::Arc::new(graph),
-            ring,
-            normal,
-            masks,
-            mirror_distance,
-            seconds,
-            physical,
-        )
-    }
     fn capture(
         &self,
         py: Python<'_>,
         index: usize,
         reconstructed: bool,
-        added_physical: Option<(f64, f64, f64)>,
         seconds: Option<f64>,
     ) -> PyResult<crate::neighborhood::BoundaryRows> {
         if index >= self.ring.len() || !crate::budget::valid_seconds(seconds) {
             return Err(Error::Invalid("Invalid retained mixed boundary request").into());
         }
         let budget = Budget::start(seconds);
-        let (graph, ring, added_row) = py.detach(|| {
+        let (graph, ring) = py.detach(|| {
             self.budget.check()?;
             budget.check()?;
             let mut graph = self.graph.as_ref().clone();
             let mut ring = self.ring.clone();
-            let added_row = if reconstructed {
+            if reconstructed {
                 let (a, c) = (ring[index], ring[(index + 1) % ring.len()]);
                 let faces = self
                     .incident
@@ -290,7 +235,6 @@ impl EarPositions {
                     Some(HashSet::from([a, c])),
                 )?;
                 ring.insert(index + 1, d);
-                Some(d)
             } else {
                 let ear = vec![
                     ring[(index + ring.len() - 1) % ring.len()],
@@ -299,14 +243,9 @@ impl EarPositions {
                 ];
                 graph = crate::virtual_graph::with_face(graph, ear, None, None)?;
                 ring.remove(index);
-                None
-            };
-            Ok::<_, Error>((graph, ring, added_row))
+            }
+            Ok::<_, Error>((graph, ring))
         })?;
-        let mut physical = self.physical.clone();
-        if let (Some(row), Some(point)) = (added_row, added_physical) {
-            physical.get_or_insert_default().insert(row, point);
-        }
         let rows = crate::neighborhood::adaptive_boundary(
             py,
             (
@@ -320,7 +259,6 @@ impl EarPositions {
             ),
             ring,
             budget.remaining(),
-            physical,
         )?;
         self.budget.check()?;
         Ok(rows)

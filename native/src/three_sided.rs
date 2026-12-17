@@ -7,7 +7,6 @@ use crate::{
     full_search::Selected,
     preview_plan::{compare, layout_rank},
     search_boundary::SearchBoundary,
-    surface_coordinates::Chart,
     work_queue::Expanded,
 };
 use std::cmp::Ordering;
@@ -144,28 +143,16 @@ pub(crate) fn topology(
     Ok(Some((faces, total)))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     source: &SearchBoundary,
     normal: Point,
     masks: &[u8],
     tolerance: f64,
-    chart: Option<&Chart>,
-    strength: f32,
     goal: Option<&crate::goal_projection::GoalProjection>,
     budget: &Budget,
 ) -> Result<Option<Selected>, Error> {
-    if chart.is_some() && goal.is_some()
-        || !strength.is_finite()
-        || strength < 0.
-        || !tolerance.is_finite()
-        || tolerance < 0.
-        || normal.iter().any(|v| !v.is_finite())
-    {
+    if !tolerance.is_finite() || tolerance < 0. || normal.iter().any(|v| !v.is_finite()) {
         return Err(Error::Invalid("Invalid three-sided candidate input"));
-    }
-    if chart.is_some_and(|chart| !chart.matches_boundary(source.points())) {
-        return Err(Error::Invalid("Three-sided mapping has a foreign boundary"));
     }
     let mut best: Option<Selected> = None;
     let result = (|| {
@@ -214,15 +201,7 @@ pub(crate) fn run(
             let Some(raw) = fitted else {
                 continue;
             };
-            let (physical, missed) = if let Some(chart) = chart {
-                let Some((points, faces)) =
-                    solved(chart.project_checked(&raw.input.1, &raw.input.2, strength, budget))?
-                        .flatten()
-                else {
-                    continue;
-                };
-                (Expanded::mapped(count, points, faces), 0)
-            } else if let Some(goal) = goal {
+            let (physical, missed) = if let Some(goal) = goal {
                 let Some(mapped) = solved(goal.mapped(&raw, budget))?.flatten() else {
                     continue;
                 };

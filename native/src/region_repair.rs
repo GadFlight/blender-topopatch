@@ -1,9 +1,8 @@
 //! Gradient sweeps over a retained region, with optional retained orbit projection.
-use super::{Moved, Region};
+use super::Region;
 use crate::orbits::{self, Failure, Orbits};
 use crate::vector::{cross, mathutils_dot as dot, mathutils_length as length, sub};
 use crate::{Point, budget::Budget, errors::Error};
-use std::collections::HashSet;
 
 pub(super) struct Reflection<'a> {
     pub orbits: &'a Orbits,
@@ -98,90 +97,6 @@ fn folded(
                     * 0.02
         }
     })
-}
-
-pub(super) fn run(
-    region: &Region,
-    rows: &[usize],
-    moved: &[Moved],
-    fixed: &[bool],
-    seconds: Option<f64>,
-) -> Result<(bool, Vec<Moved>), Error> {
-    let budget = Budget::start(seconds);
-    budget.check()?;
-    let mut points = region.proposed(moved)?;
-    let mut active = vec![false; points.len()];
-    for &(v, _) in moved {
-        active[v] = true;
-    }
-    let valid = run_owned(
-        region,
-        rows,
-        &mut points,
-        &active,
-        fixed,
-        budget.remaining(),
-    )?;
-    Ok((valid, moved.iter().map(|&(v, _)| (v, points[v])).collect()))
-}
-
-pub(super) fn run_owned(
-    region: &Region,
-    rows: &[usize],
-    points: &mut [Point],
-    active: &[bool],
-    fixed: &[bool],
-    seconds: Option<f64>,
-) -> Result<bool, Error> {
-    Ok(run_projected(region, rows, points, active, fixed, None, false, seconds)?.0)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_reflected(
-    region: &Region,
-    rows: &[usize],
-    moved: &[Moved],
-    fixed: &[bool],
-    reflection: Reflection<'_>,
-    seconds: Option<f64>,
-) -> Result<(bool, Vec<Moved>, Option<Failure>), Error> {
-    let budget = Budget::start(seconds);
-    budget.check()?;
-    let mut points = region.proposed(moved)?;
-    let mut active = vec![false; points.len()];
-    for &(v, _) in moved {
-        active[v] = true;
-    }
-    let mut region_rows = HashSet::new();
-    let mut orbit_rows = HashSet::new();
-    if !reflection.tolerance.is_finite()
-        || reflection.mapping.iter().any(|&(row, orbit)| {
-            row >= points.len()
-                || !active[row]
-                || !reflection.orbits.registered(orbit)
-                || !region_rows.insert(row)
-                || !orbit_rows.insert(orbit)
-        })
-        || moved.iter().any(|(row, _)| !region_rows.contains(row))
-        || !reflection.orbits.complete_rows(&orbit_rows)
-    {
-        return Err(Error::Invalid("Invalid reflected repair mapping"));
-    }
-    let (valid, failure) = run_projected(
-        region,
-        rows,
-        &mut points,
-        &active,
-        fixed,
-        Some(&reflection),
-        false,
-        budget.remaining(),
-    )?;
-    Ok((
-        valid,
-        moved.iter().map(|&(v, _)| (v, points[v])).collect(),
-        failure,
-    ))
 }
 
 #[allow(clippy::too_many_arguments)]
