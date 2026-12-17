@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Retained bidirectional surface projection, with a lazy visible-whole-source fallback.
 use crate::vector::{mathutils_dot as dot, mathutils_length as length, sub};
 use crate::{

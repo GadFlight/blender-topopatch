@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Selection and material correspondence on the retained source topology.
 use super::{Problem, RegionContext, images};
 use crate::source_constraints::Maps;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Reason bits come from producers and survive a refusal that lists others.
 use super::*;
 

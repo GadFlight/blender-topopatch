@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Resolve face-stepped guides through existing edges without cutting source faces."""
 from collections.abc import Callable
 from dataclasses import dataclass

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Coordinate Circle keeps interior distribution, projection, exact area and repair together.
 use crate::{
     Point,

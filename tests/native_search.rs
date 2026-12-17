@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Direct exported-path contracts, independent of a deployed Blender extension.
 use crate::{adaptive, errors::Error, layout};
 use pyo3::prelude::*;

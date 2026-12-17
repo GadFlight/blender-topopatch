@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Connected material domains and joint, fixed-rim seam placement.
 use crate::Point64;
 use crate::budget::{Budget, valid_seconds};

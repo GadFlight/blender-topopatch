@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned region selection and bounded face traversal over captured topology arrays."""
 from collections import deque
 from collections.abc import Iterator

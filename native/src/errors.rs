@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Typed numerical, cancellation and invariant failures shared by native entry points.
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyTimeoutError, PyValueError};

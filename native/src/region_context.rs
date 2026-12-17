@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Immutable source flags and incidence shared by selection, boundary and recovery resolution.
 use crate::{
     Point,

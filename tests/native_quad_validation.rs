@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Exact publication decisions and cooperative stopping on owned quad rows.
 use super::*;
 

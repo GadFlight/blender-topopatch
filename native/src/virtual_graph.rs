@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Stable virtual graph transformations, without Blender geometry or native handles.
 use crate::PointTuple64;
 use crate::errors::Error;

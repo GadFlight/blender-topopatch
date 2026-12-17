@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Surface-coordinate rings for the standalone Python fallback, as native transverse_rows."""
 from collections.abc import Callable
 from contextvars import ContextVar

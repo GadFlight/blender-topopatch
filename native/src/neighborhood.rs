@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Adaptive one-ring acquisition from retained BTR input; stable source row ordering.
 use crate::budget::{Budget, valid_seconds};
 use crate::vector::edge;

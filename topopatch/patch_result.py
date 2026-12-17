@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned snapshots of completed patch fills before optional surrounding relaxation."""
 from dataclasses import dataclass
 from typing import TYPE_CHECKING

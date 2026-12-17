@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Construction invariants and explicit permission for shortened projection.
 use super::*;
 

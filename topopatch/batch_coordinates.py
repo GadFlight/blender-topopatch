@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned local relaxation systems and coordinate-only backtracking for replacement grids."""
 from dataclasses import dataclass
 from mathutils import Vector

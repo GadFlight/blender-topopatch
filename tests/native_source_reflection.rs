@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Source orbit closure preserves ordered masks, including repeated center-plane vertices.
 use super::{OrbitError, mapped_orbit};
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Sparse reflection-constrained diffusion fallback and complete-group acquisition."""
 from collections.abc import Callable
 from mathutils import Vector

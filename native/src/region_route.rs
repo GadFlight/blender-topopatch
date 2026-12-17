@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! The route of one fill request: its selected bands or disk regions, the borders it may
 //! take instead of a refused selection, face-step routing, reflected band siblings and the
 //! surface goal decided before the search. Python Code Only makes the same decisions in

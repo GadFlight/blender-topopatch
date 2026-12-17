@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Virtual graph remapping and malformed-input contracts, without a Blender oracle.
 use super::{Graph, prepared, with_face};
 use std::collections::{HashMap, HashSet};

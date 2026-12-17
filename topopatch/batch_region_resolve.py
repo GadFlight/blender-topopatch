@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Resolve source patch selections entirely as owned rows before binding legacy planners."""
 import numpy as np
 from mathutils import Vector

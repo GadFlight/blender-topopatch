@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Exact mirrored-rim placement validates only neighboring source faces it changes.
 use crate::{
     Point,

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Uniform projected cell size, corner shape and local size transitions."""
 from dataclasses import dataclass
 from math import ceil, isfinite, sqrt

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 # This code is licensed under CC0 (Public Domain). You may freely use or modify it for any purpose.
 # The original code was written by GadFlight: https://github.com/GadFlight
 

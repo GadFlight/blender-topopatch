@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 
 pub(super) fn density_error(layout: &Expanded, target_area: f64) -> f64 {

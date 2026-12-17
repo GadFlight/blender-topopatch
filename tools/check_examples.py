@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Exercise the generated examples using a locally built CPython engine."""
 from __future__ import annotations
 

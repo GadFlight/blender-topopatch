@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned replacement candidates: validate, relax and rank before installing any topology."""
 from dataclasses import dataclass
 from math import log

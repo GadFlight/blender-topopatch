@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Atomic local retopology of multiple source patches with fixed arbitrary boundaries."""
 from collections.abc import Callable
 from contextlib import ExitStack

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Lazy whole-face border alternatives; retain deltas until a candidate is requested.
 use crate::{
     budget::{Budget, valid_seconds},

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Small fixed-size vector helpers shared by the f32 and f64 engines.
 //!
 //! Generic arithmetic keeps the caller's precision and evaluates components in a fixed

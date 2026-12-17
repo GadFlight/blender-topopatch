@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Capture mirror selection input once per baseline and publish an atomic multi-object plan."""
 from .recovery_identity import editable_schema_poll
 from time import perf_counter

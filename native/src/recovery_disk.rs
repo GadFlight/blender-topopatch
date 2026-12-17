@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 use crate::{reflection::MIRROR_DISTANCE, region_context::images::Image};
 

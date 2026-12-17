@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Least-squares regular polygon fit from owned ordered boundary coordinates.
 
 pub(crate) fn fit(points: &[f32], radius: f64) -> Result<Vec<[f64; 3]>, &'static str> {

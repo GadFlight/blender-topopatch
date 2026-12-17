@@ -1,10 +1,10 @@
+# SPDX-License-Identifier: CC0-1.0
 """Donor faces and surface samples for Blender's custom-data interpolation adapter."""
 from dataclasses import dataclass
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
-from mathutils.kdtree import KDTree
-from .surface_nearest import nearest_point
+from .surface_nearest import SampleIndex, nearest_point, polygon_tree
 from .analysis_engine import current_engine, using_native
 from .batch_arrays import Floats, Integers, integer_list
 
@@ -30,17 +30,9 @@ def nearest(donors: Floats, points: Floats) -> Integers:
     engine = current_engine() if using_native() else None
     if engine is not None:
         return np.asarray(engine.nearest_rows(donors,points),dtype=np.int32)
-    tree = KDTree(len(donors))
-    for i in range(len(donors)):
-        tree.insert((donors.item(i,0),donors.item(i,1),donors.item(i,2)),i)
-    tree.balance()
-    rows: list[int] = []
-    for p in points:
-        _,index,_ = tree.find((p.item(0),p.item(1),p.item(2)))
-        if index is None:
-            raise ValueError('Attribute transfer requires at least one donor face')
-        rows.append(index)
-    return np.asarray(rows,dtype=np.int32)
+    index = SampleIndex([Vector((row.item(0), row.item(1), row.item(2))) for row in donors])
+    rows = [index.closest(Vector((p.item(0), p.item(1), p.item(2))))[0] for p in points]
+    return np.asarray(rows, dtype=np.int32)
 
 
 def surface_samples(source: Floats, offsets: Integers, corners: Integers, queries: Floats,
@@ -52,7 +44,7 @@ def surface_samples(source: Floats, offsets: Integers, corners: Integers, querie
     faces = list(range(len(offsets)-1)) if selected is None else selected
     rows = [integer_list(corners[offsets.item(f):offsets.item(f+1)]) for f in faces]
     coordinates = source.tolist()
-    tree = BVHTree.FromPolygons(coordinates,rows)
+    tree, source_rows = polygon_tree(coordinates, rows)
     face_rows = dict(zip(faces,rows,strict=True))
     individual: dict[int,BVHTree] = {}
     owners: list[int] = []
@@ -64,15 +56,15 @@ def surface_samples(source: Floats, offsets: Integers, corners: Integers, querie
         point,_,face,distance = nearest_point(tree,origin)
         if point is None or face is None or distance is None:
             raise ValueError('Attribute transfer requires at least one donor face')
-        owner = faces[face]
+        owner = faces[source_rows[face]]
         chosen = preferred.item(i)
         tolerance = epsilon*max(map(abs,target))
         if chosen!=owner:
             cached = individual.get(chosen)
             if cached is None:
                 polygon = face_rows[chosen]
-                cached = BVHTree.FromPolygons([coordinates[v] for v in polygon],
-                                              [tuple(range(len(polygon)))])
+                cached, _ = polygon_tree([coordinates[v] for v in polygon],
+                                         [range(len(polygon))])
                 individual[chosen] = cached
             hit,_,_,gap = cached.find_nearest(origin)
             if hit is not None and gap is not None and gap<=distance+tolerance:

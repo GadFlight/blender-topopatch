@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Nonblocking process locks keep capture clearing separate from active writers."""
 from collections.abc import Generator
 from contextlib import contextmanager

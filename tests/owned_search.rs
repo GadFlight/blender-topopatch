@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Controlled stopping of retained family work, without wall-clock timing races.
 use crate::{errors::Error, search_boundary::SearchBoundary};
 use pyo3::prelude::*;

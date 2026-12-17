@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Completed quality over retained source geometry, including local band and hole domains.
 use super::{Problem, RegionContext, bands, selection};
 use crate::{

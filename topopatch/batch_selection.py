@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned selection graphs and ordered path guides computed without Blender mesh handles."""
 from dataclasses import dataclass
 from itertools import combinations

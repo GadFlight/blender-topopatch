@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Redistribute complete face strips by physical area, retaining their shared contours.
 use super::*;
 use rayon::prelude::*;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Divide an uneven annular surface into disks using temporary curves on the source.
 use crate::{
     Point,

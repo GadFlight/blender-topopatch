@@ -1,118 +1,14 @@
-// SPDX-FileCopyrightText: 2023 Blender Authors
-// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
-// SPDX-License-Identifier: GPL-2.0-or-later
-//! BTR tessellation using Blender-compatible projection and alternating ear selection.
-// Algorithm adapted from Blender's polyfill_2d.cc and mesh_tessellate.cc
-// (Blender Authors, GPL-2.0-or-later). Spatial tests use owned rows instead of Blender's KDTree.
-use crate::vector::{cross, dot, sub};
+// SPDX-License-Identifier: CC0-1.0
+
+use std::collections::BTreeSet;
+
 use crate::{Point, errors::Error};
 
-fn project(points: &[Point]) -> Vec<[f32; 2]> {
-    let mut normal = [0.0; 3];
-    let mut previous = points[points.len() - 1];
-    for &point in points {
-        for (axis, value) in normal.iter_mut().enumerate() {
-            let i = (axis + 1) % 3;
-            let j = (axis + 2) % 3;
-            *value += (previous[i] - point[i]) * (previous[j] + point[j]);
-        }
-        previous = point;
-    }
-    let length = dot(normal, normal);
-    normal = if length > 1e-35 {
-        normal.map(|v| -v * (1.0 / length.sqrt()))
-    } else {
-        [0.0, 0.0, -1.0]
-    };
-    let f = normal[0] * normal[0] + normal[1] * normal[1];
-    let (u, v) = if f > f32::EPSILON {
-        let d = 1.0 / f.sqrt();
-        let u = [normal[1] * d, -normal[0] * d, 0.0];
-        (
-            u,
-            [
-                -normal[2] * u[1],
-                normal[2] * u[0],
-                normal[0] * u[1] - normal[1] * u[0],
-            ],
-        )
-    } else {
-        (
-            [if normal[2] < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-        )
-    };
-    points.iter().map(|&p| [dot(u, p), dot(v, p)]).collect()
-}
-
-fn sign(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> i8 {
-    let d = [b[0] - c[0], b[1] - c[1]];
-    let e = [a[0] - c[0], a[1] - c[1]];
-    let value = d[0] * e[1] - e[0] * d[1];
-    if value > 0.0 {
-        1
-    } else if value == 0.0 {
-        0
-    } else {
-        -1
-    }
-}
-
-/// Whether an active concave vertex lies inside `tri`. `concave` is the number of active
-/// vertices with a non-positive sign; like Blender's polyfill, stop after visiting them all.
-fn blocked(
-    points: &[[f32; 2]],
-    signs: &[i8],
-    active: &[bool],
-    concave: usize,
-    tri: [usize; 3],
-    check: &dyn Fn() -> Result<(), Error>,
-) -> Result<bool, Error> {
-    let edges: [[f32; 2]; 3] = std::array::from_fn(|i| {
-        let a = points[tri[i]];
-        let b = points[tri[(i + 1) % 3]];
-        [b[0] - a[0], b[1] - a[1]]
-    });
-    let constants: [f32; 3] = std::array::from_fn(|i| {
-        let p = points[tri[i]];
-        edges[i][0] * p[1] - p[0] * edges[i][1]
-    });
-    let bounds: [[f32; 2]; 2] = std::array::from_fn(|axis| {
-        [
-            tri.iter()
-                .map(|&i| points[i][axis])
-                .fold(f32::INFINITY, f32::min),
-            tri.iter()
-                .map(|&i| points[i][axis])
-                .fold(f32::NEG_INFINITY, f32::max),
-        ]
-    });
-    let mut considered = 0;
-    for (i, p) in points.iter().enumerate() {
-        if i % 256 == 0 {
-            check()?;
-        }
-        if !active[i] || signs[i] == 1 {
-            continue;
-        }
-        if considered == concave {
-            break;
-        }
-        considered += 1;
-        if !tri.contains(&i)
-            && (0..2).all(|axis| p[axis] >= bounds[axis][0] && p[axis] <= bounds[axis][1])
-            && [1, 2, 0]
-                .into_iter()
-                .all(|j| edges[j][1] * p[0] - edges[j][0] * p[1] + constants[j] >= 0.)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 pub(crate) fn polygon(points: &[Point]) -> Vec<[usize; 3]> {
-    polygon_checked(points, &|| Ok(())).expect("unlimited tessellation cannot expire")
+    match polygon_checked(points, &|| Ok(())) {
+        Ok(triangles) => triangles,
+        Err(_) => unreachable!("unchecked triangulation uses an infallible callback"),
+    }
 }
 
 pub(crate) fn polygon_checked(
@@ -121,116 +17,187 @@ pub(crate) fn polygon_checked(
 ) -> Result<Vec<[usize; 3]>, Error> {
     check()?;
     match points.len() {
-        3 => return Ok(vec![[0, 1, 2]]),
-        4 => {
-            let [a, b, c, d] = [points[0], points[1], points[2], points[3]];
-            return Ok(
-                if dot(cross(sub(b, a), sub(c, a)), cross(sub(d, a), sub(c, a))) > 0.0 {
-                    vec![[0, 1, 3], [1, 2, 3]]
-                } else {
-                    vec![[0, 1, 2], [0, 2, 3]]
-                },
-            );
-        }
-        _ => {}
+        0..=2 => Ok(Vec::new()),
+        3 => Ok(vec![[0, 1, 2]]),
+        4 => Ok(crate::face_checks::quad_triangles(points).to_vec()),
+        _ => clip(points, check),
     }
-    polyfill_checked(points, check)
 }
 
-/// BVHTree.FromPolygons uses general polygon filling even for quads, preserving cyclic
-/// triangle order as well as the diagonal. Mesh tessellation keeps its fast quad path above.
 pub(crate) fn polyfill_checked(
     points: &[Point],
     check: &dyn Fn() -> Result<(), Error>,
 ) -> Result<Vec<[usize; 3]>, Error> {
+    if points.len() != 4 {
+        return polygon_checked(points, check);
+    }
     check()?;
-    if points.len() == 3 {
-        return Ok(vec![[0, 1, 2]]);
+    let (axis, winding) = projection(points, check)?;
+    let [a, b, c, d] = std::array::from_fn(|index| projected(points[index], axis));
+    if winding * orient(a, b, d) > 0.0 && winding * orient(b, c, d) > 0.0 {
+        Ok(vec![[0, 1, 3], [1, 2, 3]])
+    } else {
+        Ok(vec![[0, 1, 2], [0, 2, 3]])
     }
-    let points = project(points);
+}
+
+type Point2 = [f64; 2];
+
+fn projection(
+    points: &[Point],
+    check: &dyn Fn() -> Result<(), Error>,
+) -> Result<(usize, f64), Error> {
+    let origin = points[0].map(f64::from);
+    let relative = |point: Point| -> [f64; 3] {
+        std::array::from_fn(|axis| f64::from(point[axis]) - origin[axis])
+    };
+    let [mut ux, mut uy, mut uz] = relative(points[1]);
+    let mut normal = [0.0_f64; 3];
+    for (visit, &point) in points[2..].iter().enumerate() {
+        if visit % 32 == 31 {
+            check()?;
+        }
+        let [vx, vy, vz] = relative(point);
+        normal[0] += uy * vz - uz * vy;
+        normal[1] += uz * vx - ux * vz;
+        normal[2] += ux * vy - uy * vx;
+        [ux, uy, uz] = [vx, vy, vz];
+    }
+    let mut axis = 0;
+    for candidate in 1..3 {
+        if normal[candidate].abs() > normal[axis].abs() {
+            axis = candidate;
+        }
+    }
+    let winding = if normal[axis] < 0.0 { -1.0 } else { 1.0 };
+    Ok((axis, winding))
+}
+
+fn projected(point: Point, axis: usize) -> Point2 {
+    [
+        f64::from(point[(axis + 1) % 3]),
+        f64::from(point[(axis + 2) % 3]),
+    ]
+}
+
+fn orient(a: Point2, b: Point2, c: Point2) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+struct Links {
+    previous: usize,
+    next: usize,
+}
+
+fn turn(points: &[Point2], links: &[Links], index: usize) -> f64 {
+    orient(
+        points[links[index].previous],
+        points[index],
+        points[links[index].next],
+    )
+}
+
+fn ear(
+    points: &[Point2],
+    corners: [usize; 3],
+    reflex: &BTreeSet<usize>,
+    winding: f64,
+    check: &dyn Fn() -> Result<(), Error>,
+) -> Result<bool, Error> {
+    let [a, b, c] = corners.map(|index| points[index]);
+    if winding * orient(a, b, c) <= 0.0 {
+        return Ok(false);
+    }
+    if reflex.is_empty() {
+        return Ok(true);
+    }
+    let min_x = a[0].min(b[0]).min(c[0]);
+    let max_x = a[0].max(b[0]).max(c[0]);
+    let min_y = a[1].min(b[1]).min(c[1]);
+    let max_y = a[1].max(b[1]).max(c[1]);
+    // An ear of a simple polygon can be blocked by a reflex or collinear vertex.
+    for (visit, &index) in reflex.iter().enumerate() {
+        if visit % 32 == 31 {
+            check()?;
+        }
+        let point = points[index];
+        if corners.contains(&index)
+            || point[0] < min_x
+            || point[0] > max_x
+            || point[1] < min_y
+            || point[1] > max_y
+        {
+            continue;
+        }
+        if winding * orient(a, b, point) >= 0.0
+            && winding * orient(b, c, point) >= 0.0
+            && winding * orient(c, a, point) >= 0.0
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn clip(points: &[Point], check: &dyn Fn() -> Result<(), Error>) -> Result<Vec<[usize; 3]>, Error> {
     let count = points.len();
-    let mut next: Vec<_> = (0..count).map(|i| (i + 1) % count).collect();
-    let mut prev: Vec<_> = (0..count).map(|i| (i + count - 1) % count).collect();
-    let mut signs: Vec<_> = (0..count)
-        .map(|i| sign(points[prev[i]], points[i], points[next[i]]))
-        .collect();
-    let mut concave = signs.iter().filter(|&&s| s != 1).count();
-    let mut active = vec![true; count];
-    let mut head = 0;
-    let mut start = 0;
-    let mut reverse = false;
-    let mut result = Vec::with_capacity(count - 2);
-    for remaining in (4..=count).rev() {
-        check()?;
-        let mut ear = None;
-        for accept in [1, 0] {
-            let mut i = start;
-            for step in 0..remaining {
-                if step % 256 == 0 {
-                    check()?;
-                }
-                if concave == 0
-                    || (signs[i] == accept
-                        && !blocked(
-                            &points,
-                            &signs,
-                            &active,
-                            concave,
-                            [i, next[i], prev[i]],
-                            check,
-                        )?)
-                {
-                    ear = Some(i);
-                    break;
-                }
-                i = if reverse { prev[i] } else { next[i] };
-            }
-            if ear.is_some() {
-                break;
-            }
+    let (axis, winding) = projection(points, check)?;
+    let mut vertices = Vec::with_capacity(count);
+    let mut links = Vec::with_capacity(count);
+    for (index, &point) in points.iter().enumerate() {
+        if index % 32 == 31 {
+            check()?;
         }
-        let ear = if let Some(ear) = ear {
-            ear
-        } else {
-            let mut i = start;
-            let mut chosen = start;
-            for step in 0..remaining {
-                if step % 256 == 0 {
-                    check()?;
-                }
-                if signs[i] != -1 {
-                    chosen = i;
-                    break;
-                }
-                i = next[i];
-            }
-            chosen
-        };
-        let (a, b) = (prev[ear], next[ear]);
-        result.push([a, ear, b]);
-        active[ear] = false;
-        if signs[ear] != 1 {
-            concave -= 1;
+        vertices.push(projected(point, axis));
+        links.push(Links {
+            previous: (index + count - 1) % count,
+            next: (index + 1) % count,
+        });
+    }
+    let mut reflex = BTreeSet::new();
+    for index in 0..count {
+        if index % 32 == 31 {
+            check()?;
         }
-        next[a] = b;
-        prev[b] = a;
-        if head == ear {
-            head = b;
-        }
-        for i in [a, b] {
-            if signs[i] != 1 {
-                signs[i] = sign(points[prev[i]], points[i], points[next[i]]);
-                if signs[i] == 1 {
-                    concave -= 1;
-                }
-            }
-        }
-        start = if reverse { prev[a] } else { next[b] };
-        if signs[start] != 1 {
-            start = if reverse { prev[start] } else { next[start] };
-            reverse = !reverse;
+        if winding * turn(&vertices, &links, index) <= 0.0 {
+            reflex.insert(index);
         }
     }
-    result.push([head, next[head], next[next[head]]]);
-    Ok(result)
+
+    let mut triangles = Vec::with_capacity(count - 2);
+    let mut remaining = count;
+    let mut cursor = 1;
+    let mut rejected = 0;
+    while remaining > 3 && rejected < remaining {
+        check()?;
+        let previous = links[cursor].previous;
+        let next = links[cursor].next;
+        let corners = [previous, cursor, next];
+        if ear(&vertices, corners, &reflex, winding, check)? {
+            triangles.push(corners);
+            links[previous].next = next;
+            links[next].previous = previous;
+            for index in [previous, next] {
+                if winding * turn(&vertices, &links, index) <= 0.0 {
+                    reflex.insert(index);
+                } else {
+                    reflex.remove(&index);
+                }
+            }
+            remaining -= 1;
+            rejected = 0;
+        } else {
+            rejected += 1;
+        }
+        cursor = next;
+    }
+    // If clipping stalls, retain the remaining boundary for downstream face checks.
+    let mut second = links[cursor].next;
+    for _ in 0..remaining - 2 {
+        check()?;
+        let third = links[second].next;
+        triangles.push([cursor, second, third]);
+        second = third;
+    }
+    Ok(triangles)
 }

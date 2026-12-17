@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 #[test]
 fn eligibility_shares_coordinates_but_not_visibility_changes() {

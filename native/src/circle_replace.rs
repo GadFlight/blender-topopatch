@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Retain replacement Circle from source checks and guide acquisition through final composition.
 use crate::{
     Point,

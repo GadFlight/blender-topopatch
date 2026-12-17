@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Compose an ordinary disk replacement and its surroundings before native publication."""
 from . import candidate_audit
 from collections import deque
@@ -11,9 +12,8 @@ import numpy as np
 import bpy
 from math import isfinite, sqrt
 from mathutils import Vector
-from mathutils.bvhtree import BVHTree
 from bmesh.types import BMesh
-from .surface_nearest import nearest_point
+from .surface_nearest import nearest_point, polygon_tree
 from .geometry_core import remaining_seconds
 from .batch_arrays import integer_list
 from .batch_data import MeshData, Preparation, CoordinatePlan
@@ -637,8 +637,8 @@ def fit_material_coverage(data: MeshData, record: Region, masks: tuple[int,...],
     marked: set[int] = set()
     pinned = [i for i,face in enumerate(layout.faces) if len(face)==4 and fixed.issuperset(face)]
     if inset_fixed and pinned:
-        tree = BVHTree.FromPolygons(layout.points,layout.faces)
-        fixed_tree = BVHTree.FromPolygons(layout.points,[layout.faces[i] for i in pinned])
+        tree, _ = polygon_tree(layout.points,layout.faces)
+        fixed_tree, fixed_rows = polygon_tree(layout.points,[layout.faces[i] for i in pinned])
         limit = batch_surface_rows.surface_tolerance.get()*sqrt(source.area/len(layout.faces))
         for index,sample in enumerate(source.samples):
             if index%64==0:
@@ -647,7 +647,7 @@ def fit_material_coverage(data: MeshData, record: Region, masks: tuple[int,...],
             if gap is not None and gap>limit:
                 _,_,face,fixed_gap = nearest_point(fixed_tree,sample)
                 if face is not None and fixed_gap is not None and fixed_gap<=gap+.125*limit:
-                    marked.add(pinned[face])
+                    marked.add(pinned[fixed_rows[face]])
     if marked and masks:
         maps = reflection_maps(layout,masks,MIRROR_DISTANCE,deadline)
         if maps is None:

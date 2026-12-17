@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! One append-only arena per operator. IDs are local to that arena. A parent is
 //! the actual retained decision, never a guess based on equal vertex positions.
 use crate::candidate_archive::CandidateArchive;

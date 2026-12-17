@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Native donor-layer preservation and attribute interpolation for replacement patches."""
 import bmesh
 import bpy

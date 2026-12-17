@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 #[test]
 fn intrinsic_winding_and_rigid_rotation_are_not_restrictions() {
     let square = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];

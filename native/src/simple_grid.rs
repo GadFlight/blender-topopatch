@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Simple Fill's first valid uniform relaxation, preserving its twelve fixed backtracking steps.
 use crate::vector::{mathutils_length as length, sub};
 use crate::{Point, adaptive::Input, budget::Budget, errors::Error};

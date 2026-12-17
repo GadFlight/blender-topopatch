@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Budgeted mixed placement probes and complete candidate selection without Python geometry.
 use crate::{
     Point,

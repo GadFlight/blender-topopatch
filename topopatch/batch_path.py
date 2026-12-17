@@ -1,10 +1,11 @@
+# SPDX-License-Identifier: CC0-1.0
 """Curve-following existing-edge routes over owned arrays, retaining one completed result."""
 from dataclasses import dataclass, field, replace
 from heapq import heappop, heappush
 from math import inf
 import numpy as np
 from mathutils import Vector
-from mathutils.kdtree import KDTree
+from .surface_nearest import SampleIndex
 from .batch_data import Flags, FloatVector, Incidence, MeshData, integer_list
 from .geometry import PatchProblem, check_deadline
 
@@ -175,15 +176,11 @@ def edge_route(context: Context, guide: list[int], curve: list[Vector],
     ends = {guide[0], guide[-1]}
     allowed = {v for v in corridor if v in ends or not (
         context.hidden.item(v) or context.junctions.item(v))}
-    tree = KDTree(len(curve))
-    for i, point in enumerate(curve):
-        tree.insert(point, i)
-    tree.balance()
+    tree = SampleIndex(curve)
     gap: dict[int, float] = {}
     station: dict[int, float] = {}
     for vertex in allowed:
-        _, index, distance = tree.find(context.point(vertex))
-        assert index is not None and distance is not None
+        index, distance = tree.closest(context.point(vertex))
         gap[vertex] = distance
         station[vertex] = index / (len(curve) - 1)
     # One mesh edge advances about 1/len(guide) along the curve. A larger jump is a

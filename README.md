@@ -1,8 +1,12 @@
 # Topopatch
 
+**GadFlight dedicates all of its Topopatch source code and documentation to the public domain under [CC0 1.0](licenses/CC0-1.0.txt).** Use any part of it for any purpose, including commercial projects. No attribution required.
+
+[**Download the CC0 source**](https://github.com/GadFlight/blender-topopatch/releases/download/v0.2.1/topopatch-source.zip) · [Get the Blender add-on](https://github.com/GadFlight/blender-topopatch/releases/latest)
+
 **Good mesh, troublesome patch?** Pick the part of your Blender model that needs work. Give it fresh edge flow, fit a precise circle, or smooth a stubborn kink while the rest of the model stays in place. All in Mesh Edit Mode, with the surrounding wireframe right there to judge the result.
 
-[Download Topopatch](https://github.com/GadFlight/blender-topopatch/releases/latest) · [Install](#install) · [Try it in a minute](#try-it-in-a-minute) · [Choose your topology](#choose-your-topology)
+[Install](#install) · [Try it in a minute](#try-it-in-a-minute) · [Choose your topology](#choose-your-topology) · [Source and license](#source-and-license)
 
 ## Keep the border. Rethink what’s inside.
 
@@ -91,4 +95,6 @@ To build the add-on from the repository root with Python 3.13 or newer, run `pyt
 
 AI coding tools wrote most of Topopatch under active human direction. [How the project uses AI and tests the results](AI_USE.md).
 
-Topopatch is distributed under the [GNU GPL version 3 or later](LICENSE). The release also includes standalone CC0 geometry downloads for Rust and Python. See [using and redistributing Topopatch](LICENSE_README.md) and the [component notices](licenses/NOTICE.md).
+`topopatch-source.zip` contains the full project without third-party libraries. Copy just the files you need. The standalone Rust and Python geometry downloads are smaller subsets.
+
+Building the native helper uses Cargo's normal dependency cache. Blender supplies the Python APIs and NumPy. The combined Blender add-on is distributed under the [GNU GPL version 3 or later](LICENSE). Third-party components retain their own terms. See [reuse and redistribution](LICENSE_README.md) and [component notices](licenses/NOTICE.md).

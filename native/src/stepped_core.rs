@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Quad collars around a rectangular core with small steps at its corners.
 use super::*;
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Keep a selected disk's boundary identity, surface centroid and actual face area."""
 from dataclasses import dataclass
 from typing import override

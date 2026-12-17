@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Connected 3D sections of the measured surface, for Python Code Only.
 
 Mirrors native/src/meridian_rows.rs: `Profile` and `profile` trace one planar section of

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Reconstruct and position a cropped lattice from outside fan evidence.
 use crate::vector::{add, dot, sub};
 use crate::{Point, adaptive::Input, budget::Budget, errors::Error};

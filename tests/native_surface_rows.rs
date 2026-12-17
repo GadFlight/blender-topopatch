@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 
 /// Measures of equal fills that differ by float noise keep the generator order

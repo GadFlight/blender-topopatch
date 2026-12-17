@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Guided compound rotations retain raw fitting precision, projected ranks and the incumbent.
 use super::{Point64, Quad, RotationSource};
 use crate::{

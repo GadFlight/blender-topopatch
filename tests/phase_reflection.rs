@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Implicit boundary proposals preserve the partial-phase contract and blocking checks.
 use crate::orbits::{self, HIDDEN_MOVED, OPEN_RIM_MOVED, Orbits};
 

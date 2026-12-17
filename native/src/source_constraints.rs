@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! A source phase owns immutable correspondence maps and cached complete source orbits.
 use crate::{
     Point,

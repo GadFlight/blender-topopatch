@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Bounded Adaptive layout search and fitting."""
 from bisect import bisect_right
 from collections import deque

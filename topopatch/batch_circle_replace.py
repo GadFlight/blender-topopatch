@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Concentric Circle replacement plans from owned geometry and captured donor attributes."""
 from dataclasses import dataclass, replace
 import numpy as np

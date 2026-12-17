@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 
 /// Two rows of quads across x = -2..2, mirrored in x. The vertices on x = ±1 are pulled

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Stations on a 3D surface, located by following level curves across its triangles.
 //!
 //! Two fields are solved on the simplified copy of the selected triangles: one rises

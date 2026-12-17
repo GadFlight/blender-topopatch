@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned reflection projection for iterative planning, including canonical replacement policy."""
 from collections.abc import Callable
 from dataclasses import dataclass, replace

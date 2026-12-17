@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Retain completed physical candidates through source-surface relaxation.
 use crate::{budget::Budget, errors::Error, work_queue::Expanded};
 use std::collections::BTreeSet;

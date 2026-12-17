@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Reciprocal loose spatial matching and connected duplicate disambiguation on owned input.
 use crate::budget::{Budget, valid_seconds};
 use crate::vector::distance;

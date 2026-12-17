@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Existing-edge Polygon routes over owned topology; no Blender element handles."""
 from collections.abc import Callable
 from dataclasses import dataclass, field

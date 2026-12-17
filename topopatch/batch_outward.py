@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Coordinate-only outward relaxation over owned topology and reflection indices."""
 from dataclasses import dataclass
 from typing import final

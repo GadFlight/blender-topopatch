@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 
 /// An annulus of `n` segments and three rows between radii 1 and 4, raised in a step.

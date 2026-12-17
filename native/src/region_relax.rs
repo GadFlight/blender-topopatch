@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Fixed-rim region relaxation owns symmetry preparation and all intermediate coordinates.
 use crate::{
     Point,

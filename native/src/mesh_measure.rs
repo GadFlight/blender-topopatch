@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Source-bound displayed area, tessellation and float32-weighted surface centroid.
 use crate::{
     budget::Budget,

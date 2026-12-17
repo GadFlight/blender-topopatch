@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Full-resolution partition descriptors, preview admission and deferred fits remain in Rust.
 use crate::{
     adaptive::PreviewContext,

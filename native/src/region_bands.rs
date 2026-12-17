@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Source annuli, explicit two-border bands and vertex fans.
 use super::{Problem, RegionContext, boundary, selection};
 use crate::budget::Budget;

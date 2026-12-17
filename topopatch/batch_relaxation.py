@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Shared surrounding-layer ownership and damped relaxation over local BTR rows."""
 from collections.abc import Callable
 from dataclasses import dataclass, field

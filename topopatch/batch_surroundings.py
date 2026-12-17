@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned local smoothing sweeps with reflected constraints and final reference validation."""
 from collections.abc import Callable
 from dataclasses import dataclass, field

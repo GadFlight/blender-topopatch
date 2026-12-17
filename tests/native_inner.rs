@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Local contraction must retain exterior-face and wire attachment semantics.
 use super::*;
 

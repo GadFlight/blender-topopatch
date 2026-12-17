@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! A private counter instance isolates allocator assertions from parallel Rust tests.
 use super::tracking::Tracking;
 use std::alloc::{GlobalAlloc, Layout};

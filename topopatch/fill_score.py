@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Physical fill comparison shared by the generators. See native/src/fill_score.rs."""
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Circularize the selected boundary about its surface centroid, conserving mesh area."""
 from typing import ClassVar, final, override
 from bpy.types import Context

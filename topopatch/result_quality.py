@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Compare completed results independently of the heuristic ordering used to explore states."""
 from dataclasses import dataclass, replace
 from math import isfinite

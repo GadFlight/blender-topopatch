@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """One intrinsic polygon policy for local relaxation limits and final publication."""
 from math import fsum
 from mathutils import Vector

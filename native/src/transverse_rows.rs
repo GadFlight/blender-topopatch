@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Transfer independently spaced transverse rows through contours on the measured surface.
 use super::*;
 use std::collections::BTreeMap;

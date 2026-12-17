@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned grid and concentric connectivity; Blender adapters install completed layouts."""
 from collections.abc import Callable
 from mathutils import Vector

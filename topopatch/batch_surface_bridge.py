@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Connect two fixed contours with quads through a jointly fitted intermediate row."""
 from math import inf
 from collections.abc import Iterator

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Experimental fixed-boundary shape descent for evaluating quad search proposals."""
 from collections.abc import Callable
 from math import sqrt

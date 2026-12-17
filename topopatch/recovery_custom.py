@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Lossless owned string and skin layers captured/applied only at native boundaries."""
 from __future__ import annotations
 from collections.abc import Callable, Iterator, Sequence

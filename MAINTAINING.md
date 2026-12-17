@@ -6,6 +6,13 @@
 
 ## Build and verify
 
+The complete GadFlight source and documentation are available under CC0 1.0.
+Use `topopatch-source.zip` or the matching Git tag. Only the native build
+needs Cargo. It reuses cached packages and fetches missing crates according
+to `native/Cargo.lock`. Dependency licenses remain in force. The Cargo
+package license describes the project's source. The Python wheel metadata
+describes the combined native distribution.
+
 Use Python 3.13 or newer and Rust with Cargo. The engine tests embed CPython, so the development libraries and interpreter must be available to PyO3. Cargo resolves dependencies using the committed lockfile. From the repository root run
 
 ```console
@@ -61,22 +68,21 @@ Review the changed operator and follow its imports through both backends. Copy t
 
 Reduce reported mesh problems to a procedural example with a named invariant. A few vertices, an edge loop or two rings are often enough. Preserve face order when winding matters. Use the actual production geometry routine for the assertion. Keep generated meshes, scenes, captures, logs and source snapshots outside version control. Update the examples guide when a new shape becomes reusable.
 
-Before each publication, review candidate filenames and contents, clean-build from the candidate tree, run the checks above, and inspect every archive member. Check Git author, committer and tagger identities and scan the entire outgoing history and artifacts against the maintainer's private identity and path list. Keep that list outside this repository. Retain the GPL-2.0-or-later notices on both tessellation implementations and the native point index and the CC0 attribution in mesh_utils.py. Release the combined add-on under GPL-3.0-or-later. Existing component notices ship with the ZIP.
+Before each publication, review candidate filenames and contents, clean-build from the candidate tree, run the checks above, and inspect every archive member. Check Git author, committer and tagger identities and scan the entire outgoing history and artifacts against the maintainer's private identity and path list. Keep that list outside this repository. Preserve historical credits in licenses/NOTICE.md and CC0 credits in the source. Review changed files and any new third-party inputs before redistribution. Release the combined add-on under GPL-3.0-or-later. Existing component notices ship with the ZIP.
 
 ## Corresponding source for a binary release
 
-From the reviewed repository root, fetch dependencies with `cargo fetch --locked --manifest-path native/Cargo.toml`, then run `python -B -m tools.package_source`. The source ZIP includes the reviewed project files, build scripts, and versioned dependency sources for every registry entry in Cargo.lock. Stage all release files first. The source packager reads Git's file list; the extracted source can build the add-on without Git.
+Stage the reviewed project files and run `python -B -m tools.package_source` to create the project and standalone source downloads. Packaging needs Git and Python. The extracted archive needs no Git checkout. It includes the manifests and lockfile. Run `cargo fetch --locked --manifest-path native/Cargo.toml` from the extracted root to obtain the exact dependency sources from crates.io without compiling.
 
 To rebuild the Windows distribution from this ZIP, extract it to a fresh directory. From that directory run the following in PowerShell with Rust 1.98.0 (Windows MSVC x64), the MSVC C++ toolchain and Windows SDK, Python 3.13+ and maturin installed:
 
 ```powershell
-$env:CARGO_NET_OFFLINE = 'true'
 ./native/build.ps1 -Distribution
 python -B tools/package_addon.py --engine native/target/dist/_analysis.dll --output dist/topopatch-windows-x64.zip
 ```
 
-The Rust toolchain supplies the standard library. Its upstream source is identified by `rustc -Vv` (this build uses commit `88d9e12ae178fab0fb5cc050a94da85685d449ea`). Regenerate both native notice files with the exact build toolchain when upgrading. Review nested third-party source headers as well as the generated notices. Provide the source ZIP alongside both installable downloads on the same release and identify the matching tag and SHA-256 checksums. Retain source access while offering the binaries.
+The Rust toolchain supplies the standard library. Its upstream source is identified by `rustc -Vv` ([this build’s standard library source](https://github.com/rust-lang/rust/tree/88d9e12ae178fab0fb5cc050a94da85685d449ea/library)). Regenerate both native notice files with the exact build toolchain when upgrading. Review nested third-party source headers as well as the generated notices. Provide the source ZIP alongside both installable downloads on the same release and identify the matching tag and SHA-256 checksums. Put the locked dependency retrieval command next to the binary download. Verify continued access to the exact sources and provide an alternative location if needed.
 
 ## Contributing geometry
 
-The standalone native/geometry crate accepts original contributions under CC0 1.0. Please confirm in your contribution that you own the necessary rights and agree to CC0, and identify any upstream material. For the combined engine, document upstream sources and their terms before inclusion. Run the standalone example with `cargo test --manifest-path native/geometry/Cargo.toml`. The native engine links this same source through Cargo.
+Please submit original contributions across the project under CC0 1.0. Please confirm in your contribution that you own the necessary rights and agree to CC0, and identify any upstream material. For the combined engine, document upstream sources and their terms before inclusion. Run the standalone example with `cargo test --manifest-path native/geometry/Cargo.toml`. The native engine links this same source through Cargo.

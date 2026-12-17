@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Grow regular quad patches from the remaining face counts at a 3D rim."""
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass

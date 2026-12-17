@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Density-guided changes to shared closed material contours and their quad rows.
 
 Python Code Only's copy of the Rust helper's `material_contours.rs`. Both must publish the same

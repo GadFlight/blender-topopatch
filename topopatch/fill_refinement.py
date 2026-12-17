@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Operation-wide window for optional comparisons after a fill has a usable candidate."""
 from collections.abc import Generator
 from contextlib import contextmanager

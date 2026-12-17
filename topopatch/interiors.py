@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Private replacement plans for grid, concentric and concentric/grid interiors."""
 from typing import Literal, final
 import bpy

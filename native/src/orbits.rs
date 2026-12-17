@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Symmetric projection over registered reflection orbits. `symmetry.Symmetry.project`
 //! remains the Python reference; the orbit decoding and its errors stay in Python.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! The gzip-compressed JSON written as `candidates.json.gz` (`candidate_audit.py` reads it).
 //! Encoding a large search takes seconds, so it runs on its own thread after the operation
 //! has published; only a reader waits for it.

@@ -1,5 +1,6 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned protected-band candidates; native geometry is created only after a trial succeeds."""
-from .surface_nearest import nearest_point
+from .surface_nearest import nearest_point, polygon_tree
 from .patch_intersections import triangles_clear
 from .geometry_core import triangles_forward
 from collections import Counter
@@ -206,7 +207,7 @@ class Band:
                                 .length_squared for i in range(count)))
                 candidates.append((distance, candidate))
         candidates.sort(key=lambda item: item[0])
-        tree = BVHTree.FromPolygons(self.source.points, self.source.faces) if self.source.faces else None
+        tree = polygon_tree(self.source.points, self.source.faces)[0] if self.source.faces else None
         seen: set[tuple[tuple[int,...],tuple[int,...]]] = set()
         ranked=candidates[:8 if len(first)!=len(second) else 1]
         phases=range(4 if len(first)!=len(second) else 2 if tree else 1)
@@ -383,7 +384,7 @@ class Band:
                 for a,b in zip(f,f[1:]+f[:1]):
                     neighbors[a].add(b)
                     neighbors[b].add(a)
-            tree = BVHTree.FromPolygons(self.source.points,self.source.faces) if self.source.faces else None
+            tree = polygon_tree(self.source.points,self.source.faces)[0] if self.source.faces else None
             for _ in range(30):
                 geometry.check_deadline(deadline,'spacing the mirrored strip')
                 old = points.copy()
@@ -532,7 +533,7 @@ class Relax:
             targets.update(context.solve_positions(list(self.movable), fixed, tolerance, deadline))
         reach = (max((p-points[i]).length for i, p in targets.items())
                  +self.scale*.05)
-        tree = BVHTree.FromPolygons(self.layout.points, self.layout.faces)
+        tree, _ = polygon_tree(self.layout.points, self.layout.faces)
         normals = [polygon_normal([points[i] for i in face]) for face in self.layout.faces]
         areas = [trials.area([points[i] for i in face]) for face in self.layout.faces]
         status.spatial_relax = True

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Path refusals use a spatial sweep, retaining linear behavior for long straight guides.
 use crate::vector::add;
 use crate::{

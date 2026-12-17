@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Bounded enclosure races and selected source regions over one retained context.
 use super::{Problem, RegionContext, boundary};
 use crate::{

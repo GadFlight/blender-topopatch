@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Retained surrounding sweeps, per-row backtracking and original-phase validation.
 use crate::{
     Point,

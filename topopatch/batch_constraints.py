@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned symmetry constraints for fixed targets and iterative source-geometry repair."""
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace

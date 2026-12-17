@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Intrinsic face checks shared by deformation limiting and final publication.
 use crate::vector::{cross, dot};
 use crate::{Point, errors::Error};
@@ -108,13 +109,14 @@ pub(crate) fn valid_indexed(points: &[Point], face: &[usize]) -> bool {
     }
 }
 
-fn quad_triangles(points: &[Point]) -> [[usize; 3]; 2] {
-    let [a, b, c, d] = [points[0], points[1], points[2], points[3]];
-    if crate::vector::dot(
-        crate::vector::cross(crate::vector::sub(b, a), crate::vector::sub(c, a)),
-        crate::vector::cross(crate::vector::sub(d, a), crate::vector::sub(c, a)),
-    ) > 0.
-    {
+/// Use the other diagonal when the first pair of oriented normals diverges by over 90°.
+pub(crate) fn quad_triangles(points: &[Point]) -> [[usize; 3]; 2] {
+    let [x, y, z] = points[0];
+    let [ab, ac, ad] =
+        [points[1], points[2], points[3]].map(|[px, py, pz]| [px - x, py - y, pz - z]);
+    let [ax, ay, az] = cross(ab, ac);
+    let [bx, by, bz] = cross(ac, ad);
+    if ax * bx + ay * by + az * bz < 0.0 {
         [[0, 1, 3], [1, 2, 3]]
     } else {
         [[0, 1, 2], [0, 2, 3]]

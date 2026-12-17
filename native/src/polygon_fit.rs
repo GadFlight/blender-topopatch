@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Best-fit corner planes and the existing bounded regularity least-squares objective.
 use crate::{
     Point,

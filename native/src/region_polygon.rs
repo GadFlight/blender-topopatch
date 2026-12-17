@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! One Polygon request as Python captured it: the polygon outline its selected corners
 //! route, its shaped sides and exterior repair, then the request's fill on the prepared
 //! phase, guided by the shaped surface. Python Code Only makes the same decisions in

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Owned bulk input and lazy graph incidence; no Blender objects survive upload.
 use crate::errors::Error;
 use pyo3::buffer::{Element, PyBuffer};

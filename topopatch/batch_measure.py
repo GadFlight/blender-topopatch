@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned selected-surface area and centroid, with an explicit n-gon tessellation boundary."""
 from dataclasses import dataclass
 from math import isfinite

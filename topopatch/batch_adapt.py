@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned growing repair regions: diffusion, stretch assessment and polygon repair."""
 from collections.abc import Callable
 from dataclasses import dataclass, field

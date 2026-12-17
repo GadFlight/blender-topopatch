@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Verify the packaged Python tessellation and density routines with CPython and NumPy."""
 from math import isclose, pi, sin
 from pathlib import Path

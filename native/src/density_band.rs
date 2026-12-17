@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use crate::{adaptive::Layout, errors::Error, layout::Spec};
 use std::collections::BTreeSet;
 

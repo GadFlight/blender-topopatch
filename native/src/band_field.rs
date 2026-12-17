@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! The 3D surface field of a protected band between its two fixed borders.
 use crate::{
     Point, budget::Budget, errors::Error, mesh_input::MeshInput, surface_field::SurfaceField,

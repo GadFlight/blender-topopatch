@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! The finishing stage of a fill the operator publishes: Relax Interior on the composed
 //! fill, the Surface Fit Target and concentrated-refinement refusals, the mirror-plane
 //! check and the comparison with the operator's previous result. A fill request runs it

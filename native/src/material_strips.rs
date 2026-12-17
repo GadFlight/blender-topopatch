@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Fit adjacent material strips together with a monotone sequence of row widths.
 use crate::{
     Point64,

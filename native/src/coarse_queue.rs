@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Coarse source rotation, bounded admission and rejected-completion bookkeeping.
 //! Only usable owned candidates and operation summaries cross the Python boundary.
 use crate::adaptive::Input;

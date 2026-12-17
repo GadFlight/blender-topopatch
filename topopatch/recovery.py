@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Reuse completed configurations and preserve usable results during adjustment failures."""
 from . import candidate_audit
 from array import array

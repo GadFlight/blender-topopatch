@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use crate::{band_intersection, budget::Budget};
 use std::collections::BTreeSet;
 

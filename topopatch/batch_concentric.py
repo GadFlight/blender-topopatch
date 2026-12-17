@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """One boundary upload for visibility-center fan and scaled concentric rings."""
 from math import exp, log
 from collections.abc import Callable

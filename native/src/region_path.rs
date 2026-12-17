@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! One Smooth Path request as Python captured it: the selected path (unless Adjust Last
 //! Operation retains it), the Control Points it starts from or is clamped to, and the
 //! fitted, repaired path with its Control Point retries. Python Code Only makes the same

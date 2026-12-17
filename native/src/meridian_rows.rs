@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Whole inset contours sampled along connected sections of the measured 3D surface.
 use super::*;
 use crate::vector::{add, mathutils_normalized, mean, scale};

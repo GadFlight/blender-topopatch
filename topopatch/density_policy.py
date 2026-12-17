@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Source-relative browsing intervals and comparisons at displayed station precision."""
 from collections.abc import Callable, Iterator
 from . import candidate_audit

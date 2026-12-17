@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Sweep tessellated band faces for nonlocal intersections before publication.
 use crate::{
     Point,

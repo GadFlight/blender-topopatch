@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Mixed-precision scaling must retain the float-factor rounding used by geometry callers.
 use super::{python_sum, scale};
 

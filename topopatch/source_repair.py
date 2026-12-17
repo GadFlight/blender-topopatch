@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Smooth a crossed source patch and validate the adjoining mesh before publication."""
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager

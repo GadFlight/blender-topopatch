@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Gradient sweeps over a retained region, with optional retained orbit projection.
 use super::Region;
 use crate::orbits::{self, Failure, Orbits};

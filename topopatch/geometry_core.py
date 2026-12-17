@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Integer-indexed refusals and numerical predicates shared by acquisition and batch planners."""
 from collections.abc import Callable, Generator
 from contextlib import contextmanager

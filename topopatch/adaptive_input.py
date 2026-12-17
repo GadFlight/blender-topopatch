@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """BTR boundary fan facts and virtual local topology for adaptive inference."""
 from dataclasses import dataclass
 from functools import cached_property

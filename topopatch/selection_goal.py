@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Spatial symmetry and representative point rows without native mesh handles."""
 from mathutils import Vector
 from mathutils.kdtree import KDTree

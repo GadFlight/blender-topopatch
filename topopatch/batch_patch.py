@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned patch projection and fixed-border relaxation of an uninstalled geometry phase."""
 from .geometry_core import triangles_forward
 from dataclasses import dataclass

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Advance a strip across an ordered 3D rim. An arc is identified by its first
 //! vertex and remaining edge count. Its closing edge joins the two fronts.
 use super::*;

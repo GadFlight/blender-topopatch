@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned topology subsets and replacement layouts with explicit source-domain provenance."""
 from dataclasses import dataclass
 import numpy as np

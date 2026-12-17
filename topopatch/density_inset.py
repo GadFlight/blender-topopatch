@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Whole-region inset rows around a quad core. The enclosing rim stays fixed."""
 from collections.abc import Iterator
 from dataclasses import dataclass

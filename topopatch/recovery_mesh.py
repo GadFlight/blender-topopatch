@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Compressed recovery arrays with lossless native fallbacks for exceptional layer schemas."""
 from __future__ import annotations
 from array import array

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned numeric buffer types shared by capture and batch planning without Blender imports."""
 import numpy as np
 from typing import TypeIs

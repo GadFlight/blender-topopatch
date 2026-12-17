@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Uniform cell-size and corner-shape metrics on an already projected quad layout.
 use crate::vector::{cross, dot, sub};
 use std::collections::HashMap;

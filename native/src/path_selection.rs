@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Selected guide ordering and routed closed regions over the immutable source graph.
 use super::{Problem, RegionContext, boundary, selection};
 use crate::{

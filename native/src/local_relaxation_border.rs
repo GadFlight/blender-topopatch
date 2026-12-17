@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Completed-patch boundary, source-preferred correspondence and surrounding ownership.
 use super::LocalRelaxation;
 use crate::{

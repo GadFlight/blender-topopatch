@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned Grid and Concentric composition over acquired neighborhood connectivity."""
 from dataclasses import replace
 from collections.abc import Callable

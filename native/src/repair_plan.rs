@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Own an unmirrored growing-repair neighborhood, proposals, checks and gradient repair.
 use super::{Region, repair, suspects, worst_stretch};
 use crate::orbits::Failure;

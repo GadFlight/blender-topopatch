@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 
 /// A nonplanar selected quad and a small vertical retained face above its center.

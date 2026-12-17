@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Reflection partners of a generated disk, derived from its fixed rim and face incidence.
 
 Python Code Only's copy of the Rust helper's `reflection.rs` `extend_map`, `disk_partners`,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 
 /// A curved annulus between a 12-vertex inner rim and a 48-vertex outer rim, with a

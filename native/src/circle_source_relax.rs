@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Relax existing Circle connectivity using retained source adjacency and visibility.
 use crate::{
     Point,

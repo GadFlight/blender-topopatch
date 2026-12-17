@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Completed disk quality from retained topology; unsupported border cases keep the general path.
 use crate::{budget::Budget, errors::Error, mesh_input::MeshInput};
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 #[test]
 fn unchanged_degenerate_face_does_not_cancel_other_moves() {

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Stream reflected candidate batches and retain validated improvements under one deadline."""
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack

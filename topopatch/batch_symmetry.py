@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Whole-graph exact reflection from captured arrays, retaining only integer maps."""
 from collections.abc import Callable
 from math import isfinite

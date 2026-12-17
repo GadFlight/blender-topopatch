@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Array-owned patch boundaries, hole containment and bounded junction expansion."""
 from dataclasses import dataclass
 from collections.abc import Iterable

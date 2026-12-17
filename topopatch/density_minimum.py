@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Quadrangulate a fixed even rim with no interior vertices, when convex cells fit."""
 from collections.abc import Sequence
 from mathutils import Vector

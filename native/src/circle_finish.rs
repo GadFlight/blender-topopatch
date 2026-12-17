@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Retain Circle geometry through surroundings, interior relaxation, source projection and copies.
 use crate::{
     Point,

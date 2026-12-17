@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Retained source regions and outward ownership, without native geometry handles."""
 from dataclasses import dataclass
 from collections import deque

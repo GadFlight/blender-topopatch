@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Concentric rows sampled on 3D spokes with midpoints fitted to the selected surface.
 use super::*;
 

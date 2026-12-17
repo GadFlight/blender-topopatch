@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Projection and mandatory exterior repair of an uninstalled circular replacement."""
 import numpy as np
 from .geometry_core import triangles_forward

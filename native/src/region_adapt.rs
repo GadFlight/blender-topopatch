@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Whole-face odd-rim adaptation. Existing quads are never divided.
 use super::{Problem, RegionContext, boundary};
 use crate::{budget::Budget, errors::Error, source_reflection::SourceReflection};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 
 fn edge_mesh(edges: &[i32], vertices: usize) -> MeshInput {

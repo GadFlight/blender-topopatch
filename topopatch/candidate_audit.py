@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Immutable fill evidence. Mutable operation state owns the append-only list, never a candidate.
 
 `python candidate_audit.py <checkpoint-directory>` verifies and prints an archive outside

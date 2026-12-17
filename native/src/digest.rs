@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! The result cache's input identity: BLAKE3, hashing large buffers on several threads.
 //!
 //! The digest names cache entries within one Blender session; it is not a security

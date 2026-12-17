@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Blender-independent quad transition templates and pure-loop connectivity scoring.
 
 The face-disjoint continuation rule follows Edgy's CC0 loop_search implementation.

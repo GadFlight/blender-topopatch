@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! A material interface is one shared, fixed contour. Fit each side on its own triangles.
 use super::*;
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Minimum-face disk quadrangulation using only the fixed rim vertices.
 /// A three-dimensional vertex or surface normal.
 pub type Point = [f32; 3];

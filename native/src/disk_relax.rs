@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Existing-connectivity relaxation consumes the disk's retained source and goal.
 use super::DiskInput;
 use crate::{Point, budget::Budget, errors::Error, work_queue::Expanded};

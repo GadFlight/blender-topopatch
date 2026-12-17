@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Mesh-local reflection constraints for private Topopatch deformation plans."""
 from contextlib import redirect_stdout
 from io import StringIO

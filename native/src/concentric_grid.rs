@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Concentric outer rings and complete inner-grid selection over one retained graph.
 use crate::{errors::Error, graph_context::GraphContext};
 use pyo3::prelude::*;

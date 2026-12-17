@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Deadline-aware reflection correspondence for owned Adaptive candidate geometry."""
 from collections.abc import Sequence
 from .adaptive_topology import Patch, reflection_maps as reference_maps

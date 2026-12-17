@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Readable repair reports and undoable selection of source geometry that blocks an operation."""
 from . import analysis_engine, candidate_audit
 from .recovery_identity import editable_schema_poll

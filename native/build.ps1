@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 param([string]$Maturin = 'maturin', [switch]$Distribution)
 $ErrorActionPreference = 'Stop'
 $crate = $PSScriptRoot

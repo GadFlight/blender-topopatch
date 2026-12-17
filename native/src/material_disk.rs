@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Fill planning across connected material domains and the independent whole-disk challenger.
 use super::*;
 use crate::material_crossings::Layout;

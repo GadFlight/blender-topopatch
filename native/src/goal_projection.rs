@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! A retained candidate's existing source-surface or Dome projection contract.
 use crate::{
     Point, budget::Budget, dome::DomeProjector, errors::Error, surface_projector::SurfaceProjector,

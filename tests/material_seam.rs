@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use crate::material_layout::material_assemble;
 use pyo3::Python;
 use std::collections::BTreeMap;

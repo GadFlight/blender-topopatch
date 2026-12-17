@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Exact reflection correspondence over owned coordinates and rows, shared by projection.
 //!
 //! A mesh is exactly symmetric under a mask when every point has one unique reflected

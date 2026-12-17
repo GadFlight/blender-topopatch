@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Density source area, projection, ranking and incumbent retention stay native.
 use super::DensityPlan;
 use crate::{Point, budget::Budget, errors::Error, work_queue::Expanded};

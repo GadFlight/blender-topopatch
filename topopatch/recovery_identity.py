@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Canonical exposed BMesh custom-data values for successful-state cache identity."""
 from array import array
 from collections.abc import Callable, Mapping, Sequence

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Build a planning surface with a common resampled contour for both adjacent domains.
 use super::*;
 

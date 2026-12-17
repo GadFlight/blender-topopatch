@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Visibility-center fan, homothetic rings and bounded projection backtracking.
 use crate::budget::{Budget, valid_seconds};
 use crate::errors::Error;

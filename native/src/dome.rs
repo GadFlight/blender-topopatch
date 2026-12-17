@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Parabolic goals with retained circular or triangle-distance border guides.
 use crate::{
     Point,

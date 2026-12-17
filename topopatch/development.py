@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Local development recordings: native input scenes, exact source and rejection evidence."""
 from . import candidate_audit
 from collections.abc import Callable, Generator

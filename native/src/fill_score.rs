@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Shared physical fill ranking. Keep the terms and scales in sync with fill_score.py.
 use crate::{Point64, errors::Error};
 

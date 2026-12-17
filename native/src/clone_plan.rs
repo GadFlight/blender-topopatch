@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Reflected replacement/removal records from a retained target neighborhood.
 use crate::PointTuple64;
 use crate::{

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 
 fn rim(count: usize) -> Arc<Vec<Point>> {

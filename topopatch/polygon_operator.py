@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Adjustable corner-defined polygon filling using the shared patch controls and recovery."""
 from typing import TYPE_CHECKING, ClassVar, final, override
 from bpy.props import EnumProperty, FloatProperty

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned mesh arrays and lazy incidence for batch planners; no Blender handles."""
 from collections.abc import Buffer,Mapping
 from dataclasses import dataclass, field, replace

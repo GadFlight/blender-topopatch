@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Vertex manifold classification from owned edge endpoints and face-corner fans."""
 import numpy as np
 from .batch_data import Flags, Integers, MeshData, frozen

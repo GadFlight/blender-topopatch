@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned adaptive candidate assembly, relaxation and publication-normal validation."""
 from mathutils import Vector
 from mathutils.geometry import normal as polygon_normal

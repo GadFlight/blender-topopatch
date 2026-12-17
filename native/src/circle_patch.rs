@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Source-bound TopoCircle measurement, plane fitting and representative seed selection.
 use crate::{
     Point,

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Bounded three-corner quad layouts with one interior degree-three vertex."""
 from collections.abc import Iterator
 from itertools import combinations

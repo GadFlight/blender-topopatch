@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Lazy complete source orbits shared by retained growing-repair stages.
 use crate::{budget::Budget, errors::Error, mesh_input::MeshInput, orbits::Orbits};
 use pyo3::prelude::*;

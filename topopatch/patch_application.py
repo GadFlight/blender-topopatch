@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Apply completed owned region edits; no layout or deformation decisions live here."""
 from dataclasses import dataclass
 from bmesh.types import BMesh, BMFace, BMVert, BMEdge

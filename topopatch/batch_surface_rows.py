@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Physical surface rows for the Python backend, matching native surface_rows."""
 from contextlib import contextmanager
 from contextvars import ContextVar

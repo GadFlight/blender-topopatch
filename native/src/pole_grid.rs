@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Reconstruct three-sector pole layouts from complete outside quad fans.
 use crate::{Point, adaptive::Input, budget::Budget, errors::Error};
 use std::collections::{BTreeSet, HashMap, HashSet};

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Coarse boundary grouping and exact-count refinement of shared quad cells."""
 from math import ceil
 from mathutils import Vector

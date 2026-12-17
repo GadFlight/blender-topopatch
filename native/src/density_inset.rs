@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Whole-region inset candidates: wrap a quad core in rim rows, fit, map and measure.
 //!
 //! The retained rim search chooses the core families and their row counts, fits candidates

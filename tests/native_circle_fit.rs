@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Regular fitting preserves winding, scale, center and explicit validation failures.
 use super::fit;
 

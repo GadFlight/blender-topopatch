@@ -1,6 +1,8 @@
+# SPDX-License-Identifier: CC0-1.0
 """Build an installable add-on ZIP from the registered package's runtime imports."""
 import argparse
 import ast
+from collections.abc import Iterable, Iterator
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -38,35 +40,42 @@ def add(archive: ZipFile, name: str, data: bytes) -> None:
     archive.writestr(entry, data, compress_type=ZIP_DEFLATED)
 
 
-def build(output: Path, engine: Path | None = None) -> None:
-    modules = runtime_modules()
+def write_archive(output: Path, members: Iterable[tuple[str, bytes]]) -> None:
+    """Replace a download only after every member has been written successfully."""
     output.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=output.parent, suffix='.partial', delete=False) as temp:
         temporary = Path(temp.name)
     try:
         with ZipFile(temporary, 'w') as archive:
-            for module in modules:
-                add(archive, 'topopatch/' + module.name, module.read_bytes())
-            add(archive, 'topopatch/LICENSE', (ROOT / 'LICENSE').read_bytes())
-            add(archive, 'topopatch/LICENSE_README.md', (ROOT / 'LICENSE_README.md').read_bytes())
-            for filename in ('NOTICE.md', 'GPL-2.0.txt', 'CC0-1.0.txt'):
-                add(archive, 'topopatch/licenses/' + filename, (ROOT / 'licenses' / filename).read_bytes())
-            if engine is not None:
-                notices = ROOT / 'licenses/NATIVE-DEPENDENCIES.txt'
-                add(archive, 'topopatch/licenses/' + notices.name, notices.read_bytes())
-                standard = ROOT / 'licenses/RUST-STANDARD-LIBRARY.html'
-                add(archive, 'topopatch/licenses/' + standard.name, standard.read_bytes())
-                extensions = {'.dll': '.pyd', '.pyd': '.pyd', '.so': '.so', '.dylib': '.so'}
-                suffix = extensions.get(engine.suffix.lower())
-                if suffix is None:
-                    raise ValueError(f'Unsupported native library extension: {engine.name}')
-                data = engine.read_bytes()
-                version = sha256(data).hexdigest()
-                add(archive, f'topopatch/native/deployed/{version}/_analysis{suffix}', data)
-                add(archive, 'topopatch/native/active.txt', (version + '\n').encode('ascii'))
+            for name, data in members:
+                add(archive, name, data)
         _ = temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def installer_members(engine: Path | None = None) -> Iterator[tuple[str, bytes]]:
+    for module in runtime_modules():
+        yield 'topopatch/' + module.name, module.read_bytes()
+    notices = ('LICENSE', 'LICENSE_README.md', 'licenses/NOTICE.md', 'licenses/GPL-2.0.txt',
+               'licenses/CC0-1.0.txt')
+    if engine is not None:
+        notices += ('licenses/NATIVE-DEPENDENCIES.txt', 'licenses/RUST-STANDARD-LIBRARY.html')
+    for name in notices:
+        yield 'topopatch/' + name, (ROOT / name).read_bytes()
+    if engine is not None:
+        extensions = {'.dll': '.pyd', '.pyd': '.pyd', '.so': '.so', '.dylib': '.so'}
+        suffix = extensions.get(engine.suffix.lower())
+        if suffix is None:
+            raise ValueError(f'Unsupported native library extension: {engine.name}')
+        data = engine.read_bytes()
+        version = sha256(data).hexdigest()
+        yield f'topopatch/native/deployed/{version}/_analysis{suffix}', data
+        yield 'topopatch/native/active.txt', (version + '\n').encode('ascii')
+
+
+def build(output: Path, engine: Path | None = None) -> None:
+    write_archive(output, installer_members(engine))
 
 
 class Arguments(argparse.Namespace):

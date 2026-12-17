@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Rebuild the regular parts of an annulus on their source edge tracks.
 use crate::{
     Point,

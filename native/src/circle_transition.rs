@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Circle transition preparation and growing repair over retained construction and phase maps.
 use crate::{
     budget::Budget,

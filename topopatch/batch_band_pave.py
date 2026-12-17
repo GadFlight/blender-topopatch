@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Surface paving recovery for the Python band planner.
 
 Sites are spread over the selected triangles by distance along the surface. Each

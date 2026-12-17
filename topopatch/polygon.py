@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned corner-defined polygon shaping, followed by ordinary Topopatch publication."""
 from collections.abc import Callable
 from dataclasses import dataclass, replace

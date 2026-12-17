@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned immutable core mesh capture for synchronous operation inputs."""
 from dataclasses import dataclass
 from types import MappingProxyType

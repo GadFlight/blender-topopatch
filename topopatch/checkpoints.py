@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Sidebar controls for automatic captures and intentional checkpoints."""
 from typing import TYPE_CHECKING, ClassVar, Protocol, TypeIs, final
 from bpy.props import BoolProperty

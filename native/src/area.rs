@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Retained polygon connectivity for repeated float32 displayed-area evaluation.
 use crate::mesh_input::{displayed_area, valid_polygons};
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Conservative NumPy acceptance of clearly convex triangles and quads."""
 import numpy as np
 from numpy.typing import NDArray

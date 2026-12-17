@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Complete source-boundary resolution, hole containment and bounded junction expansion.
 use super::{Problem, RegionContext};
 use crate::{

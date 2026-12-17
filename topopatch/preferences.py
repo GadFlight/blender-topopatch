@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Topopatch add-on preferences and their typed lookup.
 
 Budget, development, diagnostics and the sidebar all read these settings, and budget imports

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Candidate polygon validation and conservative screening on owned coordinates.
 use crate::budget::Budget;
 use crate::vector::{cross, dot, mathutils_dot, mathutils_normalized, orient, sub};

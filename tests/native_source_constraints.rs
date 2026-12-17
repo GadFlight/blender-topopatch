@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::exact_sum;
 use super::validate_maps;
 use crate::{budget::Budget, errors::Error};

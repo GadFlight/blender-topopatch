@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Existing-edge routes: retained source corridor, nearest samples, search and stations.
 use crate::point_index::Samples;
 use crate::{
@@ -287,15 +288,14 @@ fn route(
             ends.contains(v) || !(corridor.hidden.contains(v) || corridor.junctions.contains(v))
         })
         .collect();
-    let tree = Samples::build(curve.iter().copied().enumerate().collect(), 0).unwrap();
+    let tree = Samples::new(curve.iter().copied().enumerate().collect()).unwrap();
     let mut gap = HashMap::new();
     let mut station = HashMap::new();
     for &v in &allowed {
         budget.check()?;
-        let mut best = (f32::MAX, 0);
-        tree.nearest(source.point(v), &mut best);
-        gap.insert(v, f64::from(best.0.sqrt()));
-        station.insert(v, best.1 as f64 / (curve.len() - 1) as f64);
+        let (squared, row) = tree.closest(source.point(v));
+        gap.insert(v, squared.sqrt());
+        station.insert(v, row as f64 / (curve.len() - 1) as f64);
     }
     let guides: Vec<_> = guide.iter().filter_map(|v| station.get(v)).collect();
     let widest = guides

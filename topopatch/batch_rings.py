@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Concentric ring trials on owned coordinates, with no transient Blender geometry."""
 from mathutils import Vector
 from . import batch_trials as trials

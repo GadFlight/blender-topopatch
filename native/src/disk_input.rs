@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Ordinary disk source preparation, intent checks and retained graph ownership.
 use crate::{
     Point,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Exact-area radial scaling without exporting intermediate coordinates or measurements.
 use crate::{
     Point,

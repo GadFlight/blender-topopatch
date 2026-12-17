@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! PolygonArea contracts independently of Python buffer transport.
 use super::PolygonArea;
 

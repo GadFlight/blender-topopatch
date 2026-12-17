@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Assemble an odd-boundary candidate from a retained even remainder.
 use crate::{Point, adaptive::Input, budget::Budget, errors::Error, work_queue::Expanded};
 

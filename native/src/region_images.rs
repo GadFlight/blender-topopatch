@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Complete mirrored region and visible-rim resolution without Python topology tables.
 use super::{Problem, RegionContext};
 use crate::{budget::Budget, errors::Error};

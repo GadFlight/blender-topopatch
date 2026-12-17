@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Compound rotation plans for Python Code Only guided search.
 
 All evaluated states in a returned batch are retained, including failed fits. Metrics

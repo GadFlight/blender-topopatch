@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Edge-mode contraction for inner Circle rings on owned topology."""
 from dataclasses import dataclass
 from collections.abc import Callable

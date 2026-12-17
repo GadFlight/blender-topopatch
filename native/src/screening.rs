@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Conservative parallel screening of proposed polygons. A `true` result only means
 //! "check this one"; borderline polygons still go through Blender/Python checks.
 use crate::Point;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Retained spatial band relaxation: ordered uniform diffusion, nearest projection and backtracking.
 use crate::region_context::{Problem, RegionContext, report};
 use crate::source_reflection::SourceReflection;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Local completed-surface smoothing, with an immutable nearest-surface constraint.
 use crate::{Point, budget::Budget, errors::Error, work_queue::Expanded};
 use rayon::prelude::*;

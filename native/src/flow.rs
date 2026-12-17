@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Reference-compatible incoming-flow tracing and geometric ranking, batched across candidates.
 //!
 //! This is a parity port of `adaptive_topology.evaluate`; keep the walk and the summation

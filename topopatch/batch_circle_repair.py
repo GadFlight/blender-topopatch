@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Pinned-face validation and mandatory Circle transition repair over owned source rows."""
 from math import isfinite
 from typing import Never

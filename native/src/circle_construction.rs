@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Circle selection retains the chosen construction through projection and displayed-area fitting.
 use crate::{
     Point, Point64,

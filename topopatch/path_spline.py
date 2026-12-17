@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Open endpoint-constrained and periodic closed spline fits with arc-length sampling."""
 from bisect import bisect_right
 from dataclasses import dataclass

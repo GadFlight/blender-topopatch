@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Patch operations with surface, boundary and surrounding relaxation controls."""
 from . import candidate_audit, fill_score, preferences, publication
 from .batch_data import CoordinatePlan, MeshData

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """A separate, undoable outward relaxation preserving the selected patch topology."""
 from .recovery_identity import editable_schema_poll
 from time import monotonic

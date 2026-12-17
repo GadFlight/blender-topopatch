@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! One fill request as Python captured it: its route, then the stage that route resolves
 //! to. Python Code Only makes the same decisions in `batch_rebuild.rebuild`.
 use super::finished::{Finish, FinishRequest};

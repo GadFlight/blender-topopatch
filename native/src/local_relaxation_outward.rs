@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Full source-map outward relaxation: growth, orbit protection, capture and sweeps.
 use super::{Failure, LocalRelaxation};
 use crate::{

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Smooth an open chain or closed loop, rejecting crossings and folded surface results."""
 from collections.abc import Callable
 from .geometry_core import remaining_seconds

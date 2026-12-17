@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Blender RNA call signatures for Topopatch operators."""
 from typing import Literal, Protocol, overload
 from bpy.ops import ExecutionContext, OperatorFunction, OperatorResult

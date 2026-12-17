@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Local quad connectivity moves and shared shape/flow preferences.
 
 Edge rotations replace the shared diagonal of a six-sided two-quad region. Every

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Quad topology templates generated inside parallel native candidate jobs.
 use crate::adaptive::Layout;
 use crate::errors::Error;

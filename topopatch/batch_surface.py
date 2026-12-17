@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Surface projector construction from owned positions, visibility and polygon topology."""
 from collections.abc import Callable
 from functools import cache

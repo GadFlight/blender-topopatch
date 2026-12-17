@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Recognize selected annuli and visible band borders from owned mesh arrays."""
 from collections import deque
 import numpy as np

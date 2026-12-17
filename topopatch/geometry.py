@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Package-local circle, surface and path deformation planning."""
 from math import isfinite, sqrt, tau
 

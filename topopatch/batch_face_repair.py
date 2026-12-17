@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned polygon repair sweeps and dirty-face propagation."""
 from collections.abc import Callable
 from dataclasses import dataclass

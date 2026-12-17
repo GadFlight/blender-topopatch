@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Verified source correspondence for planning rings around a single symmetric disk.
 use super::*;
 

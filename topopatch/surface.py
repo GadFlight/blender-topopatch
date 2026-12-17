@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Capture a source surface and blend bounded bidirectional projection with a flat goal."""
 from dataclasses import dataclass, field, replace
 from collections.abc import Callable, Generator, Iterable

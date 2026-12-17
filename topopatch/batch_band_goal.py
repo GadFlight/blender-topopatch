@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Fit annular Flat and Dome heights against both rims in the Python fallback."""
 from collections.abc import Callable, Iterable
 import numpy as np

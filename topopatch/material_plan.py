@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Material refusals and source checks shared by the material fills (Python Code Only)."""
 from dataclasses import dataclass
 from collections import defaultdict

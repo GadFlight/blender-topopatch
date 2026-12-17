@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Registration of Topopatch's operators, panel, handlers, keymap and scene settings."""
 from typing import TYPE_CHECKING, Protocol, TypeIs, final
 import bpy

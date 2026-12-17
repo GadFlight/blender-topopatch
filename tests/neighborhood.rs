@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Known-result graph order, visibility, wire cropping and retained incidence contracts.
 use super::{MeshInput, Topology};
 use crate::{errors::Error, neighborhood::build};

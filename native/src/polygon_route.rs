@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Polygon sides follow separate existing-edge routes, including reflected side pairs.
 use super::{Problem, RegionContext, selection};
 use crate::{

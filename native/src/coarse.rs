@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Exact-count coarse expansion with ordered parallel cell construction.
 use crate::Point64;
 use crate::errors::Error;

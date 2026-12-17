@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Cached capture-folder size, scanned in short timer slices outside panel drawing."""
 from collections.abc import Generator
 from dataclasses import dataclass

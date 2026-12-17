@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Topopatch's optional native engine: owned mesh capture, planning, search and screening
 //! behind the Python `analysis_engine.Engine` protocol, which keeps a Python fallback.
 use pyo3::prelude::*;

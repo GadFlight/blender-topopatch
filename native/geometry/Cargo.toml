@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 [package]
 name = "topopatch-geometry"
 version = "0.1.0"

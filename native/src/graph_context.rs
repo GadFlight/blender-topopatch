@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Retain acquired and virtually prepared neighborhoods across native planning stages.
 use crate::{errors::Error, virtual_graph::Graph};
 use pyo3::prelude::*;

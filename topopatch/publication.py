@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned topology publications and retained results derived from one captured input."""
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace

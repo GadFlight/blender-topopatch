@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Density schedules and bounded fitting consume a retained rim instead of Python geometry.
 use crate::{
     Point,

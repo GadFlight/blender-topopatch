@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Recovery owns candidate resolution and the common source neighborhood throughout the search.
 use super::{Problem, RegionContext, boundary, images, report};
 use crate::{

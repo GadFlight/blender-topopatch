@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Endpoint-constrained and periodic spline fitting over retained source coordinates.
 use crate::vector::{add, python_sum};
 use crate::{

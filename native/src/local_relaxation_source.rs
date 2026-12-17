@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Capture local relaxation rows from retained source incidence, keeping final source checks local.
 use super::{LocalRelaxation, Polygons, Reference};
 use crate::{

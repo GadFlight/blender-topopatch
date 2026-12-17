@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Boundary partition ranking and lazy coarse layout descriptors, retained by the queue.
 use crate::Point;
 use crate::errors::Error;

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Fit labeled material interfaces on a replacement with a different crossing count."""
 from collections import defaultdict
 from collections.abc import Sequence
@@ -5,8 +6,7 @@ from itertools import pairwise
 from math import dist, inf, isfinite, sqrt
 from sys import maxsize
 from mathutils import Vector
-from mathutils.bvhtree import BVHTree
-from .surface_nearest import nearest_point
+from .surface_nearest import nearest_point, polygon_tree
 from .adaptive_topology import Patch, Point
 from .geometry_core import check_deadline
 
@@ -161,7 +161,7 @@ def candidate(source: Layout, trial: Patch, deadline: float | None) -> Layout | 
     before = arcs(points,faces,slots,rim,deadline)
     if before is None or not before[0]:
         return None
-    tree = BVHTree.FromPolygons(points,faces)
+    tree, owners = polygon_tree(points,faces)
     labels: list[int] = []
     for face in trial.faces:
         check_deadline(deadline,'locating material domains')
@@ -169,7 +169,7 @@ def candidate(source: Layout, trial: Patch, deadline: float | None) -> Layout | 
         row = nearest_point(tree,center)[2]
         if row is None:
             return None
-        labels.append(slots[row])
+        labels.append(slots[owners[row]])
     after = arcs(trial.points,trial.faces,tuple(labels),rim,deadline)
     if after is None or before[1]!=after[1] or before[0].keys()!=after[0].keys():
         return None

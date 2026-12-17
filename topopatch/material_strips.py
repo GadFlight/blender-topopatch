@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """One-row material bands sharing a monotone sequence of crossing counts."""
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -7,7 +8,7 @@ from time import monotonic
 from bisect import bisect_left
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
-from .surface_nearest import nearest_point
+from .surface_nearest import nearest_point, polygon_tree
 from . import batch_patch, quad_search
 from .adaptive_topology import Patch, Point
 from .batch_band_layout import sector_template
@@ -152,7 +153,7 @@ def paired_rows(source: Layout, rim: int, seam: list[int], labels: list[int], ax
     for row in (path,path[::-1]):
         outer = [(row[0]+i)%rim for i in range(width+5)]
         slot = labels[row[0]]
-        tree = BVHTree.FromPolygons(pts,[f for f,l in zip(faces,slots,strict=True) if l==slot])
+        tree, _ = polygon_tree(pts,[f for f,l in zip(faces,slots,strict=True) if l==slot])
         rows = [outer[2:-2]]
         for depth in (1,2):
             rows.append(list(range(len(points),len(points)+width+1)))
@@ -242,7 +243,7 @@ def candidates(source: Layout,rim: int,masks: tuple[int,...],target: float,
     step = 4 if masks else 2
     if not first or not second or (a-b)%step or (masks and a%2) or not 2.5*b<=target<=5*a:
         return [],False
-    trees = {s:BVHTree.FromPolygons(pts,[f for f,l in zip(faces,slots,strict=True) if l==s])
+    trees = {s:polygon_tree(pts,[f for f,l in zip(faces,slots,strict=True) if l==s])[0]
              for s in (cap,center,end)}
     forward = any((0,1) in pairwise(f+f[:1]) for f in faces)
     now = monotonic()

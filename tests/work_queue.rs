@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Failure injection for native job ownership without a Blender/Python runtime.
 use super::*;
 

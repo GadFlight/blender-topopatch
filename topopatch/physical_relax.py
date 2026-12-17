@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Fixed-rim neighbor smoothing constrained to an immutable physical surface.
 
 `relax` is the production entry; `smooth` is the Python fallback and the parity reference
@@ -7,7 +8,7 @@ from math import cos, radians
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
-from .surface_nearest import nearest_tied
+from .surface_nearest import nearest_tied, polygon_tree
 from .adaptive_topology import Patch, Point, same_reflection_maps
 from .batch_arrays import Integers, Floats, integer_list
 from .batch_data import MeshData
@@ -43,8 +44,8 @@ def surface(points: Floats, polygons: list[Integers], deadline: float | None) ->
     check_deadline(deadline,'preparing the fixed relaxation surface')
     if not faces:
         return None
-    return BVHTree.FromPolygons([(points.item(i,0),points.item(i,1),points.item(i,2))
-        for i in range(len(points))],faces,all_triangles=False)
+    return polygon_tree([(points.item(i,0),points.item(i,1),points.item(i,2))
+        for i in range(len(points))], faces)[0]
 
 
 def smooth(layout: Patch, masks: tuple[int,...], deadline: float | None,

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Fixed-rim density transitions ranked against the original patch face count."""
 from bisect import bisect_left
 from collections.abc import Iterator

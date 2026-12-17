@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Advance an all-quad front from the 3D rim using the retained exterior fan.
 //! Completing a convex corner uses its last free face. Two consecutive
 //! corners close a quad, otherwise its fourth vertex advances the front.

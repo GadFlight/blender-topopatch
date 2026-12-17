@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Circle goals derive their guide directly from retained boundary and source coordinates.
 use crate::{
     Point,

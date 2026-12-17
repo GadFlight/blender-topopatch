@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::*;
 #[test]
 fn plane_refusal_keeps_original_source_ids() {

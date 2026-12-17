@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Reconcile BTR coordinate proposals through fixed integer reflection correspondence."""
 from collections.abc import Callable
 from mathutils import Vector

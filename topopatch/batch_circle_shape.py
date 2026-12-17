@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Coordinate Circle shaping, projection and mandatory repair from owned BTR inputs."""
 import numpy as np
 from typing import Never

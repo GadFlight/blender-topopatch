@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Complete full-resolution family selection over retained boundary data.
 #[cfg(test)]
 #[path = "../../tests/owned_search.rs"]

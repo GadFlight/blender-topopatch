@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Self-reflected path seams and target representatives preserve fixed open endpoints.
 use crate::{
     Point, budget::Budget, errors::Error, region_context::RegionContext,

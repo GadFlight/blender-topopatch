@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 use super::{Problem, RegionContext};
 use crate::{Point, budget::Budget, errors::Error, vector::mean};
 use std::collections::{BTreeMap, BTreeSet};

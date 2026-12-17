@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Rank rectangular fills by through-paths, joined valence, flow and sampled distortion."""
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass

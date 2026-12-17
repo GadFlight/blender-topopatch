@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """The material contest (Python Code Only), a port of native `material_disk.rs`.
 
 A disk whose faces carry several materials is filled by refilling each material domain

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Infer cropped quad grids around one three-edge pole from outside face counts.
 
 Three square-grid quadrants share their axes and origin. Walking their regular

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Compose completed region edits into owned topology before whole-operation finishing."""
 from dataclasses import dataclass, replace
 from types import MappingProxyType

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned reflected replacement topology and removal plans, before publication."""
 from collections.abc import Callable
 from dataclasses import dataclass

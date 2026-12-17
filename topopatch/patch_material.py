@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Tag a resolved patch and its reflected faces without changing geometry or selection."""
 from .recovery_identity import editable_schema_poll
 from collections import Counter

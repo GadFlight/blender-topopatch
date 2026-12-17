@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Inset wrapping keeps the rim, adds whole rings, and measures area percentiles.
 use super::*;
 

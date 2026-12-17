@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned disk-region validation, source goals and complete construction/relaxation plans."""
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace

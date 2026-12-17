@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Projection and simple-outline checks for concentric rings.
 use crate::vector::{cross, dot, orient, sub};
 use crate::{Point64, errors::Error};

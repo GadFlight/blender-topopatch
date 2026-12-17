@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Compound rotation planning and shape fitting without Python callbacks.
 //! The Python quad_search and quad_fit modules remain the independent references.
 use crate::errors::Error;

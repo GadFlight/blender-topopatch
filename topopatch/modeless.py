@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Edit-to-Object publication for commands whose data lives outside the edit mesh.
 
 One command starts in Edit Mode, publishes in Object Mode and returns. Adjust Last Operation

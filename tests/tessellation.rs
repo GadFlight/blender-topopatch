@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Known-result topology and degeneracy contracts for the Rust tessellator.
 use crate::tessellation::polygon;
 
@@ -24,7 +25,7 @@ fn checked_tessellation_stops_inside_polygon_work() {
 }
 
 #[test]
-fn convex_ears_and_warped_quad_diagonal() {
+fn convex_partition_and_publication_diagonal() {
     let pentagon = [
         [0., 0., 0.],
         [2., 0., 0.],
@@ -32,7 +33,7 @@ fn convex_ears_and_warped_quad_diagonal() {
         [1., 3., 0.],
         [0., 1., 0.],
     ];
-    assert_eq!(polygon(&pentagon), vec![[4, 0, 1], [1, 2, 3], [1, 3, 4]]);
+    check_partition(&pentagon);
     let square = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
     assert_eq!(polygon(&square), vec![[0, 1, 2], [0, 2, 3]]);
 }
@@ -46,6 +47,66 @@ fn collapsed_polygon_keeps_complete_distinct_index_triangles() {
         && tri[1] != tri[2]
         && tri[0] != tri[2]
         && tri.iter().all(|&i| i < points.len())));
+}
+
+fn check_partition(face: &[[f32; 3]]) {
+    let rows = polygon(face);
+    assert_eq!(rows.len(), face.len() - 2);
+    let mut directed = std::collections::BTreeSet::new();
+    let mut twice_area = 0.;
+    let mut expected = 0.;
+    let det = |a: [f32; 3], b: [f32; 3]| a[0] * b[1] - a[1] * b[0];
+    for i in 0..face.len() {
+        expected += det(face[i], face[(i + 1) % face.len()]);
+    }
+    for [a, b, c] in rows {
+        let signed = det(face[a], face[b]) + det(face[b], face[c]) + det(face[c], face[a]);
+        assert!(signed * expected > 0.);
+        twice_area += signed;
+        for pair in [(a, b), (b, c), (c, a)] {
+            assert!(directed.insert(pair));
+        }
+    }
+    assert_eq!(twice_area, expected);
+    for i in 0..face.len() {
+        assert!(directed.remove(&(i, (i + 1) % face.len())));
+    }
+    assert!(directed.iter().all(|&(a, b)| directed.contains(&(b, a))));
+}
+
+#[test]
+fn concave_and_collinear_edges_preserve_coverage_in_both_directions() {
+    let mut points = [
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [3., 0., 0.],
+        [3., 3., 0.],
+        [2., 1., 0.],
+        [0., 3., 0.],
+    ];
+    for _ in 0..2 {
+        for _ in 0..points.len() {
+            check_partition(&points);
+            points.rotate_left(1);
+        }
+        points.reverse();
+    }
+}
+
+#[test]
+fn nearest_point_orders_equal_donors_by_id_and_handles_large_coordinates() {
+    use crate::point_index::Samples;
+    assert!(Samples::new(vec![]).is_none());
+    let tree = Samples::new(vec![
+        (5, [1., 0., 0.]),
+        (7, [-1., 0., 0.]),
+        (3, [-1., 0., 0.]),
+    ])
+    .unwrap();
+    assert_eq!(tree.closest([0.; 3]), (1., 3));
+    assert_eq!(tree.closest([-1., 0., 0.]), (0., 3));
+    let far = Samples::new(vec![(0, [-1e30, 0., 0.]), (1, [1e30, 0., 0.])]).unwrap();
+    assert_eq!(far.closest([2e30, 0., 0.]).1, 1);
 }
 
 #[test]

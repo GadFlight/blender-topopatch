@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Flat and Dome for an annulus. Heights taper to the two independently fixed rims.
 use crate::region_context::{RegionContext, untangle::LayoutBoundary};
 use crate::{Point, budget::Budget, errors::Error, work_queue::Expanded};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Shared source eligibility and bounded repair-neighborhood queries; no Python incidence arrays.
 use crate::{
     budget::Budget,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Circle contraction, ring spacing and uniform interior solving over retained mesh arrays.
 use crate::vector::{add, scale};
 use crate::vector::{

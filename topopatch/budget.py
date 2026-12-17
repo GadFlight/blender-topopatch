@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Calculation budgets owned by the adjustable operation."""
 from collections.abc import Callable
 from functools import wraps

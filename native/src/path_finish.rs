@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Keep fitted Path targets, fixed-face checks and surrounding repair in the same owner.
 use crate::{
     Point,

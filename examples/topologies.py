@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Generate small topology examples as Wavefront OBJ for inspection in a mesh editor."""
 import argparse
 from dataclasses import dataclass

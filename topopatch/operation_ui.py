@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Shared result presentation for adjustable operations and the GadTools sidebar."""
 from dataclasses import dataclass
 from typing import Literal, Protocol, TypeIs

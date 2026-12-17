@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Protected-band strip selection, count transitions, reflection and source projection.
 use crate::{
     Point,

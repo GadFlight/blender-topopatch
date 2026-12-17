@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! A disk fill after its route: the mirror images it may be planned from, tried in their
 //! canonical order, each with its whole regions selected, its material check and its border
 //! search; or one Density step from its selected image. Python Code Only runs the same

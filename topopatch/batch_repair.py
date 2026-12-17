@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned repair eligibility and edge-neighborhood queries for an unchanged source phase."""
 from dataclasses import dataclass, field
 from collections.abc import Iterable

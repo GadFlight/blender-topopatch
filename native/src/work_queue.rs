@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Bounded native generation/fitting jobs sharing one cancellation deadline.
 use crate::Point;
 use crate::adaptive::{Built, FitTrials, Input, position};

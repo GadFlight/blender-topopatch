@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Compact source domains and append complete replacement patches in one owned phase.
 use crate::{Point, errors::Error, mesh_input::MeshInput, vector::edge};
 use std::collections::{HashMap, HashSet};

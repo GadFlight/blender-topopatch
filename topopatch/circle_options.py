@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Shared adjustment controls for circular patch operations."""
 from typing import TYPE_CHECKING, Literal, override
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty

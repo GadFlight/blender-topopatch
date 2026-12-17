@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Mirror selection orbits and preferred sides using owned topology and integer maps."""
 from dataclasses import dataclass
 import numpy as np

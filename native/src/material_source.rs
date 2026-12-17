@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Source-mesh facts for material-preserving fills: the exterior fan a joined layout is
 //! ranked against, and the material correspondence of a reflected region.
 use crate::{

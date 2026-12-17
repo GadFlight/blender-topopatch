@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Sampled rectangular layout scoring; coordinates and exterior directions share one frame.
 use crate::vector::{add, coons, scale};
 use crate::vector::{

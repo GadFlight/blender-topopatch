@@ -1,12 +1,40 @@
+# SPDX-License-Identifier: CC0-1.0
 """BTR polygon tessellation in float32, without Blender mesh access."""
 import numpy as np
 from mathutils import Vector
-from .batch_arrays import Floats, FloatVector, Integers, integer_list
+from .batch_arrays import Floats, Integers, integer_list
 from .batch_tessellation import polygon
 
 
-def triangles(positions: Floats, offsets: Integers, corners: Integers
-              ) -> tuple[Integers, Integers]:
+def quad_split(vertices: Integers, positions: Floats, *, sampling: bool) -> tuple[Integers, Integers]:
+    # Gather each corner into contiguous rows for the vector operations.
+    points: np.typing.NDArray[np.float32] = positions.take(vertices.T, axis=0)
+    if sampling:
+        # Match polyfill_checked on the dominant plane, including warped donors.
+        precise = points.astype(np.float64)
+        a, b, c, d = (precise[i, :, :] for i in range(4))
+        normal = np.cross(b-a, c-a) + np.cross(c-a, d-a)
+        axes = np.asarray(np.argmax(np.abs(normal), axis=1), dtype=np.intp)
+        rows = np.arange(len(vertices))
+        sign = np.where(normal[rows, axes] < 0., -1., 1.)
+        alternate = ((sign*np.cross(b-a, d-a)[rows, axes] > 0.) &
+                     (sign*np.cross(c-b, d-b)[rows, axes] > 0.))
+    else:
+        origin = points[0, :, :]
+        ab = points[1, :, :] - origin
+        ac = points[2, :, :] - origin
+        ad = points[3, :, :] - origin
+        products = np.cross(ab, ac) * np.cross(ac, ad)
+        alternate = products[:, 0] + products[:, 1] + products[:, 2] < 0.0
+    left = vertices[:, :3].copy()
+    right = vertices[:, (0, 2, 3)]
+    left[alternate, 2] = vertices[alternate, 3]
+    right[alternate, 0] = vertices[alternate, 1]
+    return left, right
+
+
+def triangles(positions: Floats, offsets: Integers, corners: Integers, *,
+              sampling: bool = False) -> tuple[Integers, Integers]:
     """Return source vertex triangles and owning face IDs without Blender mesh access.
 
     Fully collapsed/collinear polygons still emit n-2 distinct-index triangles;
@@ -30,16 +58,7 @@ def triangles(positions: Floats, offsets: Integers, corners: Integers
     result[output_offsets[triangular]] = corners[offsets[triangular, None]+np.arange(3)]
     quads = np.flatnonzero(np.equal(sizes, 4)).astype(np.int32)
     vertices = corners[offsets[quads, None]+np.arange(4)]
-    a: Floats = positions[vertices[:, 0]]
-    b: Floats = positions[vertices[:, 1]]
-    c: Floats = positions[vertices[:, 2]]
-    d: Floats = positions[vertices[:, 3]]
-    products: Floats = np.asarray(np.cross(b-a, c-a)*np.cross(d-a, c-a), dtype=np.float32)
-    dots: FloatVector = np.asarray((products[:, 0]+products[:, 1])+products[:, 2],
-                                  dtype=np.float32)
-    flipped = np.greater(dots, 0)
-    first, second = vertices[:, (0, 1, 2)].copy(), vertices[:, (0, 2, 3)].copy()
-    first[flipped, 2], second[flipped, 0] = vertices[flipped, 3], vertices[flipped, 1]
+    first, second = quad_split(vertices, positions, sampling=sampling)
     result[output_offsets[quads]], result[output_offsets[quads]+1] = first, second
     for face in integer_list(np.flatnonzero(np.greater(sizes, 4)).astype(np.int32)):
         vertices = corners[offsets.item(face):offsets.item(face+1)]
@@ -51,9 +70,8 @@ def triangles(positions: Floats, offsets: Integers, corners: Integers
 def ngon_triangles(polygons: list[list[Vector]]) -> list[list[tuple[Vector, Vector, Vector]]]:
     """Preserve original Vector identities while tessellating packed coordinate rows.
 
-    Triangle choices follow Blender's normal projection and alternating ear rules,
-    including degenerate fallback. Version-sensitive parity uses actual Mesh/BMesh
-    tessellation as an independent publication oracle in tests.
+    Quad splits follow the mesh publication rule. Larger polygons use an independent
+    triangulation that preserves corner identity without requiring a particular ear order.
     """
     if not polygons:
         return []

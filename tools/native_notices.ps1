@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 param([string]$Target = 'x86_64-pc-windows-msvc')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -27,10 +28,7 @@ foreach ($package in ($packages | Sort-Object name,version)) {
     # Some crates license individual implementation files in their source headers.
     foreach ($file in (Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object Extension -In '.rs','.c','.h','.cpp','.s','.asm' | Sort-Object FullName)) {
         $source = [IO.File]::ReadAllText($file.FullName).Replace("`r`n","`n")
-        foreach ($header in [regex]::Matches($source, '(?im)^//[ 	]*Copyright[^
-]*(?:
-//(?![/!])[^
-]*)*')) {
+        foreach ($header in [regex]::Matches($source, '(?im)^(//[/!]?)[ \t]*Copyright[^\n]*(?:\n\1(?![/!])[^\n]*)*')) {
             $text = $header.Value.TrimEnd()
             if (-not $groups.Contains($text)) { $groups[$text] = [Collections.Generic.List[string]]::new() }
             $groups[$text].Add("$key ($([IO.Path]::GetRelativePath($dir, $file.FullName).Replace('\','/')))")

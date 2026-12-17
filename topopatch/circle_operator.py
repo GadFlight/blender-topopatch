@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Reshape and replace selected circular patches without seed growth or guide cuts."""
 from .budget import fill_search
 from . import publication

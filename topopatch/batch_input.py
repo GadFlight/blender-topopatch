@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """A short-lived Blender acquisition window over a retained, owned operation baseline."""
 from collections.abc import Mapping
 from dataclasses import dataclass

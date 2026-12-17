@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Optional Rust diffusion, topology and screening over captured numerical inputs."""
 from collections.abc import Buffer, Sequence
 from dataclasses import dataclass

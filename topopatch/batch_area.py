@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned polygon area evaluation and exact-area footprint fitting."""
 from collections.abc import Callable
 from math import fsum, isfinite, sqrt

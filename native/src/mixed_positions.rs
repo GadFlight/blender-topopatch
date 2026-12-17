@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Lazy odd-fill placement predicates over one retained virtual source graph.
 use crate::{
     Point,

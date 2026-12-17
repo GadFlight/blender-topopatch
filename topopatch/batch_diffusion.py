@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned ordered diffusion rows and vectorized assembly, independent of Blender mesh handles."""
 from dataclasses import dataclass, field
 import numpy as np

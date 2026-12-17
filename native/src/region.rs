@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! A growing repair region kept natively: base coordinates, face screening inputs and
 //! edges are registered once, so each re-solve sends only the proposed positions.
 //! BTR repair planners supply source rows and changed coordinates without BMesh binding.

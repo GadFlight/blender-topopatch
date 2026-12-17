@@ -1,8 +1,123 @@
-// SPDX-FileCopyrightText: 2023 Blender Authors
-// SPDX-License-Identifier: GPL-2.0-or-later
-// Adapted for Topopatch by GadFlight, 2026. See the Blender attribution below.
-//! Point queries using the same split and equal-distance rules as Blender's KDTree.
-use crate::{Point, errors::Error, mesh_input::read, vector::sub};
+// SPDX-License-Identifier: CC0-1.0
+
+pub(crate) struct Samples {
+    nodes: Vec<Node>,
+}
+
+struct Node {
+    id: usize,
+    point: [f32; 3],
+    bounds: Bounds,
+}
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    min: [f32; 3],
+    max: [f32; 3],
+    min_id: usize,
+}
+
+impl Samples {
+    pub(crate) fn new(rows: Vec<(usize, [f32; 3])>) -> Option<Self> {
+        if rows.is_empty() {
+            return None;
+        }
+        let mut nodes: Vec<_> = rows
+            .into_iter()
+            .map(|(id, point)| Node {
+                id,
+                point,
+                bounds: Bounds {
+                    min: point,
+                    max: point,
+                    min_id: id,
+                },
+            })
+            .collect();
+        build(&mut nodes);
+        Some(Self { nodes })
+    }
+
+    pub(crate) fn closest(&self, query: [f32; 3]) -> (f64, usize) {
+        let mut best = (f64::INFINITY, usize::MAX);
+        search(&self.nodes, query.map(f64::from), &mut best);
+        best
+    }
+}
+
+fn build(nodes: &mut [Node]) {
+    if nodes.len() <= 1 {
+        return;
+    }
+    let mut bounds = nodes[0].bounds;
+    for node in &nodes[1..] {
+        for axis in 0..3 {
+            bounds.min[axis] = bounds.min[axis].min(node.point[axis]);
+            bounds.max[axis] = bounds.max[axis].max(node.point[axis]);
+        }
+        bounds.min_id = bounds.min_id.min(node.id);
+    }
+    let extent: [f64; 3] =
+        std::array::from_fn(|axis| f64::from(bounds.max[axis]) - f64::from(bounds.min[axis]));
+    let mut axis = 0;
+    for candidate in 1..3 {
+        if extent[candidate] > extent[axis] {
+            axis = candidate;
+        }
+    }
+    let (left, root, right) = nodes.select_nth_unstable_by(nodes.len() / 2, |a, b| {
+        a.point[axis]
+            .total_cmp(&b.point[axis])
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    root.bounds = bounds;
+    build(left);
+    build(right);
+}
+
+fn squared([x, y, z]: [f64; 3]) -> f64 {
+    x * x + y * y + z * z
+}
+
+fn lower_key(nodes: &[Node], query: [f64; 3]) -> (f64, usize) {
+    let Some(root) = nodes.get(nodes.len() / 2) else {
+        return (f64::INFINITY, usize::MAX);
+    };
+    let bounds = root.bounds;
+    let delta = std::array::from_fn(|axis| {
+        let coordinate = query[axis];
+        coordinate - coordinate.clamp(f64::from(bounds.min[axis]), f64::from(bounds.max[axis]))
+    });
+    // The smallest ID bounds the entire subtree when its distance ties the best.
+    (squared(delta), bounds.min_id)
+}
+
+fn search(nodes: &[Node], query: [f64; 3], best: &mut (f64, usize)) {
+    let (left, root_and_right) = nodes.split_at(nodes.len() / 2);
+    let (root, right) = root_and_right
+        .split_first()
+        .expect("nonempty sample subtree");
+    let delta = std::array::from_fn(|axis| query[axis] - f64::from(root.point[axis]));
+    let candidate = (squared(delta), root.id);
+    if candidate < *best {
+        *best = candidate;
+    }
+    let left_key = lower_key(left, query);
+    let right_key = lower_key(right, query);
+    let (near, near_key, far, far_key) = if left_key <= right_key {
+        (left, left_key, right, right_key)
+    } else {
+        (right, right_key, left, left_key)
+    };
+    if near_key < *best {
+        search(near, query, best);
+    }
+    if far_key < *best {
+        search(far, query, best);
+    }
+}
+
+use crate::{errors::Error, mesh_input::read};
 use pyo3::{buffer::PyBuffer, prelude::*};
 use rayon::prelude::*;
 
@@ -61,85 +176,6 @@ pub(crate) fn matching_faces(
     }))
 }
 
-pub(crate) struct Samples {
-    point: Point,
-    index: usize,
-    axis: usize,
-    children: [Option<Box<Samples>>; 2],
-}
-impl Samples {
-    pub(crate) fn build(mut rows: Vec<(usize, Point)>, depth: usize) -> Option<Box<Self>> {
-        if rows.is_empty() {
-            return None;
-        }
-        let axis = depth % 3;
-        let middle = rows.len() / 2;
-        // Match Blender's median partition and traversal: equal samples at a closed
-        // seam must retain the same station, rather than acquire an arbitrary tie.
-        // Adapted from BLI_kdtree.hh (Blender Authors, GPL-2.0-or-later).
-        let mut left = 0;
-        let mut right = rows.len() - 1;
-        // Strictly increasing coordinates are already in the exact partition order.
-        if rows.windows(2).all(|w| w[0].1[axis] < w[1].1[axis]) {
-            right = left;
-        }
-        while right > left {
-            let coordinate = rows[right].1[axis];
-            let mut i = left;
-            let mut j = right - 1;
-            loop {
-                while rows[i].1[axis] < coordinate {
-                    i += 1;
-                }
-                while rows[j].1[axis] > coordinate && j > left {
-                    j -= 1;
-                }
-                if i >= j {
-                    break;
-                }
-                rows.swap(i, j);
-                i += 1;
-                j -= 1;
-            }
-            rows.swap(i, right);
-            if i >= middle {
-                right = i.saturating_sub(1);
-            }
-            if i <= middle {
-                left = i + 1;
-            }
-        }
-        let right = rows.split_off(middle + 1);
-        let (index, point) = rows.pop().unwrap();
-        Some(Box::new(Self {
-            point,
-            index,
-            axis,
-            children: [Self::build(rows, depth + 1), Self::build(right, depth + 1)],
-        }))
-    }
-    pub(crate) fn nearest(&self, point: Point, best: &mut (f32, usize)) {
-        let delta = point[self.axis] - self.point[self.axis];
-        let side = usize::from(delta > 0.);
-        let crossing = delta * delta < best.0;
-        if crossing {
-            let difference = sub(point, self.point);
-            let squared = crate::vector::dot(difference, difference);
-            if squared < best.0 {
-                *best = (squared, self.index);
-            }
-        }
-        if let Some(child) = &self.children[side] {
-            child.nearest(point, best);
-        }
-        if delta * delta < best.0
-            && let Some(child) = &self.children[1 - side]
-        {
-            child.nearest(point, best);
-        }
-    }
-}
-
 #[pyfunction]
 pub(crate) fn nearest_rows(
     py: Python<'_>,
@@ -155,24 +191,19 @@ pub(crate) fn nearest_rows(
         .into());
     }
     Ok(py.detach(|| {
-        let tree = Samples::build(
-            source
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (i, *p))
-                .collect(),
-            0,
-        )
-        .unwrap();
+        let rows = source
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .copied()
+            .enumerate()
+            .collect();
+        let index = Samples::new(rows).expect("donors validated above");
         queries
-            .par_chunks_exact(3)
-            .map(|p| {
-                let mut best = (f32::MAX, 0);
-                tree.nearest([p[0], p[1], p[2]], &mut best);
-                best.1
-            })
+            .as_chunks::<3>()
+            .0
+            .par_iter()
+            .map(|&point| index.closest(point).1)
             .collect()
     }))
 }

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Owned completed-patch surroundings, including cached fills and source correspondence."""
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace

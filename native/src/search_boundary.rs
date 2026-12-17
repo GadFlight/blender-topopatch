@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Retain a virtual remainder's geometry, fan facts and exterior through its search.
 use crate::{
     Point, adaptive::FullResolutionQueue, errors::Error, neighborhood::BoundaryRows,

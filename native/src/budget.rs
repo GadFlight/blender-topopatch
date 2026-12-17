@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Relative API time budgets: validation, expiry checks and monotonic deadlines.
 //!
 //! At this boundary `None` means unlimited and a number is the time *remaining*, so 0 means

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Triangle sweep for intersections between faces of a fitted patch."""
 from collections.abc import Callable
 from itertools import chain

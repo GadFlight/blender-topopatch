@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Independently pave a band on its 3D surface.
 //!
 //! Sites are spread over the selected triangles by distance along the surface. Each

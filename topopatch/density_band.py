@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Fixed-rim bands joining pairs of outer edges to four finer grid edges."""
 from collections.abc import Iterator
 from .adaptive_topology import Quad, Template, UV

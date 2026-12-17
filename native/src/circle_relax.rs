@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Fixed-border Circle relaxation with creation-order adjacency and original refusal policy.
 use crate::{
     Point,

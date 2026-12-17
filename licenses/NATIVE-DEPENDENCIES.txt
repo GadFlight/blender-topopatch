@@ -2309,6 +2309,10 @@ matrixmultiply 0.3.11 (src/cgemm_common.rs)
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
+matrixmultiply 0.3.11 (src/constfind.rs)
+
+//! Copyright 2026 Ulrik Sverdrup "bluss"
+
 matrixmultiply 0.3.11 (src/constparse.rs)
 
 // Copyright (c) 2021 DutchGhost

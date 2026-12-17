@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Retained source spacing with tangent-plane displacement.
 use crate::vector::{add, scale};
 use crate::vector::{mathutils_dot as dot, mathutils_length as length, sub};

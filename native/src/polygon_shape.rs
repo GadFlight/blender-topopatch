@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Polygon corner/side targets stay owned through surface projection and exterior repair.
 use crate::vector::add;
 use crate::{

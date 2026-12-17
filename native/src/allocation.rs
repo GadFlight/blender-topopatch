@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Requested-byte accounting for an opt-in instrumented Rust allocator.
 //!
 //! Python/NumPy/Blender allocations and system allocator overhead are outside this

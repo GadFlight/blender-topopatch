@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! One Circle request as Python captured it: the circle patch the selection resolves to,
 //! then its coordinate shape, its Concentric replacement, or its Smooth preparation
 //! followed by the request's fill. Python Code Only makes the same decisions in

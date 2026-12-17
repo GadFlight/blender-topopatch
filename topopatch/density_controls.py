@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
 """Shared Density settings, stepping and result recovery for the fill operators."""
 from typing import TYPE_CHECKING, override
 from bpy.props import BoolProperty, FloatProperty, IntProperty

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Parallel adaptive fits. Blender remains the final polygon/tessellation oracle.
 use crate::Point;
 use crate::errors::Error;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: CC0-1.0
 //! Report generator provenance carried by the published layouts.
 use crate::work_queue::Expanded;
 use pyo3::prelude::*;
