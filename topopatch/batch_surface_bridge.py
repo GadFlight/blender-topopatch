@@ -10,10 +10,32 @@ from .candidate_symmetry import reversed_winding
 from .geometry_core import check_deadline
 from .symmetry import MIRROR_DISTANCE
 import numpy as np
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class Stations:
+    """A position along a stitched strip: the station reached on each row (native `Stations`)."""
+    first: int
+    second: int
+
+
+@dataclass(frozen=True, slots=True)
+class Strip:
+    """The stations a stitched strip passes and its faces (native `Strip`)."""
+    stations: list[Stations]
+    faces: list[tuple[int,...]]
+
+
+@dataclass(frozen=True, slots=True)
+class Bridged:
+    """A bridged band's points and faces."""
+    points: list[Vector]
+    faces: list[tuple[int,...]]
 
 
 def path(a: list[int],b: list[int],points: list[Vector],guides: bool,deadline: float | None
-         ) -> tuple[list[tuple[int,int]],list[tuple[int,...]]] | None:
+         ) -> Strip | None:
     """Minimum accumulated quad distortion along two open polylines; triangles guide stations."""
     n,m=len(a)-1,len(b)-1
     if (n+1)*(m+1)>65536:
@@ -56,7 +78,7 @@ def path(a: list[int],b: list[int],points: list[Vector],guides: bool,deadline: f
         cost.ravel()[list(bad)]+=1e6
         costs.append(cost)
     total=np.full((n+1,m+1),inf)
-    prev=np.full((n+1,m+1),-1,dtype=np.int8)
+    prev=np.zeros((n+1,m+1),dtype=np.int8)
     total[0,0]=0.
     for k in range(n+m):
         check_deadline(deadline,'connecting shared surface rows')
@@ -68,21 +90,21 @@ def path(a: list[int],b: list[int],points: list[Vector],guides: bool,deadline: f
             x,y=i[keep]+di,j[keep]+dj
             total[x,y]=vals[keep]
             prev[x,y]=h
-    if prev[n,m]<0:
+    if total.item(n,m)==inf:
         return None
-    stations=[(n,m)]
+    stations=[Stations(n,m)]
     faces: list[tuple[int,...]]=[]
     i,j=n,m
     while i or j:
         di,dj,corners=moves[prev.item(i,j)]
         i,j=i-di,j-dj
-        stations.append((i,j))
+        stations.append(Stations(i,j))
         faces.append(tuple(b[j+k] if side else a[i+k] for side,k in corners))
-    return stations[::-1],faces
+    return Strip(stations[::-1],faces)
 
 
 def bridge(outer: list[Vector],inner: list[Vector],tree: BVHTree,masks: tuple[int,...],
-           deadline: float | None) -> Iterator[tuple[list[Vector],list[tuple[int,...]]]]:
+           deadline: float | None) -> Iterator[Bridged]:
     n,m=len(outer),len(inner)
     if n<3 or m<3 or (n+m)%2 or len(masks)>1:
         return
@@ -124,9 +146,10 @@ def bridge(outer: list[Vector],inner: list[Vector],tree: BVHTree,masks: tuple[in
     for fraction in (.5,.3,.7):
         points=initial.copy()
         middle: list[int]=[]
-        for i,j in route[0]:
+        for station in route.stations:
+            i,j=station.first,station.second
             p=initial[a[i]]*(1-fraction)+initial[b[j]]*fraction
-            hit=nearest_point(tree,p)[0]
+            hit=nearest_point(tree,p).location
             if hit is None:
                 return
             if mirror is not None and (i,j) in ((0,0),(len(a)-1,len(b)-1)):
@@ -152,7 +175,7 @@ def bridge(outer: list[Vector],inner: list[Vector],tree: BVHTree,masks: tuple[in
                 result=path(lower,upper,coords,False,deadline)
                 if result is None:
                     break
-                faces.extend(result[1])
+                faces.extend(result.faces)
             else:
                 if a[1]!=(a[0]+1)%n:
                     faces=[f[::-1] for f in faces]
@@ -168,4 +191,4 @@ def bridge(outer: list[Vector],inner: list[Vector],tree: BVHTree,masks: tuple[in
                             reflected[i]=len(coords)
                             coords.append(q)
                     faces.extend([tuple(reflected[v] for v in reversed_winding(f)) for f in faces])
-                yield coords,faces
+                yield Bridged(coords,faces)

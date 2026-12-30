@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: CC0-1.0
+[package]
+license = "CC0-1.0"
+name = "topopatch-crate-tests"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+autotests = false
+
+# The Rust tests of the computation crates. They link `topopatch-fill`, whose re-exports
+# give every lower module its `_analysis::<module>` path, so this binary compiles while the
+# engine crate is still compiling. Tests that need the engine crate are in `crates/tests`.
+[[test]]
+name = "crates"
+path = "../../../tests/native_crates.rs"
+
+[dev-dependencies]
+_analysis = { package = "topopatch-fill", path = "../fill" }
+blake3 = "1.8"
+# The candidate archive tests decompress what the engine wrote.
+flate2 = "1.1"
+# The polygon fit tests build their reference matrices.
+nalgebra = { version = "0.34", default-features = false, features = ["std"] }
+rayon = "1.11"
+topopatch-geometry = { path = "../../geometry" }

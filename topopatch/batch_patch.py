@@ -108,39 +108,14 @@ def clearly_valid_quads(layout: Patch, coordinates: NDArray[np.float32], normal:
     return clear
 
 
-def finish(layout: Patch, boundary: tuple[Point, ...], normal: Vector,
-           guide: surface.SurfaceGuide | surface.DomeGuide | None, strength: float,
-           status: surface.ProjectionStatus, masks: tuple[int, ...],
-           deadline: float | None) -> Patch:
-    """Project and validate a replacement before any native interior is removed."""
-    points = [Vector(p) for p in layout.points]
-    if not all(trials.valid([points[i] for i in face], normal, deadline) for face in layout.faces):
-        raise geometry.CircleRetry('Moving the existing vertices would fold or collapse a face near the border. '
-            + 'A fill that rebuilds the connections may work here.')
-    maps = tuple((mask, reflection.disk_mapping(
-        points, layout.faces, layout.boundary, mask, symmetry.MIRROR_DISTANCE,
-        lambda: geometry.check_deadline(deadline, 'matching reflected layout vertices'),
-        symmetry.SymmetryMismatch)) for mask in masks) if guide is not None else ()
-    movable = {i: points[i] for i in range(layout.boundary, len(points))}
-    shaped = (guide.project(
-        movable, strength, status,
-        check=lambda: geometry.check_deadline(deadline, 'projecting the new fill'),
-        deadline=deadline)
-              if guide is not None else movable)
-    shaped = symmetric_regions.project_correspondence(shaped, maps,
-                                                      lambda i: (*layout.points[i], i))
-    for i, co in shaped.items():
-        points[i] = co
-    points[:layout.boundary] = [Vector(p) for p in boundary]
-    target = Patch(layout.boundary, tuple((p.x, p.y, p.z) for p in points), layout.faces)
-    result = checked(target, normal, deadline)
-    if result is None:
-        raise geometry.CircleRetry('With this Goal Shape, a face collapses, crosses itself in '
-            + 'projection, or faces away from the patch. Try a different Goal Shape.')
-    return result
+@dataclass(frozen=True, slots=True)
+class Plane:
+    center: Vector
+    normal: Vector
+    """Unit length."""
 
 
-def plane(points: list[Vector], ids: set[int]) -> tuple[Vector, Vector]:
+def plane(points: list[Vector], ids: set[int]) -> Plane:
     center = sum(points, Vector())/len(points)
     normal = sum(((a-center).cross(b-center) for a, b in zip(points, points[1:]+points[:1])),
                  Vector())
@@ -149,7 +124,7 @@ def plane(points: list[Vector], ids: set[int]) -> tuple[Vector, Vector]:
         raise geometry.PatchProblem.from_indices(
             'The border does not define a stable plane. It may be nearly straight or its turns '
             + 'may cancel out.', ids)
-    return center, normal.normalized()
+    return Plane(center, normal.normalized())
 
 
 def facing(points: list[Vector], normal: Vector, deadline: float | None, masks: tuple[int, ...],
@@ -202,12 +177,18 @@ class Relax:
     center: Point
     normal: Point
 
-    def smooth(self, deadline: float | None, masks: tuple[int, ...] = ()) -> dict[int, Vector]:
-        """Smooth on the patch's own surface, moving exactly the vertices `project` would."""
+    def smooth(self, deadline: float | None,
+               maps: tuple[symmetric_regions.MaskMapping[int], ...] = ()) -> dict[int, Vector]:
+        """Smooth on the patch's own surface, moving exactly the vertices `project` would.
+
+        `maps` is the region's captured mirror pairing, by the vertices in `ids`.
+        """
         moving = set(self.movable)
+        rows = {v: i for i, v in enumerate(self.ids)}
         shaped = physical_relax.smooth(
-            Patch(self.boundary, self.points, self.faces), masks, deadline,
-            tuple(i for i in range(len(self.points)) if i not in moving), source_ids=self.ids)
+            Patch(self.boundary, self.points, self.faces), tuple(entry.mask for entry in maps), deadline,
+            tuple(i for i in range(len(self.points)) if i not in moving), source_ids=self.ids,
+            partners=tuple(tuple(rows[entry.mapping[v]] for v in self.ids) for entry in maps))
         return {i: Vector(p) for i, p in enumerate(shaped.points)}
 
     def plan(self, deadline: float | None, status: surface.ProjectionStatus,
@@ -223,15 +204,15 @@ class Relax:
         corners = np.array([v for face in self.faces for v in face], dtype=np.int32)
         coordinates = np.array(self.points, dtype=np.float32)
         polygons = [np.array(face, dtype=np.int32) for face in self.faces]
-        _, areas = outward.PolygonTable(polygons, np.empty(0, dtype=np.int32)).face_geometry(
-            coordinates)
+        areas = outward.PolygonTable(polygons, np.empty(0, dtype=np.int32)).face_geometry(
+            coordinates).areas
         bad_faces = [face for i, face in enumerate(self.faces) if areas.item(i) == 0]
         if bad_faces:
-            bad = {self.ids[v] for face in bad_faces for v in face if self.ids[v] >= 0}
+            bad = {self.ids[v] for face in bad_faces for v in face}
             raise geometry.PatchProblem.from_indices('Some original faces have zero area. These '
                 + 'faces cannot guide the replacement surface. Show Problem Vertices selects '
-                + 'their vertices. A replacement Interior with Goal Shape Flat can rebuild '
-                + 'them while keeping the rim.', bad)
+                + 'their vertices. A replacement Interior can rebuild them while keeping '
+                + 'the rim.', bad)
         guide = surface.SurfaceGuide.from_arrays(
             coordinates, offsets, corners, np.array(self.hidden_vertices, dtype=np.bool_),
             np.array(self.hidden_faces, dtype=np.bool_),
@@ -258,7 +239,7 @@ class Relax:
             scale = max((co-center).length for co in flat.values())
             context = diffusion.Context()
             context.extend([(p.x, p.y, p.z) for p in points],
-                           [(i, list(self.neighbors[i])) for i in self.movable])
+                           [diffusion.SourceRow(i, list(self.neighbors[i])) for i in self.movable])
             for i, position in context.solve_positions(
                     list(self.movable), flat, scale*1e-6, deadline).items():
                 points[i] = position
@@ -266,7 +247,7 @@ class Relax:
                    for face in self.faces):
             raise geometry.CircleRetry('Moving the existing vertices would fold or collapse a face near the border. '
                 + 'A fill that rebuilds the connections may work here.')
-        maps = tuple((mask, reflection.disk_mapping(
+        maps = tuple(symmetric_regions.MaskMapping(mask, reflection.disk_mapping(
             points, self.faces, self.boundary, mask, symmetry.MIRROR_DISTANCE,
             lambda: geometry.check_deadline(deadline, 'matching reflected layout vertices'),
             symmetry.SymmetryMismatch)) for mask in masks
@@ -277,7 +258,8 @@ class Relax:
             check=lambda: geometry.check_deadline(deadline, 'projecting the new fill'),
         deadline=deadline)
                   if guide is not None else movable)
-        shaped = symmetric_regions.project_correspondence(shaped, maps, lambda i: tuple(points[i]))
+        shaped = symmetric_regions.project_correspondence(
+            shaped, maps, lambda i: symmetric_regions.OrbitOrder.of(points[i]))
         for i, co in (shaped | fixed).items():
             points[i] = co
         if not all(trials.valid([points[i] for i in face], normal, deadline, native=True)

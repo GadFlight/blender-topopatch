@@ -66,16 +66,31 @@ class Skin:
                     zlib.compress(flags[indices].tobytes(), 1))
 
 
-def domains(source: BMesh) -> Iterator[tuple['AttributeDomain', BMLayerCollection[bytes],
-                                           Callable[[], Sequence[Element]]]]:
-    yield 'POINT', source.verts.layers.string, lambda: list(source.verts)
-    yield 'EDGE', source.edges.layers.string, lambda: list(source.edges)
-    yield 'FACE', source.faces.layers.string, lambda: list(source.faces)
-    yield 'CORNER', source.loops.layers.string, lambda: [v for f in source.faces for v in f.loops]
+@dataclass(frozen=True)
+class StringDomain:
+    """One mesh domain's string layers and a function listing its elements in row order."""
+    domain: AttributeDomain
+    layers: BMLayerCollection[bytes]
+    elements: Callable[[], Sequence[Element]]
+
+
+def domains(source: BMesh) -> Iterator[StringDomain]:
+    yield StringDomain('POINT', source.verts.layers.string, lambda: list(source.verts))
+    yield StringDomain('EDGE', source.edges.layers.string, lambda: list(source.edges))
+    yield StringDomain('FACE', source.faces.layers.string, lambda: list(source.faces))
+    yield StringDomain('CORNER', source.loops.layers.string,
+                       lambda: [v for f in source.faces for v in f.loops])
+
+
+@dataclass(frozen=True)
+class CustomLayers:
+    """A mesh's string layers and skin layers, captured as owned payloads."""
+    strings: tuple[Strings, ...]
+    skins: tuple[Skin, ...]
 
 
 def capture(source: BMesh, subset: Subset | None = None, *, capture_skin: bool = True
-            ) -> tuple[tuple[Strings, ...], tuple[Skin, ...]]:
+            ) -> CustomLayers:
     """Read exposed custom data without retaining native handles or another source copy."""
     strings: list[Strings] = []
     def elements(domain: AttributeDomain, build: Callable[[], Sequence[Element]]) -> Sequence[Element]:
@@ -90,11 +105,11 @@ def capture(source: BMesh, subset: Subset | None = None, *, capture_skin: bool =
         source.faces.ensure_lookup_table()
         faces = [source.faces[i] for i in integer_list(subset.faces)]
         return [c for f in faces for c in f.loops] if domain == 'CORNER' else faces
-    for domain, collection, build in domains(source):
-        if len(collection.values()) > 0:
-            selected = elements(domain, build)
-            strings.extend(Strings.pack(name, domain, [v[layer] for v in selected])
-                           for name, layer in collection.items())
+    for found in domains(source):
+        if len(found.layers.values()) > 0:
+            selected = elements(found.domain, found.elements)
+            strings.extend(Strings.pack(name, found.domain, [v[layer] for v in selected])
+                           for name, layer in found.layers.items())
     skin_layers = source.verts.layers.skin.items() if capture_skin else []
     skins: tuple[Skin, ...] = ()
     if len(skin_layers) > 0:
@@ -102,19 +117,19 @@ def capture(source: BMesh, subset: Subset | None = None, *, capture_skin: bool =
         vertices = (list(source.verts) if subset is None else
                     [source.verts[i] for i in integer_list(subset.vertices)])
         skins = tuple(Skin.pack(name, [v[layer] for v in vertices]) for name, layer in skin_layers)
-    return tuple(strings), skins
+    return CustomLayers(tuple(strings), skins)
 
 
 def apply(target: BMesh, strings: tuple[Strings, ...], skins: tuple[Skin, ...]) -> None:
     """Restore non-RNA payloads on an independent working mesh before publication."""
-    for domain, collection, build in domains(target):
+    for found in domains(target):
         for stored in strings:
-            if stored.domain == domain:
-                layer = collection.get(stored.name)
+            if stored.domain == found.domain:
+                layer = found.layers.get(stored.name)
                 if layer is None:
-                    layer = collection.new(stored.name)
+                    layer = found.layers.new(stored.name)
                 # Layer allocation can invalidate element wrappers; acquire them afterward.
-                for element, value in zip(build(), stored.rows(), strict=True):
+                for element, value in zip(found.elements(), stored.rows(), strict=True):
                     element[layer] = value
     for stored in skins:
         layer = target.verts.layers.skin.get(stored.name)

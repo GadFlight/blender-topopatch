@@ -6,8 +6,32 @@ from mathutils import Vector
 from .batch_data import Flags, Floats, Integers, MeshData, integer_list
 from .batch_repair import Context as RepairContext
 from . import geometry
+from .geometry_core import Coupling
 
 type Weights = np.ndarray[tuple[int], np.dtype[np.float64]]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRow:
+    """A vertex and its ordered neighbor vertices or incident source edges."""
+    vertex: int
+    neighbors: list[int]
+
+
+@dataclass(frozen=True, slots=True)
+class SystemKey:
+    """The request a packed diffusion system was built for."""
+    movable: tuple[int, ...]
+    tolerance: float
+    redistribute: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Assembly:
+    """A diffusion system ready to solve: row couplings, diagonal and right-hand side."""
+    adjacent: list[list[Coupling]]
+    diagonal: list[float]
+    rhs: list[Vector]
 
 
 def local_indices(rows: Integers, targets: Integers) -> Integers:
@@ -30,7 +54,7 @@ class System:
     weights: Weights
     external: np.ndarray[tuple[int], np.dtype[np.bool_]]
     diagonal: list[float]
-    adjacent: list[list[tuple[int, float]]]
+    adjacent: list[list[Coupling]]
 
 
 @dataclass
@@ -38,7 +62,7 @@ class Context:
     """Owned positions and disk-ordered rows support changed constraints on an unchanged source."""
     positions: Floats = field(default_factory=lambda: np.empty((0, 3), dtype=np.float32))
     rows: dict[int, list[int]] = field(default_factory=dict)
-    key: tuple[tuple[int, ...], float, bool] | None = None
+    key: SystemKey | None = None
     packed: System | None = None
     source_edges: Integers | None = None
     repair: RepairContext | None = None
@@ -51,7 +75,7 @@ class Context:
         for start in range(0, len(missing), 256):
             geometry.check_deadline(deadline, 'preparing diffusion neighbors')
             self.capture_edges(
-                [ (v, integer_list(data.vertex_edges.at(v))) for v in missing[start:start+256]])
+                [SourceRow(v, integer_list(data.vertex_edges.at(v))) for v in missing[start:start+256]])
 
     def distribute(self, data: MeshData, vertices: list[int], targets: dict[int, Vector],
                    tolerance: float, deadline: float | None) -> dict[int, Vector]:
@@ -77,22 +101,24 @@ class Context:
             return {}
         origin = sum(targets.values(), Vector())/len(targets)
         fixed = {v: position-origin for v, position in targets.items()}
-        adjacent, diagonal, rhs = self.assemble(movable, fixed, origin, tolerance, True)
-        rows = geometry.solve_diffusion(adjacent, diagonal, rhs, tolerance, deadline,
-                                        'distributing interior points')
+        assembly = self.assemble(movable, fixed, origin, tolerance, True)
+        rows = geometry.solve_diffusion(assembly.adjacent, assembly.diagonal, assembly.rhs, tolerance,
+                                        deadline, 'distributing interior points')
         return {v: origin+Vector(row) for v, row in zip(movable, rows, strict=True)}
 
-    def capture_edges(self, rows: list[tuple[int, list[int]]]) -> None:
-        """Supplement an owned source with disk order; never replace its positions/topology."""
+    def capture_edges(self, rows: list[SourceRow]) -> None:
+        """Supplement an owned source with disk order; never replace its positions/topology.
+
+        Each row's `neighbors` are its incident source edges."""
         assert self.source_edges is not None
         if not rows:
             return
-        vertices = np.array([v for v, _ in rows], dtype=np.int32)
-        if any(v in self.edge_rows for v, _ in rows) or len(np.unique(vertices)) != len(vertices):
+        vertices = np.array([row.vertex for row in rows], dtype=np.int32)
+        if any(row.vertex in self.edge_rows for row in rows) or len(np.unique(vertices)) != len(vertices):
             raise ValueError('Diffusion source rows must be captured only once')
-        counts = np.array([len(edges) for _, edges in rows], dtype=np.int32)
+        counts = np.array([len(row.neighbors) for row in rows], dtype=np.int32)
         owners = np.repeat(vertices, counts)
-        edge_ids = np.array([edge for _, edges in rows for edge in edges], dtype=np.int32)
+        edge_ids = np.array([edge for row in rows for edge in row.neighbors], dtype=np.int32)
         if (np.any(vertices < 0) or np.any(vertices >= len(self.positions))
                 or np.any(edge_ids < 0) or np.any(edge_ids >= len(self.source_edges))):
             raise ValueError('Diffusion rows do not belong to the captured input')
@@ -103,18 +129,18 @@ class Context:
         right: Flags = np.equal(second, owners)
         if not np.all(np.logical_or(left, right)):
             raise ValueError('Diffusion edge order does not match the captured topology')
-        self.edge_rows.update((vertex, edges.copy()) for vertex, edges in rows)
+        self.edge_rows.update((row.vertex, row.neighbors.copy()) for row in rows)
         self.key = None
         self.packed = None
 
-    def extend(self, positions: list[tuple[float, float, float]],
-               rows: list[tuple[int, list[int]]]) -> None:
+    def extend(self, positions: list[tuple[float, float, float]], rows: list[SourceRow]) -> None:
+        """Add vertex positions and rows whose `neighbors` are neighbor vertices."""
         if self.source_edges is not None:
             raise ValueError('An indexed diffusion source cannot acquire new vertex positions')
         if positions:
             self.positions = np.concatenate((self.positions, np.array(positions, dtype=np.float32)))
-        for vertex, neighbors in rows:
-            self.rows[vertex] = neighbors.copy()
+        for row in rows:
+            self.rows[row.vertex] = row.neighbors.copy()
         self.key = None
         self.packed = None
 
@@ -135,7 +161,7 @@ class Context:
                 end in zip(vertices, integer_list(counts), ends, strict=True)}
 
     def system(self, movable: list[int], tolerance: float, redistribute: bool) -> System:
-        key = tuple(movable), tolerance, redistribute
+        key = SystemKey(tuple(movable), tolerance, redistribute)
         if self.key == key and self.packed is not None:
             return self.packed
         rows = self.rows if self.source_edges is None else self.edge_rows
@@ -160,20 +186,20 @@ class Context:
         diagonal = np.zeros(len(movable))
         # add.at preserves source disk order, including float32 RHS accumulation below.
         np.add.at(diagonal, owners, weights)
-        adjacent: list[list[tuple[int, float]]] = [[] for _ in movable]
+        adjacent: list[list[Coupling]] = [[] for _ in movable]
         internal = columns >= 0
         internal_weights: Weights = weights[internal]
         for owner, column, weight in zip(integer_list(owners[internal]),
                                          integer_list(columns[internal]),
                                          internal_weights.tolist(), strict=True):
-            adjacent[owner].append((column, weight))
+            adjacent[owner].append(Coupling(column, weight))
         self.packed = System(owners, neighbors, weights, ~internal, diagonal.tolist(), adjacent)
         self.key = key
         return self.packed
 
     def assemble(
             self, movable: list[int], fixed: dict[int, Vector], origin: Vector, tolerance: float,
-            redistribute: bool) -> tuple[list[list[tuple[int, float]]], list[float], list[Vector]]:
+            redistribute: bool) -> Assembly:
         system = self.system(movable, tolerance, redistribute)
         neighbors = system.neighbors[system.external]
         values = (self.positions[neighbors]-np.array(tuple(origin),dtype=np.float32) if redistribute
@@ -190,4 +216,4 @@ class Context:
         values *= system.weights[system.external].astype(np.float32)[:,None]
         rhs = np.zeros((len(movable), 3), dtype=np.float32)
         np.add.at(rhs, system.owners[system.external], values)
-        return system.adjacent, system.diagonal, [Vector(row) for row in rhs.tolist()]
+        return Assembly(system.adjacent, system.diagonal, [Vector(row) for row in rhs.tolist()])

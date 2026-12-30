@@ -8,7 +8,7 @@ from .analysis_engine import installed, load_error
 from .development import clear
 from .capture_storage import invalidate, label as size_label
 from .preferences import addon_preferences, sidebar_settings
-from . import operation_ui
+from . import operation_ui, score_weights
 from .mesh_utils import RegistrationOption
 
 # Sibling add-ons share this tab by registering panels with the same category name; no code
@@ -96,14 +96,13 @@ class TopopatchPanel(Panel):
             row = layout.split(factor=.58)
             row.label(text='Max Search Time (s)')
             row.prop(context.scene, 'topopatch_search_seconds', text='')
-            row = layout.split(factor=.58)
-            row.label(text='Surface Fit Weight')
-            row.prop(context.scene, 'topopatch_surface_fit_weight', text='')
+            score_weights.draw(layout, context)
         layout.separator()
         layout.prop(preferences, 'development_capture', text='Auto Checkpoints')
         row = layout.row()
         row.enabled = installed()
         row.prop(preferences, 'python_only', text='Python Code Only')
+        layout.prop(preferences, 'least_stretch', text='Relax by Least Stretch')
         if load_error:
             layout.label(text='Rust load failed. Using Python.',icon='ERROR')
         layout.label(text=size_label())

@@ -5,8 +5,10 @@ from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from fnmatch import fnmatch
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from shutil import move, rmtree
 from time import monotonic
@@ -18,7 +20,7 @@ import bpy
 from bpy.types import Context, Operator
 from .analysis_engine import deployed_binary, using_native
 from .capture_lock import storage_access
-from .preferences import addon_preferences, trial_seconds
+from .preferences import addon_preferences, improved_matching, stretch_relaxation, trial_seconds
 from .mesh_utils import CandidateRefusal, RefusedInput
 
 ROOT = Path(__file__).resolve().parent / 'development-captures'
@@ -73,28 +75,74 @@ class Removal:
 
 _active: Recording | None = None
 _sources: dict[str, bytes] = {}
-# The frozen source last hashed and its digest: hashing it again on every recorded
-# operation would read several megabytes, including the engine binary.
-_digested: tuple[dict[str, bytes], str] | None = None
+@dataclass(frozen=True)
+class Digested:
+    """The frozen source last hashed and its digest: hashing it again on every recorded
+    operation would read several megabytes, including the Rust helper's binary."""
+    sources: dict[str, bytes]
+    digest: str
+
+
+_digested: Digested | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SourceFile:
+    """A source file's content as read, with the stamp that shows it is still current."""
+    modified: int
+    size: int
+    content: bytes
+
+
+# Registration runs on every enable; rereading an unchanged file (the Rust helper's binary
+# is about 18 MB) would cost most of an enable.
+_read: dict[str, SourceFile] = {}
+
+
+def frozen_folders(root: Path) -> dict[str, tuple[str, ...]]:
+    """Each directory whose source is frozen, relative to the package, with the name patterns
+    frozen from it. A packaged or extracted copy can lack the Rust source folders."""
+    crates = root / 'native/crates'
+    folders: dict[str, tuple[str, ...]] = {'': ('*.py',), 'native': ('Cargo.*', '*.toml')}
+    for crate in ('native', 'native/geometry', *(f'native/crates/{path.name}' for path in
+                  (sorted(crates.iterdir()) if crates.is_dir() else ()))):
+        _ = folders.setdefault(crate, ('Cargo.toml',))
+        folders[f'{crate}/src'] = ('*.rs',)
+    return {folder: patterns for folder, patterns in folders.items() if (root / folder).is_dir()}
+
+
+def current(path: str, stat: os.stat_result) -> bytes:
+    """The file's content, read again only when its modification time or size changed."""
+    known = _read.get(path)
+    if known is None or known.modified != stat.st_mtime_ns or known.size != stat.st_size:
+        with open(path, 'rb') as stream:
+            known = _read[path] = SourceFile(stat.st_mtime_ns, stat.st_size, stream.read())
+    return known.content
 
 
 def initialize() -> None:
     """Freeze the source at registration so later disk edits cannot mislabel a recording."""
     global _sources, _digested
     root = Path(__file__).parent
-    paths = [*root.glob('*.py'),
-             *root.glob('native/src/*.rs'), *root.glob('native/Cargo.*'),
-             *root.glob('native/*.toml'), *root.glob('native/geometry/Cargo.toml'),
-             *root.glob('native/geometry/src/*.rs')]
-    sources = {path.relative_to(root).as_posix(): path.read_bytes() for path in sorted(set(paths))}
+    found: dict[str, bytes] = {}
+    for folder, patterns in frozen_folders(root).items():
+        # On Windows a directory listing carries each file's stat without another system call.
+        with os.scandir(root / folder) as entries:
+            for entry in entries:
+                if entry.is_file() and any(fnmatch(entry.name, p) for p in patterns):
+                    found[f'{folder}/{entry.name}' if folder else entry.name] = current(
+                        entry.path, entry.stat())
+    sources = dict(sorted(found.items()))
     binary = deployed_binary()
     if binary is not None:
         # A running Blender retains its loaded engine after native/active.txt changes.
         version = binary.parent.name
-        sources[f'native/deployed/{version}/{binary.name}'] = binary.read_bytes()
+        sources[f'native/deployed/{version}/{binary.name}'] = current(str(binary), binary.stat())
         sources['native/active.txt'] = (version+'\n').encode('ascii')
-    _sources = sources
-    _digested = None
+    # Unchanged source keeps the frozen mapping, and with it the archive digest.
+    if sources != _sources:
+        _sources = sources
+        _digested = None
 
 
 def event(kind: str, **details: Json) -> None:
@@ -122,7 +170,8 @@ def rejection(error: BaseException) -> None:
 def refused_candidates(candidates: tuple[CandidateRefusal, ...]) -> list[Json]:
     return [dict(border=row.border, stage=row.stage, reason=row.message, reasons=row.reasons,
                  vertices=list(row.vertices), measured=None if row.measured is None else
-                 list(row.measured), diagnostic=row.diagnostic) for row in candidates]
+                 dict(reached=row.measured.reached, requested=row.measured.requested),
+                 diagnostic=row.diagnostic) for row in candidates]
 
 
 def archive_sources() -> Path:
@@ -131,7 +180,7 @@ def archive_sources() -> Path:
         if len(_sources) == 0:
             initialize()
         global _digested
-        if _digested is None or _digested[0] is not _sources:
+        if _digested is None or _digested.sources is not _sources:
             # Length prefixes keep name/content boundaries unambiguous, so different
             # sources cannot share one archive name.
             hashed = sha256()
@@ -139,8 +188,8 @@ def archive_sources() -> Path:
                 for part in (name.encode(), data):
                     hashed.update(len(part).to_bytes(8, 'little'))
                     hashed.update(part)
-            _digested = _sources, hashed.hexdigest()
-        digest = _digested[1]
+            _digested = Digested(_sources, hashed.hexdigest())
+        digest = _digested.digest
         archive = ROOT / (digest + '.zip')
         if not archive.exists():
             # Write beside the final name and rename: an interrupted write must not leave a
@@ -163,7 +212,9 @@ def manifest(context: Context, idname: str, options: dict[str, Json], archive: P
                 build=bpy.app.build_hash.decode(), executable=bpy.app.binary_path,
                 source_archive=archive.name, original_file=bpy.data.filepath, mode=context.mode,
                 active_object=context.object.name if context.object is not None else None,
-                native_analysis=using_native(), trial_seconds=trial_seconds(context), **details)
+                native_analysis=using_native(), exact_gap=improved_matching(context),
+                least_stretch=stretch_relaxation(context),
+                trial_seconds=trial_seconds(context), **details)
 
 
 def save_input(directory: Path) -> None:

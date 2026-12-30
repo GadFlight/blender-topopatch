@@ -18,11 +18,25 @@ class Route:
     fractions: tuple[float, ...] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Neighbor:
+    """A vertex joined to another by a visible edge, and that edge's length."""
+    vertex: int
+    length: float
+
+
+@dataclass(frozen=True, slots=True)
+class RouteKey:
+    """The guide and curve coordinates a retained route was found for."""
+    guide: tuple[int, ...]
+    curve: bytes
+
+
 @dataclass
 class Context:
     data: MeshData
     points: dict[int, Vector] = field(default_factory=dict)
-    adjacent: dict[int, tuple[tuple[int, float], ...]] = field(default_factory=dict)
+    adjacent: dict[int, tuple[Neighbor, ...]] = field(default_factory=dict)
     junctions: Flags = field(init=False)
     hidden: Flags = field(init=False)
     vertex_edges: Incidence = field(init=False)
@@ -32,7 +46,7 @@ class Context:
     corridor_rows: frozenset[int] = frozenset()
     step_key: tuple[int, ...] = ()
     has_steps: bool = False
-    route_key: tuple[tuple[int, ...], bytes] | None = None
+    route_key: RouteKey | None = None
     result: Route | None = None
 
     def point(self, vertex: int) -> Vector:
@@ -88,13 +102,13 @@ class Context:
             self.corridor_key = key
         return self.corridor_rows
 
-    def neighbors(self, vertex: int) -> tuple[tuple[int, float], ...]:
+    def neighbors(self, vertex: int) -> tuple[Neighbor, ...]:
         if vertex not in self.adjacent:
             source = self.data.source
             rows = [e for e in integer_list(self.vertex_edges.at(vertex))
                     if not source.flags['.hide_edge'].item(e)]
             ends = source.edges
-            self.adjacent[vertex] = tuple((ends.item(e, 1) if ends.item(e, 0) == vertex
+            self.adjacent[vertex] = tuple(Neighbor(ends.item(e, 1) if ends.item(e, 0) == vertex
                 else ends.item(e, 0), self.lengths.item(e)) for e in rows)
         return self.adjacent[vertex]
 
@@ -102,7 +116,7 @@ class Context:
               deadline: float | None, *, keep_stations: bool = True) -> Route:
         check_deadline(deadline, 'choosing existing edges for the path')
         coordinates = np.array([tuple(co) for co in curve], dtype=np.float32)
-        key = tuple(guide), coordinates.tobytes()
+        key = RouteKey(tuple(guide), coordinates.tobytes())
         if key != self.route_key or self.result is None:
             chain = edge_route(self, guide, curve, deadline)
             result = Route(tuple(chain), tuple(route_fractions(self, guide, chain))
@@ -180,9 +194,9 @@ def edge_route(context: Context, guide: list[int], curve: list[Vector],
     gap: dict[int, float] = {}
     station: dict[int, float] = {}
     for vertex in allowed:
-        index, distance = tree.closest(context.point(vertex))
-        gap[vertex] = distance
-        station[vertex] = index / (len(curve) - 1)
+        closest = tree.closest(context.point(vertex))
+        gap[vertex] = closest.distance
+        station[vertex] = closest.row / (len(curve) - 1)
     # One mesh edge advances about 1/len(guide) along the curve. A larger jump is a
     # shortcut, such as stepping straight from an open path's start to its adjacent end
     # or across the inside of a loop, so the route must progress along the curve. The
@@ -298,7 +312,8 @@ def _nearest_route(context: Context, start: int, goal: int, allowed: set[int],
             break
         if cost > best[vertex]:
             continue
-        for other, length in context.neighbors(vertex):
+        for neighbor in context.neighbors(vertex):
+            other, length = neighbor.vertex, neighbor.length
             if other not in allowed:
                 continue
             jump = abs(station[other] - station[vertex])

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: CC0-1.0
-use super::*;
-
+use _analysis::band_build::band_sectors::*;
+use _analysis::{budget::Budget, mesh_input::MeshInput};
+use std::collections::HashSet;
 /// A curved annulus between a 12-vertex inner rim and a 48-vertex outer rim, with a
 /// 24-vertex ring between them, triangulated by walking adjacent rings in angle order.
-fn unequal_annulus() -> (MeshInput, Vec<Vec<usize>>, Vec<usize>) {
+fn unequal_annulus() -> Annulus {
     let counts = [12, 24, 48];
     let starts = [0, 12, 36];
     let mut points = Vec::new();
@@ -36,29 +37,49 @@ fn unequal_annulus() -> (MeshInput, Vec<Vec<usize>>, Vec<usize>) {
         }
     }
     let face_total = faces.len();
-    let mesh = crate::splice::from_patch(points, faces).unwrap();
+    let mesh = _analysis::splice::from_patch(points, faces).unwrap();
     let face_ids = (0..face_total).collect();
     let rings = vec![(0..12).collect(), (36..84).collect()];
-    (mesh, rings, face_ids)
+    Annulus {
+        mesh,
+        rings,
+        faces: face_ids,
+    }
+}
+
+/// A test band: its mesh, the two rims and the selected faces between them.
+struct Annulus {
+    mesh: MeshInput,
+    rings: Vec<Vec<usize>>,
+    faces: Vec<usize>,
 }
 
 #[test]
 fn unequal_rims_divide_into_one_surface_disk_per_cut() {
-    let (mesh, rings, faces) = unequal_annulus();
+    let Annulus { mesh, rings, faces } = unequal_annulus();
     let budget = Budget::start(None);
-    assert!(crate::band_build::sector_rims(&rings));
-    let surface = Surface::new(&mesh, &rings, &faces, &budget).unwrap();
+    assert!(_analysis::band_build::sector_rims(&rings));
+    let surface = Surface::new(&mesh, &rings, &faces, &[], &budget)
+        .unwrap()
+        .unwrap();
     for cuts in CUT_COUNTS {
         let routes = surface.routes(&[cuts], &budget).unwrap();
         assert!(!routes.is_empty());
         let mut guided = 0;
         for route in &routes {
             assert_eq!(route.len(), cuts);
-            let Some((ctx, slots)) = surface.guide(route, 0.6, &budget).unwrap() else {
+            let Some(Guide {
+                context: ctx,
+                slots,
+                ..
+            }) = surface
+                .guide(route, 0.6, &Default::default(), &budget)
+                .unwrap()
+            else {
                 continue;
             };
             guided += 1;
-            assert_eq!(ctx.flags.hidden_faces.len(), slots.len());
+            assert_eq!(ctx.flags.hidden.faces.len(), slots.len());
             for slot in 0..cuts as i32 {
                 // Each sector is one disk on the source surface: V - E + F = 1.
                 let mine: Vec<_> = (0..slots.len()).filter(|&f| slots[f] == slot).collect();

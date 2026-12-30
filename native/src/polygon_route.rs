@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: CC0-1.0
 //! Polygon sides follow separate existing-edge routes, including reflected side pairs.
 use super::{Problem, RegionContext, selection};
+use crate::orbits::Member;
 use crate::{
     Point,
     budget::Budget,
@@ -15,8 +16,13 @@ use std::{
     cmp::Ordering,
     collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
 };
+/// A vertex a side route reaches at a cost. The heap pops the lowest cost first, then the
+/// lower vertex.
 #[derive(PartialEq)]
-struct Visit(f64, usize);
+struct Visit {
+    cost: f64,
+    vertex: usize,
+}
 impl Eq for Visit {}
 impl PartialOrd for Visit {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -25,7 +31,10 @@ impl PartialOrd for Visit {
 }
 impl Ord for Visit {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.0.total_cmp(&self.0).then(other.1.cmp(&self.1))
+        other
+            .cost
+            .total_cmp(&self.cost)
+            .then(other.vertex.cmp(&self.vertex))
     }
 }
 
@@ -40,20 +49,28 @@ fn neighbors(source: &RegionContext, v: usize) -> impl Iterator<Item = usize> + 
         .iter()
         .filter_map(move |&e| {
             let e = e as usize;
-            if source.flags.hidden_edges[e] != 0 || source.linked(e).len() > 2 {
+            if source.flags.hidden.edges[e] != 0 || source.linked(e).len() > 2 {
                 return None;
             }
             let [a, b] = source.ends(e);
             Some(if a == v { b } else { a })
         })
 }
+/// A side route stays where coordinate `axis` has the sign of `sign`: the side of a
+/// mirror plane its two corners lie on.
+#[derive(Clone, Copy)]
+struct Halfspace {
+    axis: usize,
+    sign: f64,
+}
+
 fn side(
     source: &RegionContext,
     start: usize,
     end: usize,
     blocked: &HashSet<usize>,
     hidden: &[bool],
-    halfspaces: &[(usize, f64)],
+    halfspaces: &[Halfspace],
     budget: &Budget,
 ) -> Result<Vec<usize>, Problem> {
     let first = source.point(start);
@@ -71,8 +88,11 @@ fn side(
     }
     let mut distances = HashMap::from([(start, 0.)]);
     let mut previous = HashMap::new();
-    let mut queue = BinaryHeap::from([Visit(0., start)]);
-    while let Some(Visit(cost, vertex)) = queue.pop() {
+    let mut queue = BinaryHeap::from([Visit {
+        cost: 0.,
+        vertex: start,
+    }]);
+    while let Some(Visit { cost, vertex }) = queue.pop() {
         budget.check()?;
         if distances[&vertex] != cost {
             continue;
@@ -89,9 +109,9 @@ fn side(
             if blocked.contains(&other)
                 || hidden[other]
                 || other != end
-                    && halfspaces
-                        .iter()
-                        .any(|&(a, sign)| f64::from(source.point(other)[a]) * sign <= 0.)
+                    && halfspaces.iter().any(|&Halfspace { axis, sign }| {
+                        f64::from(source.point(other)[axis]) * sign <= 0.
+                    })
             {
                 continue;
             }
@@ -109,7 +129,10 @@ fn side(
             if candidate < distances.get(&other).copied().unwrap_or(f64::INFINITY) {
                 distances.insert(other, candidate);
                 previous.insert(other, vertex);
-                queue.push(Visit(candidate, other));
+                queue.push(Visit {
+                    cost: candidate,
+                    vertex: other,
+                });
             }
         }
     }
@@ -121,6 +144,7 @@ pub(crate) fn route(
     source: &RegionContext,
     corners: &[usize],
     reflection: &mut SourceReflection,
+    damaged: bool,
     budget: &Budget,
 ) -> Result<Outline, Problem> {
     source.prepare(budget)?;
@@ -141,7 +165,7 @@ pub(crate) fn route(
                 reflection
                     .orbit(v, budget)?
                     .into_iter()
-                    .map(|(v, m)| (m, v))
+                    .map(|Member { row: v, mask: m }| (m, v))
                     .collect(),
             ))
         })
@@ -149,7 +173,7 @@ pub(crate) fn route(
     let masks: Vec<_> = reflection
         .orbit(corners[0], budget)?
         .into_iter()
-        .map(|(_, m)| m)
+        .map(|o| o.mask)
         .filter(|&m| {
             m != 0 && corners.iter().map(|v| maps[v][&m]).collect::<HashSet<_>>() == corner_set
         })
@@ -174,7 +198,10 @@ pub(crate) fn route(
                     && first[axis] * second[axis] >= 0.
                     && first[axis] + second[axis] != 0.
             })
-            .map(|axis| (axis, first[axis] + second[axis]))
+            .map(|axis| Halfspace {
+                axis,
+                sign: first[axis] + second[axis],
+            })
             .collect();
         let mut blocked: HashSet<_> = corner_set.union(&used).copied().collect();
         blocked.remove(&a);
@@ -187,7 +214,7 @@ pub(crate) fn route(
                 .map(|&v| {
                     reflection
                         .orbit(v, budget)
-                        .map(|orbit| orbit.into_iter().find(|(_, m)| *m == mask).unwrap().0)
+                        .map(|orbit| orbit.into_iter().find(|o| o.mask == mask).unwrap().row)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             if !side_keys.contains(&edge(image[0], *image.last().unwrap()))
@@ -254,11 +281,21 @@ pub(crate) fn route(
         );
     }
     let enclosure = if let Some(&first) = barriers.first() {
-        selection::smallest(source, first, &barriers, budget)?
+        if damaged {
+            selection::enclosed(source, first, &barriers, true, false, false, false, budget)?
+        } else {
+            selection::smallest(source, first, &barriers, budget)?
+        }
     } else {
         None
     };
-    let Some((faces, _)) = enclosure.filter(|(_, edges)| *edges == barriers) else {
+    let mut enclosed = enclosure
+        .filter(|enclosure| enclosure.boundary == barriers)
+        .map(|enclosure| enclosure.faces);
+    if enclosed.is_none() && damaged {
+        enclosed = selection::within(source, &barriers, budget)?;
+    }
+    let Some(faces) = enclosed else {
         return Err(Problem::message(
             "The routed sides do not enclose one filled patch without holes. Select corners around a single visible surface region.",
         ));
@@ -275,19 +312,23 @@ pub(crate) struct PolygonInput {
     pub constrained: bool,
 }
 impl PolygonInput {
+    /// With `damaged`, the outline can enclose stray and missing faces, which only
+    /// `selected_faces` and `hole_rims` accept.
     pub fn new(
         source: &RegionContext,
         maps: Maps,
         constrained: bool,
+        damaged: bool,
         budget: &Budget,
     ) -> Result<Self, Problem> {
         let vertices = source
             .flags
-            .selected_vertices
+            .selected
+            .vertices
             .iter()
             .enumerate()
             .filter_map(|(v, &selected)| {
-                (selected != 0 && source.flags.hidden_vertices[v] == 0).then_some(v)
+                (selected != 0 && source.flags.hidden.vertices[v] == 0).then_some(v)
             })
             .collect();
         let frame = crate::polygon_fit::ordered(source, vertices, budget)?;
@@ -298,7 +339,7 @@ impl PolygonInput {
                     .mesh
                     .vertex_edge_rows(v)
                     .iter()
-                    .any(|&e| source.flags.hidden_edges[e as usize] != 0)
+                    .any(|&e| source.flags.hidden.edges[e as usize] != 0)
         }) {
             return Err(Problem::message(
                 "A selected polygon corner touches hidden geometry. Reveal it first.",
@@ -310,13 +351,14 @@ impl PolygonInput {
             eligibility.open_rim,
             crate::reflection::MIRROR_DISTANCE,
         );
-        let outline = route(source, &frame.rows, &mut reflection, budget).map_err(|error| {
-            if matches!(error, Problem::Calculation(Error::Reflection)) {
-                Problem::SourceReflection(reflection.failed.expect("failed source orbit"))
-            } else {
-                error
-            }
-        })?;
+        let outline =
+            route(source, &frame.rows, &mut reflection, damaged, budget).map_err(|error| {
+                if matches!(error, Problem::Calculation(Error::Reflection)) {
+                    Problem::SourceReflection(reflection.failed.expect("failed source orbit"))
+                } else {
+                    error
+                }
+            })?;
         Ok(Self {
             source: source.shared(),
             frame,
@@ -333,6 +375,55 @@ impl PolygonInput {
     }
 }
 impl PolygonInput {
+    /// The outline of the selected corners, which can enclose missing faces, or none if it is
+    /// refused.
+    fn selected_outline(
+        source: &RegionContext,
+        maps: Maps,
+        budget: &Budget,
+    ) -> Result<Option<Self>, Problem> {
+        match Self::new(source, maps, true, true, budget) {
+            Ok(input) => Ok(Some(input)),
+            Err(
+                problem @ Problem::Calculation(Error::Timeout | Error::Cancelled | Error::Panicked),
+            ) => Err(problem),
+            Err(_) => Ok(None),
+        }
+    }
+    /// The faces inside the outline of the selected corners.
+    pub fn selected_faces(
+        source: &RegionContext,
+        maps: Maps,
+        budget: &Budget,
+    ) -> Result<BTreeSet<usize>, Problem> {
+        Ok(Self::selected_outline(source, maps, budget)?
+            .map(|input| input.outline.faces)
+            .unwrap_or_default())
+    }
+    /// The rims of the holes inside the outline of the selected corners and its mirror images.
+    /// An outline that is refused has none.
+    pub fn hole_rims(
+        source: &RegionContext,
+        maps: Maps,
+        budget: &Budget,
+    ) -> Result<Vec<Vec<usize>>, Problem> {
+        let Some(input) = Self::selected_outline(source, maps, budget)? else {
+            return Ok(Vec::new());
+        };
+        let Outline { sides, faces } = input.outline;
+        let mut ring: Vec<_> = sides
+            .iter()
+            .flat_map(|side| side[..side.len() - 1].iter().copied())
+            .collect();
+        if !source.winds_with(&ring, &faces) {
+            ring[1..].reverse();
+        }
+        let region = crate::region_context::route::Region {
+            ring,
+            faces: faces.into_iter().collect(),
+        };
+        super::images::rims_inside(source, vec![region], &input.maps, budget)
+    }
     /// Whether this outline still belongs to `source` and its mirror maps.
     pub(crate) fn reusable(&self, source: &RegionContext, constrained: bool, maps: &Maps) -> bool {
         self.constrained == constrained

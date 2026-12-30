@@ -3,36 +3,78 @@
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
-from heapq import heapify, heappop, heappush
 from math import ceil, floor, pow, sqrt
 from time import monotonic
 import sys
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from .fill_settings import AUTOMATIC
 from .surface_nearest import nearest_point, nearest_tied
-from .adaptive_topology import Patch, reflection_maps
+from .adaptive_topology import Patch, Point, reflection_maps, SlottedLayout
 from .batch_data import Surface
-from . import batch_meridian_rows, disk_partners
+from . import batch_meridian_rows, disk_partners, row_mesh
+from .batch_meridian_rows import RowFill as RowFill, RowInset as RowInset
 from .batch_face_checks import failures, valid_polygon
-from .geometry_core import (CalculationLimit, SolveFailure, check_deadline, solve_diffusion,
-                            triangle_indices)
+from .geometry_core import CalculationLimit, SolveFailure, check_deadline, triangle_indices
 from .material_contours import bridge_contours
 from .patch_intersections import triangles_clear
-from .surface import covers, project_rows, sampled_gap, surface_tolerance
+from .surface import covers, project_rows, surface_gap, surface_tolerance
 from .symmetry import MIRROR_DISTANCE
 
 type Floats = np.ndarray[tuple[int,...],np.dtype[np.float64]]
 type Indices = np.ndarray[tuple[int,...],np.dtype[np.intp]]
 type Cap = Callable[[list[int],list[Vector],list[tuple[int,...]],int],list[int]]
-type Verify = Callable[[int,list[Vector],list[tuple[int,...]],list[int],tuple[int,...],tuple[int,...],bool,
-                        list[int],float,Surface,float | None],tuple[Patch,tuple[int,...]] | None]
+type Verify = Callable[[int,list[Vector],list[tuple[int,...]],list[int],tuple[int,...],tuple[int,...],
+                        list[int],float,Surface,float | None],SlottedLayout | None]
+
+
+@dataclass(frozen=True,slots=True)
+class ReflectedSurface:
+    """A source half reflected onto the other side, and its symmetric rim points."""
+    surface: Surface
+    border: list[Vector]
+
+
+@dataclass(frozen=True,slots=True)
+class PlacedRows:
+    """Generated row points, the rim first, and the faces joining them."""
+    points: list[Vector]
+    faces: list[tuple[int,...]]
+
+
+@dataclass(frozen=True,slots=True)
+class RowCounts:
+    """The ring count of a station count, with the faces its cap and rim collar use."""
+    rows: int
+    core: int
+    collar: int
+
+
+@dataclass(frozen=True,slots=True)
+class RowChoice:
+    """One retried row layout: its station count, ring count and rim phase."""
+    width: int
+    rows: int
+    phase: int
 
 # A Surface Fit Target search asks each candidate to cover the surface (native
 # Budget.prefer_closer_rows). Transverse validation clears it and refuses afterwards.
 prefer_closer_rows=ContextVar('prefer_closer_rows',default=False)
-# Relative surface distance within which candidate tips tie (native TIP_TIE).
-TIP_TIE=1e-6
+
+
+@dataclass(frozen=True, slots=True)
+class TurnedRow:
+    """A row turned onto a contour, and its squared distance from the row it follows."""
+    cost: float
+    points: Floats
+
+
+@dataclass(frozen=True, slots=True)
+class Clipped:
+    """A corner of a clipped source triangle: its place, and its vertex or the number of its cut."""
+    point: Vector
+    vertex: int
 
 
 def rounded(value: float) -> int:
@@ -69,76 +111,6 @@ def lengths(a: Floats) -> Floats:
     return np.sqrt(np.asarray(np.sum(a*a,axis=1),dtype=np.float64))
 
 
-def field(points: Floats, triangles: Indices, boundary: int, deadline: float | None,
-          pole_axes: tuple[int,...]=()) -> tuple[Floats,int] | None:
-    """Harmonic heights from the rim (0) to the farthest interior point (1). With mirror
-    planes the tip lies on all of them."""
-    edges: dict[tuple[int,int],float]={}
-    p=points[triangles]
-    for k in range(3):
-        i,j=(k+1)%3,(k+2)%3
-        a,b=p[:,i]-p[:,k],p[:,j]-p[:,k]
-        den=lengths(np.asarray(np.cross(a,b),dtype=np.float64))
-        cot: Floats=np.divide(np.asarray(np.sum(a*b,axis=1),dtype=np.float64),den,out=np.zeros_like(den),where=den>0)
-        for (u,v),w in zip(ids(triangles[:,[i,j]]),values(cot)):
-            key=(min(u,v),max(u,v))
-            edges[key]=edges.get(key,0.)+w
-    count=len(points)
-    neighbors: list[list[tuple[int,float]]]=[[] for _ in range(count)]
-    for i,j in edges:
-        span=float(np.linalg.norm(np.asarray(points[i]-points[j],dtype=np.float64)))
-        neighbors[i].append((j,span))
-        neighbors[j].append((i,span))
-    if any(not neighbors[i] for i in range(boundary)):
-        return None
-    distances=[0.]*boundary+[float('inf')]*(count-boundary)
-    queue=[(0.,i) for i in range(boundary)]
-    heapify(queue)
-    while queue:
-        check_deadline(deadline,'measuring distance along the selected surface')
-        distance,i=heappop(queue)
-        if distance>distances[i]:
-            continue
-        for j,span in neighbors[i]:
-            candidate=distance+span
-            if candidate<distances[j]:
-                distances[j]=candidate
-                heappush(queue,(candidate,j))
-    # Adding zero turns -0.0 into 0.0: a mirror-plane point's signed zero depends on
-    # arithmetic history, and its sign bit would otherwise outrank every other bit.
-    bits=(points.astype(np.float32)+np.float32(0.)).view(np.uint32)
-    eligible=[i for i in range(boundary,count) if np.isfinite(distances[i])
-              and all(points.item(i,axis)==0. for axis in pole_axes)]
-    if not eligible:
-        return None
-    # Symmetric candidates differ only by rounding in their path lengths, and the two
-    # implementations' working surfaces differ in the last float32 bits. Points within
-    # TIP_TIE of the farthest tie, and the larger coordinate bits decide, as in native
-    # transverse_rows::harmonic.
-    farthest=max(distances[i] for i in eligible)
-    tip=max((i for i in eligible if distances[i]>=farthest*(1-TIP_TIE)),
-            key=lambda i:(bits.item(i,0),bits.item(i,1),bits.item(i,2)))
-    # A second mirror cut can leave unused IDs from the first cut. Keep
-    # the original indexing for correspondence without adding singular rows.
-    diag=[0. if row else 1. for row in neighbors]
-    adjacent: list[list[tuple[int,float]]]=[[] for _ in range(count)]
-    rhs=np.zeros(count)
-    for (a,b),w in edges.items():
-        w=max(1e-8,w)
-        for i,j in ((a,b),(b,a)):
-            if i>=boundary and i!=tip:
-                diag[i]+=w
-                if j==tip:
-                    rhs[i]+=w
-                elif j>=boundary:
-                    adjacent[i].append((j,w))
-    diag[:boundary]=[1.]*boundary
-    diag[tip]=rhs[tip]=1.
-    sol=solve_diffusion(adjacent,diag,[Vector((v,0,0)) for v in values(rhs)],1e-10,
-                        deadline,'measuring transverse surface sections')
-    return np.asarray(sol)[:,0],tip
-
-
 def stations(path: Floats, samples: Floats, guide: Floats, axes: tuple[int,...],
              deadline: float | None, mirror: bool=False) -> Floats | None:
     """Stations on a closed contour nearest the previous row. On a mirrored disk (`mirror`)
@@ -162,7 +134,7 @@ def stations(path: Floats, samples: Floats, guide: Floats, axes: tuple[int,...],
         if len(seam)==2 and len(crossings)==2:
             first,second=seam
             split=samples.item(second)-samples.item(first)
-            options: list[tuple[float,Floats]]=[]
+            options: list[TurnedRow]=[]
             for start,end in ((crossings[0],crossings[1]),(crossings[1],crossings[0])):
                 for sign in (1.,-1.):
                     first_arc=((end-start)*sign)%1.
@@ -172,9 +144,9 @@ def stations(path: Floats, samples: Floats, guide: Floats, axes: tuple[int,...],
                     row=at(start+sign*offset).astype(np.float32).astype(np.float64)
                     row[first,axis]=row[second,axis]=0.
                     cost=float(np.sum((row-guide.astype(np.float32))**2))
-                    options.append((cost,row))
+                    options.append(TurnedRow(cost,row))
             # The first of equal costs, as the engine's strict comparison keeps it.
-            return min(options,key=lambda option:option[0])[1]
+            return min(options,key=lambda option:option.cost).points
     if mirror:
         return None
     n=len(samples)
@@ -258,13 +230,14 @@ def fit_coverage(points: list[Vector],faces: list[tuple[int,...]],boundary: int,
         for k,sample in enumerate(guide.samples):
             if k%128==0:
                 check_deadline(deadline,'measuring folded surface coverage')
-            (hit,_,f,distance),tied=nearest_tied(tree,sample)
+            found=nearest_tied(tree,sample)
+            hit,f,distance=found.nearest.location,found.nearest.index,found.nearest.distance
             if hit is None or f is None or distance is None:
                 return False
             # A sample nearest an edge or corner shared by several triangles corrects the one
             # whose corners sum largest in x, then y, then z, so no spatial tree's tie order
             # picks it.
-            chosen=max((t for _,_,t,_ in tied),key=lambda t:tuple(
+            chosen=max((t.index for t in found.tied),key=lambda t:tuple(
                 sum(float(points[v][k]) for v in triangles[t]) for k in range(3)))
             support=triangles[chosen]
             if distance>limit*.96:
@@ -278,7 +251,8 @@ def fit_coverage(points: list[Vector],faces: list[tuple[int,...]],boundary: int,
             if k%128==0:
                 check_deadline(deadline,'measuring folded surface coverage')
             p=sum((points[i] for i in ids),Vector())/len(ids)
-            hit,_,_,distance=nearest_point(guide.tree,p)
+            nearest=nearest_point(guide.tree,p)
+            hit,distance=nearest.location,nearest.distance
             if hit is None or distance is None:
                 return False
             correct(ids,p,hit,distance)
@@ -321,48 +295,59 @@ def normalized32(vectors: np.ndarray[tuple[int,int],np.dtype[np.float32]]
     return (vectors*inverse.astype(np.float32)[:,None]).astype(np.float32)
 
 
-def working_surface(source: Surface, boundary: int, axes: tuple[int,...],
-                    deadline: float | None) -> Surface | None:
-    """Smooth the folded surface twice for contour placement, keeping the rim, creases
-    and mirror-plane points where they are."""
-    coords=np.asarray(source.points,dtype=np.float32)
-    tri=np.asarray(source.triangles,dtype=np.intp)
-    fixed=np.zeros(len(coords),dtype=bool)
-    fixed[:boundary]=True
-    for axis in axes:
-        fixed|=np.abs(coords[:,axis].astype(np.float64))<=MIRROR_DISTANCE
-    p=coords[tri]
-    normals=normalized32(np.cross(p[:,1]-p[:,0],p[:,2]-p[:,0]).astype(np.float32))
-    seen: dict[tuple[int,int],int]={}
-    neighbors: list[set[int]]=[set() for _ in range(len(coords))]
-    for t,(a,b,c) in enumerate(ids(tri)):
-        if t%256==0:
-            check_deadline(deadline,'smoothing the working surface')
-        for u,v,w in ((a,b,c),(b,c,a),(c,a,b)):
-            edge=(min(u,v),max(u,v))
-            other=seen.get(edge)
-            seen[edge]=t
-            # A crease between the faces on one edge stays fixed.
-            if other is not None and float(np.sum(normals[t,:]*normals[other,:],dtype=np.float32))<.8:
-                fixed[u]=fixed[v]=True
-            neighbors[u].update((v,w))
-    points=coords.astype(np.float64)
-    moving=[i for i in range(len(coords)) if neighbors[i] and not fixed[i]]
-    for _ in range(2):
-        check_deadline(deadline,'smoothing the working surface')
-        mean=np.asarray([np.mean(points[sorted(neighbors[i])],axis=0) for i in moving],dtype=np.float64)
-        updated=points.copy()
-        if moving:
-            updated[moving]=f32_mix(points[moving],mean.astype(np.float32).astype(np.float64),.5)
-        points=updated
-    xyz=tuple((points.item(k,0),points.item(k,1),points.item(k,2)) for k in range(len(points)))
-    return Surface(xyz,source.triangles,BVHTree.FromPolygons(xyz,source.triangles,all_triangles=True))
+@dataclass(frozen=True,slots=True)
+class RimGrids:
+    """The rectangular grids an even rim can carry, by corner station and width. On a mirrored
+    rim a grid must be its own mirror image, with the mirror plane through the middle of two
+    opposite sides: any other puts the plane across faces. So the mirror leaves one width to
+    each corner station."""
+    half: int
+    mirror: int | None
+    """The sum of two mirrored stations, modulo half the rim."""
+
+    def widths(self,corner: int) -> range:
+        """The widths a grid cornered at `corner` can have."""
+        if self.mirror is None:
+            return range(1,self.half)
+        width=(self.mirror-2*corner)%self.half
+        return range(max(width,1),width+1)
+
+
+@dataclass(frozen=True,slots=True)
+class RimCorners:
+    """Grid corners for an even rim: the first corner, the stations from one corner to the
+    next, each half-rim position's summed turn with its opposite vertex, and the grids the
+    rim can carry."""
+    start: int
+    width: int
+    bends: list[float]
+    grids: RimGrids
+
+
+@dataclass(frozen=True,slots=True,order=True)
+class Alternative:
+    """A retried row layout ranked by face-count error, as transverse_rows' Alternative.
+
+    Ordering compares the fields in declaration order.
+    """
+    count_error: float
+    width_change: int
+    phase: int
+    width: int
+    rows: int
 
 
 @dataclass(frozen=True)
 class Correspondence:
     rim: tuple[int,...]
     partners: tuple[int,...]
+
+
+@dataclass(frozen=True,slots=True)
+class AxisCorrespondence:
+    """The source disk's exact reflection across one mirror axis (0, 1 or 2)."""
+    axis: int
+    pairs: Correspondence
 
 
 def correspondence(source: Surface, boundary: int, polygons: list[tuple[int,...]], mask: int,
@@ -384,8 +369,14 @@ def correspondence(source: Surface, boundary: int, polygons: list[tuple[int,...]
     return Correspondence(rim,tuple(mapping))
 
 
+@dataclass(frozen=True,slots=True)
+class ImageOf:
+    """The reflection of a source vertex that has no captured partner."""
+    vertex: int
+
+
 def symmetric_surface(source: Surface, rim: list[Vector], pairs: Correspondence, axis: int,
-                      deadline: float | None) -> tuple[Surface,list[Vector]] | None:
+                      deadline: float | None) -> ReflectedSurface | None:
     """The positive half of the source reflected onto the negative side, so both sides of
     the contour solve share identical triangles. Only the true rim bounds the field; the
     returned surface lists the symmetric rim first."""
@@ -405,19 +396,21 @@ def symmetric_surface(source: Surface, rim: list[Vector], pairs: Correspondence,
             border[pairs.rim[v]]=mirror(q)
     points=list(source.points)
     points[:len(border)]=[(p.x,p.y,p.z) for p in border]
-    ids={i:i for i in range(len(points))}
+    ids: dict[int | ImageOf,int]={i:i for i in range(len(points))}
     faces: list[tuple[int,int,int]]=[]
     cuts: dict[tuple[int,int],int]={}
-    def index(p: Vector,v: int,reflect: bool) -> int:
+    def index(corner: Clipped,reflect: bool) -> int:
+        p,v=corner.point,corner.vertex
+        key: int | ImageOf = v
         if reflect and p[axis]!=0.:
             p=mirror(p)
-            v=pairs.partners[v] if v<len(pairs.partners) else -1-v
-        if v not in ids:
-            ids[v]=len(points)
+            key=pairs.partners[v] if v<len(pairs.partners) else ImageOf(v)
+        if key not in ids:
+            ids[key]=len(points)
             points.append((p.x,p.y,p.z))
-        elif ids[v]>=len(rim):
-            points[ids[v]]=(p.x,p.y,p.z)
-        return ids[v]
+        elif ids[key]>=len(rim):
+            points[ids[key]]=(p.x,p.y,p.z)
+        return ids[key]
     for count,(i,j,k) in enumerate(source.triangles):
         if count%256==0:
             check_deadline(deadline,'reflecting the source surface')
@@ -425,11 +418,11 @@ def symmetric_surface(source: Surface, rim: list[Vector], pairs: Correspondence,
         tri=[snap(v) for v in vertices]
         if not any(p[axis]>0. for p in tri):
             continue
-        clipped: list[tuple[Vector,int]]=[]
+        clipped: list[Clipped]=[]
         for m in range(3):
             a,b=tri[m],tri[(m+1)%3]
             if a[axis]>=0.:
-                clipped.append((a,vertices[m]))
+                clipped.append(Clipped(a,vertices[m]))
             if (a[axis]<0.<b[axis]) or (a[axis]>0.>b[axis]):
                 lo,hi=(a,b) if a[axis]<0. else (b,a)
                 t=-lo[axis]/(hi[axis]-lo[axis])
@@ -437,14 +430,15 @@ def symmetric_surface(source: Surface, rim: list[Vector], pairs: Correspondence,
                 p[axis]=0.
                 u,v=vertices[m],vertices[(m+1)%3]
                 cut=cuts.setdefault((min(u,v),max(u,v)),max(len(source.points),len(pairs.partners))+len(cuts))
-                clipped.append((p,cut))
+                clipped.append(Clipped(p,cut))
         for m in range(1,len(clipped)-1):
             a,b,c=clipped[0],clipped[m],clipped[m+1]
-            faces.extend(((index(*a,False),index(*b,False),index(*c,False)),
-                          (index(*a,True),index(*c,True),index(*b,True))))
+            faces.extend(((index(a,False),index(b,False),index(c,False)),
+                          (index(a,True),index(c,True),index(b,True))))
     if not faces or not any(p[axis]==0. for p in border):
         return None
-    return Surface(tuple(points),tuple(faces),BVHTree.FromPolygons(points,faces,all_triangles=True)),border
+    return ReflectedSurface(Surface(tuple(points),tuple(faces),
+                                    BVHTree.FromPolygons(points,faces,all_triangles=True)),border)
 
 
 def face_normal(points: list[Vector], face: tuple[int,...]) -> Vector:
@@ -455,6 +449,14 @@ def face_normal(points: list[Vector], face: tuple[int,...]) -> Vector:
     for a,b in zip(corners,corners[1:]+corners[:1]):
         total+=np.asarray(np.cross(a,b),dtype=np.float64)
     return Vector(values(normalized32(np.asarray([total],dtype=np.float32)).astype(np.float64)))
+
+
+@dataclass(frozen=True, slots=True)
+class Separation:
+    """Rows with fewer contacts: what the move cost, the moved points and the pairs still touching."""
+    cost: float
+    points: list[Vector]
+    touching: set[tuple[int,int]]
 
 
 def separate_rows(points: list[Vector], faces: list[tuple[int,...]], boundary: int, width: float,
@@ -474,7 +476,7 @@ def separate_rows(points: list[Vector], faces: list[tuple[int,...]], boundary: i
         return None
     while pairs:
         a,b=min(pairs)
-        best: tuple[float,list[Vector],set[tuple[int,int]]] | None=None
+        best: Separation | None=None
         for moving,fixed in ((a,b),(b,a)):
             wall=faces[fixed]
             origin=sum((coords[v] for v in wall),Vector())/len(wall)
@@ -493,22 +495,22 @@ def separate_rows(points: list[Vector], faces: list[tuple[int,...]], boundary: i
                         break
                     trial[v]=trial[v]+normal*(direction*step)
                     cost+=step*step
-                if (not possible or cost==0. or (best is not None and cost>=best[0])
+                if (not possible or cost==0. or (best is not None and cost>=best.cost)
                         or not all(valid_polygon([trial[v] for v in f]) for f in faces)):
                     continue
                 remaining=contacts(trial)
                 if len(remaining)<len(pairs):
-                    best=(cost,trial,remaining)
+                    best=Separation(cost,trial,remaining)
         if best is None:
             return None
-        _,coords,pairs=best
+        coords,pairs=best.points,best.touching
     return coords
 
 
 def variable_rows(rim: list[Vector], section: Callable[[float],Floats | None], source: Surface,
                   target: float, rows: int, cap: Cap,
-                  corners: Callable[[list[Vector]],tuple[int,int,list[float]]],
-                  deadline: float | None) -> tuple[list[Vector],list[tuple[int,...]]] | None:
+                  corners: Callable[[list[Vector]],RimCorners],
+                  deadline: float | None) -> PlacedRows | None:
     """Fill a sweep whose width changes along its length. Each measured contour owns its
     own stations and the two neighboring contours are stitched in 3D."""
     width=sqrt(source.area/target)
@@ -544,32 +546,31 @@ def variable_rows(rim: list[Vector], section: Callable[[float],Floats | None], s
             return None
         outer=list(range(start,start+size))
     before_cap=len(points)
-    _,cap_width,_=corners([points[i] for i in outer])
+    cap_width=corners([points[i] for i in outer]).width
     _ = cap(outer,points,faces,cap_width)
     for i in range(before_cap,len(points)):
-        hit=nearest_point(source.tree,points[i])[0]
+        hit=nearest_point(source.tree,points[i]).location
         if hit is None:
             return None
         points[i]=hit
-    return points,faces
+    return PlacedRows(points,faces)
 
 
 def build(source: Surface, boundary: int, target: float, masks: tuple[int,...],
-          axes: tuple[int,...], relax: bool, deadline: float | None, cap: Cap, verify: Verify,
-          inset: tuple[bool,int] | None=None, *, clear: Callable[[Patch],bool] | None=None,
+          axes: tuple[int,...], deadline: float | None, cap: Cap, verify: Verify,
+          inset: RowInset | None=None, *, clear: Callable[[Patch],bool] | None=None,
           join: Callable[[Patch,float | None],Patch | None] | None=None,
-          corners: Callable[[list[Vector]],tuple[int,int,list[float]]] | None=None,
+          corners: Callable[[list[Vector]],RimCorners] | None=None,
           polygons: list[tuple[int,...]] | None=None, normal: Vector | None=None,
-          density: bool=True, reflected_only: bool=False
-          ) -> tuple[Patch,int] | None:
+          density: bool=True) -> RowFill | None:
     """Rings between harmonic contours from the rim to the distal tip, as native
     transverse_rows::build. `clear` checks the kept exterior, `join` repairs crossings with
     it, and `corners` places a variable sweep's cap. With the source `polygons` and region
     `normal`, a disk symmetric under each single-axis mask is filled with exactly mirrored
     rings first: along meridian sections, else on its reflected half. `density` is whether
-    `target` comes from a Density request; `reflected_only` skips the unmirrored plan."""
+    `target` comes from a Density request."""
     coords=np.asarray(source.points,dtype=np.float64)
-    if boundary<4 or boundary%2 or len(coords)<=boundary or target<=0 or target>65536:
+    if boundary<4 or boundary%2 or target<=0 or target>65536:
         return None
     rim=coords[:boundary]
     center=np.asarray(np.mean(rim,axis=0),dtype=np.float64)
@@ -579,47 +580,46 @@ def build(source: Surface, boundary: int, target: float, masks: tuple[int,...],
     # for the mirrored disk alone on a shallow mirrored one.
     scale=sqrt(sum(v*v for v in values(rim_normal)))
     depth=max(values(np.abs(np.asarray((coords-center)@rim_normal,dtype=np.float64))))
-    if not is_folded(source,boundary) and depth<=per/(2*np.pi)*scale:
-        if not masks or depth<=MIRROR_DISTANCE*scale:
-            return None
-        reflected_only=True
+    reflected_only=not is_folded(source,boundary) and depth<=per/(2*np.pi)*scale
+    if reflected_only and (not masks or depth<=MIRROR_DISTANCE*scale):
+        return None
     def run(physical: Surface, axes_: tuple[int,...], mirror_axis: int | None,
-            mirrors: list[tuple[int,Correspondence]]) -> tuple[Patch,int] | None:
-        return planned(physical,boundary,target,masks,axes_,relax,inset,cap,verify,clear,join,
+            mirrors: list[AxisCorrespondence]) -> RowFill | None:
+        return planned(physical,boundary,target,masks,axes_,inset,cap,verify,clear,join,
                        corners,mirror_axis,mirrors,density,deadline)
     border=vectors(rim)
-    mirrors: list[tuple[int,Correspondence]]=[]
+    mirrors: list[AxisCorrespondence]=[]
     if polygons is not None:
         for mask in masks:
             if mask.bit_count()==1:
                 pairs=correspondence(source,boundary,polygons,mask,deadline)
                 if pairs is not None:
-                    mirrors.append((mask.bit_length()-1,pairs))
+                    mirrors.append(AxisCorrespondence(mask.bit_length()-1,pairs))
     covered=0
-    for axis,_ in mirrors:
-        covered|=1<<axis
+    for mirror in mirrors:
+        covered|=1<<mirror.axis
     if mirrors and normal is not None and all(mask&~covered==0 for mask in masks):
-        axis,pairs=mirrors[0]
+        axis,pairs=mirrors[0].axis,mirrors[0].pairs
         made=batch_meridian_rows.build(source,border,pairs.rim,axis,
-            [(k,other.rim) for k,other in mirrors[1:]],normal,masks,axes,density,target,relax,
-            inset,cap,verify,clear,deadline)
+            [batch_meridian_rows.AxisPartners(other.axis,other.pairs.rim) for other in mirrors[1:]],
+            normal,masks,axes,density,target,inset,cap,verify,clear,deadline)
         if made is not None:
             return made
         reflected=symmetric_surface(source,border,pairs,axis,deadline)
-        for k,other in mirrors[1:]:
+        for other in mirrors[1:]:
             if reflected is None:
                 break
-            surface,edge=reflected
-            reflected=symmetric_surface(surface,edge,other,k,deadline)
+            reflected=symmetric_surface(reflected.surface,reflected.border,other.pairs,other.axis,
+                                        deadline)
         if reflected is not None:
-            result=run(reflected[0],(axis,),axis,mirrors)
+            result=run(reflected.surface,(axis,),axis,mirrors)
             if result is not None:
-                layout,rows=result
+                layout=result.fill
                 points=[*border,*map(Vector,layout.points[boundary:])]
-                checked=verify(boundary,points,list(layout.faces),[],masks,axes,False,[],
+                checked=verify(boundary,points,list(layout.faces),[],masks,axes,[],
                                source.area,source,deadline)
                 if checked is not None:
-                    return checked[0],rows
+                    return RowFill(checked.layout,result.rows)
     if reflected_only:
         return None
     return run(source,axes,None,[])
@@ -640,38 +640,49 @@ def is_folded(physical: Surface, boundary: int) -> bool:
 
 
 def planned(physical: Surface, boundary: int, target: float, masks: tuple[int,...],
-            axes: tuple[int,...], relax: bool, inset: tuple[bool,int] | None, cap: Cap,
+            axes: tuple[int,...], inset: RowInset | None, cap: Cap,
             verify: Verify, clear: Callable[[Patch],bool] | None,
             join: Callable[[Patch,float | None],Patch | None] | None,
-            corners: Callable[[list[Vector]],tuple[int,int,list[float]]] | None,
-            mirror_axis: int | None, mirrors: list[tuple[int,Correspondence]], density: bool,
-            deadline: float | None) -> tuple[Patch,int] | None:
+            corners: Callable[[list[Vector]],RimCorners] | None,
+            mirror_axis: int | None, mirrors: list[AxisCorrespondence], density: bool,
+            deadline: float | None) -> RowFill | None:
     """The engine's plan: on a folded or mirrored surface, place rows on the smoothed working
     surface and transfer them, then try the measured surface directly."""
     folded=is_folded(physical,boundary)
-    def run(surface: Surface, transfer: bool) -> tuple[Patch,int] | None:
-        return plan(surface,physical,boundary,target,masks,axes,relax,inset,folded,transfer,
+    mesh=row_mesh.refine([row_mesh.single(p) for p in physical.points],
+                         [(a,b,c) for a,b,c in physical.triangles],deadline)
+    fixed=set(mesh.spread({v:0. for v in range(boundary)},lambda a,b:0.))
+    def run(measure: list[Point], transfer: bool) -> RowFill | None:
+        try:
+            pole=row_mesh.pole(measure,mesh.points,mesh.triangles,fixed,[m.axis for m in mirrors],deadline)
+        except SolveFailure:
+            return None
+        if pole is None:
+            return None
+        return plan(pole,physical,boundary,target,masks,axes,inset,folded,transfer,
                     cap,verify,clear,join,corners,deadline,mirror_axis=mirror_axis,
                     mirrors=mirrors,density=density)
     if folded or mirror_axis is not None:
-        simplified=working_surface(physical,boundary,axes,deadline)
-        if simplified is not None:
-            return run(simplified,True) or run(physical,False)
-    return run(physical,False)
+        made=run(row_mesh.smoothed(mesh,fixed,axes,MIRROR_DISTANCE,deadline),True)
+        if made is not None:
+            return made
+    return run(mesh.points,False)
 
 
-def plan(source: Surface, physical: Surface, boundary: int, target: float, masks: tuple[int,...],
-         axes: tuple[int,...], relax: bool, inset: tuple[bool,int] | None, folded: bool,
+def plan(pole: row_mesh.Pole, physical: Surface, boundary: int, target: float, masks: tuple[int,...],
+         axes: tuple[int,...], inset: RowInset | None, folded: bool,
          transfer: bool, cap: Cap, verify: Verify, clear: Callable[[Patch],bool] | None,
          join: Callable[[Patch,float | None],Patch | None] | None,
-         corners: Callable[[list[Vector]],tuple[int,int,list[float]]] | None,
+         corners: Callable[[list[Vector]],RimCorners] | None,
          deadline: float | None, *, mirror_axis: int | None=None,
-         mirrors: list[tuple[int,Correspondence]] | None=None, density: bool=True
-         ) -> tuple[Patch,int] | None:
-    """Place rows on `source`, then check them against `physical`; `transfer` moves each
-    point to the same barycentric place on the physical triangle. On a reflected disk
-    (`mirror_axis`) every row pairs exactly across the plane."""
+         mirrors: list[AxisCorrespondence] | None=None, density: bool=True
+         ) -> RowFill | None:
+    """Place rows on the refined surface `pole` rises over, then check them against `physical`;
+    `transfer` moves each point to the same barycentric place on the unsmoothed surface. On a
+    reflected disk (`mirror_axis`) every row pairs exactly across the plane."""
     mirrors=mirrors or []
+    source=Surface(tuple(pole.points),tuple(pole.triangles),
+                   BVHTree.FromPolygons(pole.points,pole.triangles,all_triangles=True))
     coords=np.asarray(source.points,dtype=np.float64)
     tri=np.asarray(source.triangles,dtype=np.intp)
     rim=coords[:boundary]
@@ -682,20 +693,14 @@ def plan(source: Surface, physical: Surface, boundary: int, target: float, masks
     if mirror_axis is None and inset is None and target<n//4*(n//2-n//4)+4*n:
         reduced=rounded(per/sqrt(source.area/target)/8.)*8
         n=max(min(8*ceil(n/24),n),min(reduced,n))
-    fan=inset is not None and not inset[0]
+    fan=inset is not None and not inset.grid
     min_width=max(4,2*ceil(boundary/6),n-8) if n<boundary else n
     min_core=min_width if fan else min_width//4*(min_width//2-min_width//4)
     if mirror_axis is not None and not density:
         target=max(target,float(min_core))
     if (inset is None and min_core>target) or min_core>65536:
         return None
-    try:
-        measured=field(coords,tri,boundary,deadline,tuple(axis for axis,_ in mirrors))
-    except SolveFailure:
-        return None
-    if measured is None:
-        return None
-    heights,tip=measured
+    heights,tip=np.asarray(pole.heights,dtype=np.float64),pole.tip
     th=heights[tri]
     sorted_heights=np.sort(th,axis=1)
     lo,mid,hi=(sorted_heights[:,k] for k in range(3))
@@ -762,16 +767,16 @@ def plan(source: Surface, physical: Surface, boundary: int, target: float, masks
             if len(path)>=len(adj):
                 return None
         return np.asarray(path) if len(path)==len(adj) else None
-    def counts(n: int) -> tuple[int,int,int]:
+    def counts(n: int) -> RowCounts:
         collar=(n+boundary)//2 if n<boundary else 0
         core=n if fan else n//4*(n//2-n//4)
-        rows=(inset[1] if inset is not None and inset[1]>=0 else
+        rows=(inset.loops if inset is not None and inset.loops is not AUTOMATIC else
               max(1,rounded((target-(core+collar))/n)))
-        return rows,core,collar
+        return RowCounts(rows,core,collar)
     mirrored=mirror_axis is not None
     def check(points: list[Vector], faces: list[tuple[int,...]],
-              pairs: list[tuple[int,int]], extra: list[tuple[int,tuple[int,...]]]
-              ) -> tuple[Patch,tuple[int,...]] | None:
+              pairs: list[tuple[int,int]], extra: list[batch_meridian_rows.AxisPartners]
+              ) -> SlottedLayout | None:
         # Each generated row pairs exactly across the reflection plane.
         points=[p.copy() for p in points]
         if mirror_axis is not None:
@@ -782,7 +787,8 @@ def plan(source: Surface, physical: Surface, boundary: int, target: float, masks
                     q=points[i].copy()
                     q[mirror_axis]=-q[mirror_axis]
                     points[j]=q
-        for axis,mapping in extra:
+        for entry in extra:
+            axis,mapping=entry.axis,entry.partners
             for i in range(boundary,len(mapping)):
                 j=mapping[i]
                 if i==j:
@@ -794,12 +800,13 @@ def plan(source: Surface, physical: Surface, boundary: int, target: float, masks
         # The coverage refusal of a Surface Fit Target search follows the coverage fit.
         token=prefer_closer_rows.set(False)
         try:
-            return verify(boundary,points,list(faces),[],masks,axes,relax,[],physical.area,
+            return verify(boundary,points,list(faces),[],masks,axes,[],physical.area,
                           physical,deadline)
         finally:
             prefer_closer_rows.reset(token)
     def place(n: int, rows: int, phase: int, sweep: float) -> Patch | None:
-        _,core,collar=counts(n)
+        sized=counts(n)
+        core,collar=sized.core,sized.collar
         total=rows*n+core+collar
         if total>65536 or (inset is None and core>target):
             return None
@@ -881,7 +888,7 @@ def plan(source: Surface, physical: Surface, boundary: int, target: float, masks
             for j in range(depth,h-depth+1):
                 for i in range(depth,w-depth+1):
                     a,b=(pts[grid[j*(w+1)+k]] for k in (depth-1,w-depth+1))
-                    hit=nearest_point(source.tree,a+(b-a)*((i-depth+1)/(w-2*depth+2)))[0]
+                    hit=nearest_point(source.tree,a+(b-a)*((i-depth+1)/(w-2*depth+2))).location
                     if hit is None:
                         return None
                     pts[grid[j*(w+1)+i]]=hit
@@ -893,7 +900,8 @@ def plan(source: Surface, physical: Surface, boundary: int, target: float, masks
         if transfer:
             for index in range(boundary,len(pts)):
                 check_deadline(deadline,'transferring surface rows')
-                hit,_,face,_=nearest_point(source.tree,pts[index])
+                found=nearest_point(source.tree,pts[index])
+                hit,face=found.location,found.index
                 if hit is None or face is None:
                     return None
                 u,v,w=source.triangles[face]
@@ -904,21 +912,21 @@ def plan(source: Surface, physical: Surface, boundary: int, target: float, masks
                     return None
                 wb=delta.cross(ac).dot(norm)/norm.length_squared
                 wc=ab.cross(delta).dot(norm)/norm.length_squared
-                a,b,c=(Vector(physical.points[k]) for k in (u,v,w))
+                a,b,c=(Vector(pole.physical[k]) for k in (u,v,w))
                 pts[index]=a+wb*(b-a)+wc*(c-a)
         if not folded and not mirrored:
-            checked=verify(boundary,pts,faces,[],masks,axes,relax,[],physical.area,physical,deadline)
-            return None if checked is None else checked[0]
-        extra: list[tuple[int,tuple[int,...]]]=[]
-        for axis,other in mirrors[1:]:
+            checked=verify(boundary,pts,faces,[],masks,axes,[],physical.area,physical,deadline)
+            return None if checked is None else checked.layout
+        extra: list[batch_meridian_rows.AxisPartners]=[]
+        for other in mirrors[1:]:
             try:
-                mapping=disk_partners.extend_map(other.rim,len(pts),faces,
+                mapping=disk_partners.extend_map(other.pairs.rim,len(pts),faces,
                     lambda:check_deadline(deadline,'matching the generated reflection'))
             except disk_partners.Incompatible:
                 return None
             if mapping is None:
                 return None
-            extra.append((axis,mapping))
+            extra.append(batch_meridian_rows.AxisPartners(other.axis,mapping))
         def cells_valid() -> bool:
             return all(valid_polygon([pts[v] for v in f]) for f in faces)
         checked=check(pts,faces,pairs,extra)
@@ -930,20 +938,20 @@ def plan(source: Surface, physical: Surface, boundary: int, target: float, masks
             refined=separate_rows(pts,faces,boundary,sqrt(physical.area/len(faces)),deadline)
             if refined is not None:
                 checked=check(refined,faces,pairs,extra)
-        if checked is not None and not covers(checked[0],physical.area,physical,deadline):
+        if checked is not None and not covers(checked.layout,physical.area,physical,deadline):
             before=[p.copy() for p in pts]
             if fit_coverage(pts,faces,boundary,physical,deadline):
                 # An aggressive correction can fold a cell. Keep the largest validated step.
-                baseline=sampled_gap(checked[0],physical,deadline)
+                baseline=surface_gap(checked.layout,physical,deadline)
                 for fraction in (1.,.75,.5,.25,.125):
                     improved=check([p+(q-p)*fraction for p,q in zip(before,pts)],faces,pairs,extra)
-                    if improved is not None and sampled_gap(improved[0],physical,deadline)<baseline:
+                    if improved is not None and surface_gap(improved.layout,physical,deadline)<baseline:
                         checked=improved
                         break
         if checked is None or (prefer_closer_rows.get()
-                               and not covers(checked[0],physical.area,physical,deadline)):
+                               and not covers(checked.layout,physical.area,physical,deadline)):
             return None
-        layout=checked[0]
+        layout=checked.layout
         if folded and clear is not None and not clear(layout):
             if phase!=0 or project_rows.get() or join is None:
                 return None
@@ -968,20 +976,20 @@ def plan(source: Surface, physical: Surface, boundary: int, target: float, masks
             if layout is not None:
                 return layout
         return None
-    def search(choices: list[tuple[int,int,int]], incumbent: tuple[Patch,int] | None
-               ) -> tuple[Patch,int] | None:
+    def search(choices: list[RowChoice], incumbent: RowFill | None) -> RowFill | None:
         # A deadline ends optional improvement, but completed candidates remain usable.
-        for width,count,phase in choices:
+        for choice in choices:
             try:
-                layout=fit(width,count,phase)
+                layout=fit(choice.width,choice.rows,choice.phase)
             except CalculationLimit:
                 if incumbent is not None:
                     return incumbent
                 raise
             if layout is not None:
-                return layout,count
+                return RowFill(layout,choice.rows)
         return incumbent
-    rows,core,collar=counts(n)
+    sized=counts(n)
+    rows,core,collar=sized.rows,sized.core,sized.collar
     initial_phase=0
     if len(axes)==1 and n==boundary and n%4==0:
         width=max(2,2*(n//8))
@@ -989,9 +997,9 @@ def plan(source: Surface, physical: Surface, boundary: int, target: float, masks
         if seam is not None:
             initial_phase=(seam+n-width//2)%n
     placed=fit(n,rows,initial_phase)
-    first=None if placed is None else (placed,rows)
+    first=None if placed is None else RowFill(placed,rows)
     if (first is None and folded and not transfer and inset is None and not masks
-            and source is physical and corners is not None):
+            and corners is not None):
         now=monotonic()
         stop=None if deadline is None else now+(deadline-now)*.25
         border=vectors(rim)
@@ -1000,37 +1008,39 @@ def plan(source: Surface, physical: Surface, boundary: int, target: float, masks
                 made=variable_rows(border,section,source,target,count,cap,corners,stop)
                 if made is None:
                     continue
-                checked=verify(boundary,made[0],made[1],[],masks,axes,relax,[],physical.area,physical,stop)
-                if (checked is not None and abs(len(checked[0].faces)-target)<target*.5
-                        and (clear is None or clear(checked[0]))):
-                    return checked[0],count
+                checked=verify(boundary,made.points,made.faces,[],masks,axes,[],physical.area,
+                               physical,stop)
+                if (checked is not None and abs(len(checked.layout.faces)-target)<target*.5
+                        and (clear is None or clear(checked.layout))):
+                    return RowFill(checked.layout,count)
         except CalculationLimit:
             pass
     if (folded or mirrored) and first is None and collar==0:
         # The ring count sets the surface spacing. Changing the cap's corner positions also
         # changes which chords cross a tight fold.
-        alternatives: list[tuple[int,int,int]]=[]
-        fixed=inset is not None and inset[1]>=0
+        alternatives: list[RowChoice]=[]
+        fixed=inset is not None and inset.loops is not AUTOMATIC
         for count in (rows,rows+1,max(rows-1,0),rows+2):
             if (fixed and count!=rows) or (count==0 and rows!=0):
                 continue
             for phase in range(1 if fan else min(n//4,4)):
-                if (count,phase)!=(rows,initial_phase) and (n,count,phase) not in alternatives:
-                    alternatives.append((n,count,phase))
+                choice=RowChoice(n,count,phase)
+                if (count,phase)!=(rows,initial_phase) and choice not in alternatives:
+                    alternatives.append(choice)
         return search(alternatives,None)
     initial_error=abs(rows*n+core+collar-target)
     if collar==0 or (first is not None and initial_error<=n*.5):
         return first
     # The requested area fixes the initial count. A coarse chord through a bend can need
     # extra rows to pass the physical coverage check.
-    ranked: list[tuple[float,int,int,int,int]]=[]
+    ranked: list[Alternative]=[]
     for width in range(min_width,min(n+8,boundary-2)+1,2):
-        base,core,collar=counts(width)
-        for count in range(base,base+ceil(target*.3/width)+1):
-            error=abs(width*count+core+collar-target)
+        sized=counts(width)
+        for count in range(sized.rows,sized.rows+ceil(target*.3/width)+1):
+            error=abs(width*count+sized.core+sized.collar-target)
             for phase in range(min(boundary,8)):
                 if (width,count,phase)!=(n,rows,initial_phase):
                     if first is not None and error>=initial_error:
                         continue
-                    ranked.append((error,abs(width-n),phase,width,count))
-    return search([(width,count,phase) for _,_,phase,width,count in sorted(ranked)],first)
+                    ranked.append(Alternative(error,abs(width-n),phase,width,count))
+    return search([RowChoice(row.width,row.rows,row.phase) for row in sorted(ranked)],first)

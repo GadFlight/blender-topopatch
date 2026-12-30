@@ -31,20 +31,29 @@ def nearest(donors: Floats, points: Floats) -> Integers:
     if engine is not None:
         return np.asarray(engine.nearest_rows(donors,points),dtype=np.int32)
     index = SampleIndex([Vector((row.item(0), row.item(1), row.item(2))) for row in donors])
-    rows = [index.closest(Vector((p.item(0), p.item(1), p.item(2))))[0] for p in points]
+    rows = [index.closest(Vector((p.item(0), p.item(1), p.item(2)))).row for p in points]
     return np.asarray(rows, dtype=np.int32)
 
 
+@dataclass(frozen=True)
+class SurfaceSamples:
+    """The donor face owning each query's surface sample, and the sample's position."""
+    faces: Integers
+    points: Floats
+
+
 def surface_samples(source: Floats, offsets: Integers, corners: Integers, queries: Floats,
-                    preferred: Integers, selected: list[int] | None = None) -> tuple[Integers,Floats]:
+                    preferred: Integers, selected: list[int] | None = None) -> SurfaceSamples:
     engine = current_engine() if using_native() else None
     if engine is not None:
-        rows,points = engine.attribute_samples(source,offsets,corners,queries,preferred,selected)
-        return np.asarray(rows,dtype=np.int32),np.asarray(points,dtype=np.float32).reshape(-1,3)
+        native = engine.attribute_samples(source,offsets,corners,queries,preferred,selected)
+        return SurfaceSamples(np.asarray(native.faces,dtype=np.int32),
+                              np.asarray(native.points,dtype=np.float32).reshape(-1,3))
     faces = list(range(len(offsets)-1)) if selected is None else selected
     rows = [integer_list(corners[offsets.item(f):offsets.item(f+1)]) for f in faces]
     coordinates = source.tolist()
-    tree, source_rows = polygon_tree(coordinates, rows)
+    indexed = polygon_tree(coordinates, rows)
+    tree, source_rows = indexed.tree, indexed.owners
     face_rows = dict(zip(faces,rows,strict=True))
     individual: dict[int,BVHTree] = {}
     owners: list[int] = []
@@ -53,7 +62,8 @@ def surface_samples(source: Floats, offsets: Integers, corners: Integers, querie
     for i,query in enumerate(queries):
         target = query.item(0),query.item(1),query.item(2)
         origin = Vector(target)
-        point,_,face,distance = nearest_point(tree,origin)
+        hit = nearest_point(tree,origin)
+        point,face,distance = hit.location,hit.index,hit.distance
         if point is None or face is None or distance is None:
             raise ValueError('Attribute transfer requires at least one donor face')
         owner = faces[source_rows[face]]
@@ -63,20 +73,22 @@ def surface_samples(source: Floats, offsets: Integers, corners: Integers, querie
             cached = individual.get(chosen)
             if cached is None:
                 polygon = face_rows[chosen]
-                cached, _ = polygon_tree([coordinates[v] for v in polygon],
-                                         [range(len(polygon))])
+                cached = polygon_tree([coordinates[v] for v in polygon],[range(len(polygon))]).tree
                 individual[chosen] = cached
             hit,_,_,gap = cached.find_nearest(origin)
             if hit is not None and gap is not None and gap<=distance+tolerance:
                 point,distance,owner = hit,gap,chosen
         owners.append(owner)
         samples.append(target if distance<=tolerance else (point.x,point.y,point.z))
-    return np.asarray(owners,dtype=np.int32),np.asarray(samples,dtype=np.float32).reshape(-1,3)
+    return SurfaceSamples(np.asarray(owners,dtype=np.int32),
+                          np.asarray(samples,dtype=np.float32).reshape(-1,3))
 
 
 def plan(source_positions: Floats, source_offsets: Integers, source_corners: Integers,
          positions: Floats, offsets: Integers, corners: Integers, *,
-         source_slots: Integers | None = None, materials: tuple[int,...] | None = None) -> Transfer:
+         source_slots: Integers, materials: tuple[int,...] | None = None) -> Transfer:
+    """Where each output element samples the source. A face without a chosen material keeps that
+    of its nearest source face, and its corners sample only faces of the face's own material."""
     # Keep the search and its distance tolerance local to the donor rather than
     # dependent on how far the mesh's coordinates sit from the origin.
     origin = source_positions[:1]
@@ -86,13 +98,12 @@ def plan(source_positions: Floats, source_offsets: Integers, source_corners: Int
     target_faces = centers(queries,offsets,corners)
     nearest_rows = nearest(donors,np.concatenate((queries,target_faces)))
     preferred,faces = nearest_rows[:len(positions)],nearest_rows[len(positions):]
-    vertices,vertex_samples = surface_samples(local_source,source_offsets,source_corners,
-                                              queries,preferred)
+    sampled = surface_samples(local_source,source_offsets,source_corners,queries,preferred)
+    vertices,vertex_samples = sampled.faces,sampled.points
     loops = vertices[corners]
     loop_samples = vertex_samples[corners]
-    if materials is not None:
-        assert source_slots is not None
-        slots = np.asarray(materials,dtype=np.int32)
+    slots: Integers = source_slots[faces] if materials is None else np.asarray(materials,dtype=np.int32)
+    if materials is not None or len(np.unique(source_slots))>1:
         loop_slots = np.repeat(slots,np.diff(offsets))
         # A seam vertex belongs to both islands. Blender interpolates a loop
         # from one source face, so choose it on the output polygon's side.
@@ -109,11 +120,11 @@ def plan(source_positions: Floats, source_offsets: Integers, source_corners: Int
                 faces[fs] = sources[nearest(donors[sources],target_faces[fs])]
             if len(ls):
                 preferred = sources[nearest(donors[sources],queries[verts])].astype(np.int32)
-                rows,samples = surface_samples(local_source,source_offsets,source_corners,
-                                                queries[verts],preferred,
-                                                integer_list(sources.astype(np.int32)))
-                loops[ls] = rows[indices]
-                loop_samples[ls] = samples[indices]
+                resampled = surface_samples(local_source,source_offsets,source_corners,
+                                            queries[verts],preferred,
+                                            integer_list(sources.astype(np.int32)))
+                loops[ls] = resampled.faces[indices]
+                loop_samples[ls] = resampled.points[indices]
     donor_points = source_positions[source_corners]
     target_points = positions[corners]
     engine = current_engine() if using_native() else None

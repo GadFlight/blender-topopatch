@@ -2,27 +2,62 @@
 """Fit labeled material interfaces on a replacement with a different crossing count."""
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from math import dist, inf, isfinite, sqrt
 from sys import maxsize
 from mathutils import Vector
 from .surface_nearest import nearest_point, polygon_tree
 from .adaptive_topology import Patch, Point
+from .fill_score import dot, sub
 from .geometry_core import check_deadline
 
-type Layout = tuple[tuple[Point,...],tuple[tuple[int,...],...],tuple[int,...]]
-type Key = tuple[int,int,int,int,int]
+
+# Ordered field by field, as native `material_crossings::Layout`: strip layouts are sorted.
+@dataclass(frozen=True, order=True, slots=True)
+class Layout:
+    """A fill with a material slot label per face (native `material_crossings::Layout`)."""
+    points: tuple[Point,...]
+    faces: tuple[tuple[int,...],...]
+    labels: tuple[int,...]
+
+
+# Field order is the map order (native `ArcKey`).
+@dataclass(frozen=True, order=True, slots=True)
+class ArcKey:
+    """One interface curve: the labels it separates (`low < high`), its end anchors
+    (`first <= last`; `maxsize` for a closed curve) and which of several such curves it is."""
+    low: int
+    high: int
+    first: int
+    last: int
+    instance: int
+
+    @property
+    def closed(self) -> bool:
+        return self.first==maxsize
+
+    def same_ends(self, other: 'ArcKey') -> bool:
+        """Both keys name curves between the same labels and anchors, whatever their instance."""
+        return (self.low,self.high,self.first,self.last)==(other.low,other.high,other.first,other.last)
+
+
+@dataclass(frozen=True, slots=True)
+class Arcs:
+    """The interface curves by key, and the label of each rim edge in order (native `Arcs`)."""
+    paths: dict[ArcKey,list[int]]
+    rim_slots: list[int]
 
 
 def arcs(points: tuple[Point,...], faces: tuple[tuple[int,...],...], slots: tuple[int,...], rim: int,
-         deadline: float | None) -> tuple[dict[Key,list[int]],list[int]] | None:
+         deadline: float | None, *, single_rim: bool = True) -> Arcs | None:
     owners: dict[tuple[int,int],list[int]] = defaultdict(list)
     for face,slot in zip(faces,slots,strict=True):
         check_deadline(deadline,'tracing material interfaces')
         for a,b in pairwise(face+face[:1]):
             owners[min(a,b),max(a,b)].append(slot)
     border: list[int] = []
-    for a in range(rim):
+    for a in range(rim if single_rim else 0):
         b = (a+1)%rim
         labels = owners[min(a,b),max(a,b)]
         if len(labels)!=1:
@@ -40,7 +75,7 @@ def arcs(points: tuple[Point,...], faces: tuple[tuple[int,...],...], slots: tupl
                        if v>=rim and (len(ns)!=2 or ns[0][1:]!=ns[1][1:]))
     anchors = {v:v for v in neighbors if v<rim}
     anchors.update((v,rim+i) for i,(_,_,v) in enumerate(junctions))
-    paths: dict[Key,list[int]] = {}
+    paths: dict[ArcKey,list[int]] = {}
     used: set[tuple[int,int]] = set()
     for start in (*sorted(anchors),*sorted(neighbors)):
         for first,x,y in sorted(neighbors[start]):
@@ -61,22 +96,13 @@ def arcs(points: tuple[Point,...], faces: tuple[tuple[int,...],...], slots: tupl
                 v = nxt
             path.append(v)
             a,b = anchors.get(start,maxsize),anchors.get(v,maxsize)
-            prefix = x,y,min(a,b),max(a,b)
-            key = (*prefix,0)
+            key = ArcKey(x,y,min(a,b),max(a,b),0)
             while key in paths:
                 if a!=maxsize or b!=maxsize:
                     return None
-                key=(*prefix,key[4]+1)
+                key = replace(key,instance=key.instance+1)
             paths[key] = path if a<=b else path[::-1]
-    return paths,border
-
-
-def sub(a: Point,b: Point) -> Point:
-    return a[0]-b[0],a[1]-b[1],a[2]-b[2]
-
-
-def dot(a: Point,b: Point) -> float:
-    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+    return Arcs(paths,border)
 
 
 def d2(a: Point,b: Point) -> float:
@@ -154,29 +180,30 @@ def fit(old: Sequence[Point],target: Sequence[Point],deadline: float | None) -> 
 
 
 def candidate(source: Layout, trial: Patch, deadline: float | None) -> Layout | None:
-    points,faces,slots = source
+    points,faces,slots = source.points,source.faces,source.labels
     rim = trial.boundary
     if points[:rim]!=trial.points[:rim]:
         return None
     before = arcs(points,faces,slots,rim,deadline)
-    if before is None or not before[0]:
+    if before is None or not before.paths:
         return None
-    tree, owners = polygon_tree(points,faces)
+    indexed = polygon_tree(points,faces)
+    tree, owners = indexed.tree, indexed.owners
     labels: list[int] = []
     for face in trial.faces:
         check_deadline(deadline,'locating material domains')
         center = sum((Vector(trial.points[v]) for v in face),Vector())/len(face)
-        row = nearest_point(tree,center)[2]
+        row = nearest_point(tree,center).index
         if row is None:
             return None
         labels.append(slots[owners[row]])
     after = arcs(trial.points,trial.faces,tuple(labels),rim,deadline)
-    if after is None or before[1]!=after[1] or before[0].keys()!=after[0].keys():
+    if after is None or before.rim_slots!=after.rim_slots or before.paths.keys()!=after.paths.keys():
         return None
     fitted = list(trial.points)
-    for key,path in before[0].items():
+    for key,path in before.paths.items():
         matched=key
-        if key[2]==maxsize:
+        if key.closed:
             def curve_center(coords: tuple[Point,...], ids: list[int]) -> Vector:
                 weighted=Vector()
                 length=0.
@@ -187,18 +214,19 @@ def candidate(source: Layout, trial: Patch, deadline: float | None) -> Layout | 
                     length+=w
                 return weighted/max(length,1e-30)
             at=curve_center(points,path)
-            matched=min((k for k in after[0] if k[:4]==key[:4]),
-                        key=lambda k:(at-curve_center(trial.points,after[0][k])).length_squared)
-        other = after[0].pop(matched)
-        if key[2]==key[3]:
+            matched=min((k for k in after.paths if k.same_ends(key)),
+                        key=lambda k:(at-curve_center(trial.points,after.paths[k])).length_squared)
+        other = after.paths.pop(matched)
+        if key.first==key.last:
             cycle = other[:-1]
-            if key[2]==maxsize:
+            if key.closed:
                 path = path[:-1]
-                def bend(i: int) -> tuple[float,Point]:
+                def bend(i: int) -> tuple[int,Point]:
                     center = Vector(points[path[i]])
                     a = Vector(points[path[i-1]])-center
                     b = Vector(points[path[(i+1)%len(path)]])-center
-                    return a.normalized().dot(b.normalized()),points[path[i]]
+                    # Equal corners differ only by rounding, which must not pick among them.
+                    return round(a.normalized().dot(b.normalized())*1e4),points[path[i]]
                 corner = max(range(len(path)),key=bend)
                 path = path[corner:]+path[:corner]+[path[corner]]
                 start = min(range(len(cycle)),key=lambda i:dist(points[path[0]],trial.points[cycle[i]]))
@@ -221,4 +249,4 @@ def candidate(source: Layout, trial: Patch, deadline: float | None) -> Layout | 
                         for a,b in pairwise(face[1:])),Vector())
         if normal(trial.points).dot(normal(fitted))<=0:
             return None
-    return tuple(fitted),trial.faces,tuple(labels)
+    return Layout(tuple(fitted),trial.faces,tuple(labels))

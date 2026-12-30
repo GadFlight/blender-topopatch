@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: CC0-1.0
 //! Mixed-precision scaling must retain the float-factor rounding used by geometry callers.
-use super::{python_sum, scale};
+use _analysis::vector::{python_sum, scale};
 
 #[test]
 fn scaling_rounds_the_factor_before_multiplication() {
@@ -20,10 +20,16 @@ fn scaling_rounds_the_factor_before_multiplication() {
 #[test]
 fn means_preserve_caller_order_and_float_accumulation() {
     let points = [[16_777_216., 2., -3.], [1., 4., 0.], [-16_777_216., 6., 3.]];
-    assert_eq!(super::mean(points.into_iter()), [0., 4., 0.]);
-    assert_eq!(super::mean_f32_count(points.into_iter()), [0., 4., 0.]);
-    assert_eq!(super::mean(points.into_iter().rev())[0], 1f32 / 3.);
-    assert!(super::mean([].into_iter()).iter().all(|v| v.is_nan()));
+    assert_eq!(_analysis::vector::mean(points.into_iter()), [0., 4., 0.]);
+    assert_eq!(
+        _analysis::vector::mean(points.into_iter().rev())[0],
+        1f32 / 3.
+    );
+    assert!(
+        _analysis::vector::mean([].into_iter())
+            .iter()
+            .all(|v| v.is_nan())
+    );
 }
 
 #[test]
@@ -41,7 +47,7 @@ fn python_sum_cancellation_and_nonfinite_results() {
 
 #[test]
 fn point_order_is_lexicographic_and_survives_nan() {
-    use super::point_cmp;
+    use _analysis::vector::point_cmp;
     use std::cmp::Ordering::{Equal, Greater, Less};
     assert_eq!(point_cmp(&[1., 2., 3.], &[1., 2., 4.]), Less);
     assert_eq!(point_cmp(&[0., -0., 5.], &[-0., 0., 5.]), Equal);

@@ -59,8 +59,15 @@ def paragraph(layout: UILayout, context: Context, text: str) -> None:
         column.label(text=line)
 
 
+@dataclass(frozen=True, slots=True)
+class Actions:
+    """Which result buttons are available: Explain (details) and Save Checkpoint."""
+    details: bool
+    checkpoint: bool
+
+
 def result(layout: UILayout, context: Context, status: Status, *,
-           actions: tuple[bool, bool] | None = None) -> UILayout:
+           actions: Actions | None = None) -> UILayout:
     box = layout.box()
     header = box.split(factor=.75) if actions is not None else box
     row = header.row()
@@ -74,12 +81,12 @@ def result(layout: UILayout, context: Context, status: Status, *,
         buttons = header.row(align=True)
         buttons.operator_context = 'INVOKE_DEFAULT'
         details = buttons.row(align=True)
-        details.enabled = actions[0]
+        details.enabled = actions.details
         action = details.operator('mesh.topopatch_explain', text='', icon='INFO')
         if deferred_action(action):
             action.defer = True
         saved = buttons.row(align=True)
-        saved.enabled = actions[1]
+        saved.enabled = actions.checkpoint
         action = saved.operator('mesh.topopatch_checkpoint', text='', icon='BOOKMARKS')
         if deferred_action(action):
             action.defer = True

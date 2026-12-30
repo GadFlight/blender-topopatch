@@ -7,12 +7,12 @@ native computation owner for composition. Candidate evaluation never accesses li
 """
 from . import candidate_audit
 from dataclasses import InitVar, dataclass, field
-from typing import TYPE_CHECKING
+from enum import Enum
+from typing import Final, TYPE_CHECKING
 from weakref import WeakKeyDictionary
 from functools import lru_cache
-from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from types import MappingProxyType
+from collections import Counter, defaultdict
+from collections.abc import Callable, Sequence
 from math import acos, isfinite, pi, sqrt
 import numpy as np
 from . import fill_score
@@ -71,13 +71,6 @@ class Template:
     width: int
     height: int
     lower: int
-
-
-@lru_cache(maxsize=512)
-def regular_key(width: int, height: int, start: int) -> tuple[int, ...]:
-    """An unmodified rectangular grid is identified by its four boundary corners."""
-    count = 2*(width+height)
-    return tuple(sorted((start+i) % count for i in (0, width, width+height, 2*width+height)))
 
 
 @lru_cache(maxsize=512)
@@ -157,12 +150,15 @@ def template(width: int, height: int, transitions: tuple[Transition, ...] = ()) 
     return Template(boundary, tuple(uv), tuple(faces), width, height, lower)
 
 
-def geometry_values(points: Sequence[Sequence[float]], faces: Sequence[Sequence[int]]
-                    ) -> tuple[tuple[Point, ...], tuple[tuple[int, ...], ...]]:
-    return tuple((p[0], p[1], p[2]) for p in points), tuple(tuple(face) for face in faces)
+@dataclass(frozen=True,slots=True)
+class Geometry:
+    """Immutable Python points and faces of point rows."""
+    points: tuple[Point,...]
+    faces: tuple[tuple[int,...],...]
 
 
-type Geometry = tuple[tuple[Point,...],tuple[tuple[int,...],...]]
+def geometry_values(points: Sequence[Sequence[float]], faces: Sequence[Sequence[int]]) -> Geometry:
+    return Geometry(tuple((p[0], p[1], p[2]) for p in points), tuple(tuple(face) for face in faces))
 
 
 @dataclass(frozen=True,slots=True,weakref_slot=True,eq=False)
@@ -173,7 +169,8 @@ class Retained:
     def values(self) -> Geometry:
         values=_materialized.get(self)
         if values is None:
-            values=geometry_values(*self.owner.geometry())
+            geometry=self.owner.geometry()
+            values=geometry_values(geometry.points,geometry.faces)
             _materialized[self]=values
         return values
 
@@ -181,12 +178,19 @@ class Retained:
 _materialized: WeakKeyDictionary[Retained,Geometry] = WeakKeyDictionary()
 
 
+@dataclass(frozen=True, slots=True)
+class GuideMesh:
+    """A surface that guides relaxation: points and faces of point rows (native `GuideMesh`)."""
+    points: tuple[Point, ...]
+    faces: tuple[tuple[int, ...], ...]
+
+
 class PatchPoints:
     def __get__(self, instance: 'Patch | None', _owner: type['Patch']) -> tuple[Point, ...]:
         if instance is None:
             return ()
         if instance.retained is not None:
-            return instance.retained.values()[0]
+            return instance.retained.values().points
         return instance.stored_points
 
     def __set__(self, instance: 'Patch', value: tuple[Point, ...]) -> None:
@@ -198,7 +202,7 @@ class PatchFaces:
         if instance is None:
             return ()
         if instance.retained is not None:
-            return instance.retained.values()[1]
+            return instance.retained.values().faces
         return instance.stored_faces
 
     def __set__(self, instance: 'Patch', value: tuple[tuple[int, ...], ...]) -> None:
@@ -223,7 +227,7 @@ class Patch:
         if native is not None:
             handle=Retained(native)
             if self.stored_points or self.stored_faces:
-                _materialized[handle]=(self.stored_points,self.stored_faces)
+                _materialized[handle]=Geometry(self.stored_points,self.stored_faces)
             object.__setattr__(self,'retained',handle)
 
     @property
@@ -240,24 +244,20 @@ class Patch:
     def from_geometry(cls, boundary: int, points: Sequence[Sequence[float]],
                       faces: Sequence[Sequence[int]]) -> 'Patch':
         """Own immutable Python geometry when a caller needs a materialized native result."""
-        return cls(boundary, *geometry_values(points, faces))
+        values = geometry_values(points, faces)
+        return cls(boundary, values.points, values.faces)
 
     @classmethod
     def from_owned(cls, boundary: int, owner: 'NativeExpansion') -> 'Patch':
         return cls(boundary, (), (), native=owner)
 
 
-def sector_fans(points: tuple[Point, ...]) -> Iterator[Patch]:
-    """Try both boundary pairings around one degree-three, four or five center."""
-    count = len(points)
-    if count not in (6, 8, 10):
-        return
-    center: Point = (sum(p[0] for p in points)/count, sum(p[1] for p in points)/count,
-                     sum(p[2] for p in points)/count)
-    for phase in (0, 1):
-        faces = tuple((i, (i+1) % count, (i+2) % count, count)
-                      for i in range(phase, count, 2))
-        yield Patch(count, points+(center,), faces)
+@dataclass(frozen=True, slots=True)
+class SlottedLayout:
+    """A checked fill and the material slot of each of its faces (native
+    `work_queue::SlottedLayout`)."""
+    layout: Patch
+    slots: tuple[int,...]
 
 
 type Coordinates = np.ndarray[tuple[int, int], np.dtype[np.float64]]
@@ -293,11 +293,19 @@ def _reflection_tree(points: Coordinates, rows: Rows, check: Callable[[], None]
                             _reflection_tree(points, ordered[middle:], check))
 
 
+class Shared(Enum):
+    """The row at a position that more than one point holds."""
+    SHARED = 'shared'
+
+
+SHARED: Final = Shared.SHARED
+
+
 class _ReflectionIndex:
     """Resolve exact partners first and index the 3D points only when needed."""
 
     points: tuple[Point, ...]
-    exact: dict[Point, int]
+    exact: dict[Point, int | Shared]
     tree: _ReflectionLeaf | _ReflectionSplit | None
     check: Callable[[], None]
 
@@ -309,7 +317,7 @@ class _ReflectionIndex:
         for row, point in enumerate(points):
             if row % 256 == 0:
                 check()
-            self.exact[point] = -1 if point in self.exact else row
+            self.exact[point] = SHARED if point in self.exact else row
 
     def within(self, target: Point, radius_squared: float) -> int | None:
         """Return the sole match, stopping as soon as two matches are found."""
@@ -355,7 +363,7 @@ class _ReflectionIndex:
             match = self.exact.get(target)
             if match is None and tolerance > 0.:
                 match = self.within(target, radius_squared)
-            if match is None or match < 0:
+            if match is None or match is SHARED:
                 return None
             found.append(match)
         self.check()
@@ -418,74 +426,65 @@ def invariant(patch: Patch, masks: tuple[int, ...], tolerance: float) -> bool:
     return reflection_maps(patch, masks, tolerance) is not None
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class Beyond:
+    """A vertex of the surroundings that a flow can reach. Two of them can share a position,
+    so each is equal only to itself."""
+    point: Point
+
+
+type FlowVertex = int | Beyond
+"""A vertex a flow can pass through: one of the fill's own rows, rim first, or a vertex
+beyond the fill (native `flow::FlowVertex`)."""
+
+
 @dataclass(frozen=True)
 class Port:
     """An outside edge at a rim vertex: where a flow enters or leaves the patch."""
     vertex: int
-    neighbor: int
+    neighbor: FlowVertex
 
 
 @dataclass(frozen=True)
 class Outside:
-    points: Mapping[int, Point]  # Non-rim identifiers are negative.
-    faces: tuple[tuple[int, ...], ...]
+    """The retained faces around a fill's rim, and the edges where flows enter it."""
+    faces: tuple[tuple[FlowVertex, ...], ...]
     ports: tuple[Port, ...]
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, 'points', MappingProxyType(dict(self.points)))
+    returns: tuple[int | None, ...] = ()
+    """The port by which the flow leaving through each port comes back to the fill, in port order
+    (`flow_returns`). Empty when unknown."""
 
 
 @dataclass(frozen=True,slots=True)
 class FlowScore:
-    """How the fill treats the flows that enter it; what happens outside is not scored.
+    """How the fill treats the flows that enter it.
 
     A flow is traced straight through regular vertices from its port. It either leaves
     through another port or stops inside at a pole, a cycle or an irregular rim vertex.
-    Loop closure through the surrounding mesh is not scored.
     """
     considered: int  # Ports whose flow enters the patch; outside-only corner hops excluded.
     exits: int  # Considered flows that leave through another port.
-    worst_bend: float  # 1-cos(turn) over every step of every considered path.
-    mean_bend: float
-    mean_winding: float  # Total unsigned turning per considered path, in half turns.
-    worst_winding: float
+    helical: int  # `fill_score.Routing.helical`.
     poles: int  # Patch vertices, rim included, that are not regular.
     path_cost: float  # Mean plus quarter worst bounded per-port continuity/turning loss.
 
-    cells: float | None = None
-    triangles: int = 0
+    cells: fill_score.Cells | None = None
+    """What the shapes and sizes of its faces cost, where they were measured."""
 
-    def cost(self, goal: fill_score.Goal | None = None) -> float:
-        if goal is None:
-            goal = fill_score.Goal()
-        return (fill_score.cost(self.path_cost,self.considered,self.exits,self.poles,self.cells or 0.)
-                +goal.penalty(self.triangles))
+    def cost(self, free: int=0) -> float:
+        """The part of the fill's cost that its layout and face shapes decide. `free` triangles
+        cost nothing (`fill_score.free_triangles`)."""
+        cells = self.cells
+        shape,triangles = (0.,0) if cells is None else (cells.cost,cells.triangles)
+        return (fill_score.cost(self.path_cost,fill_score.Routing(
+                    self.considered,self.exits,self.helical,self.poles),shape)
+                +fill_score.triangle_cost(triangles,free))
 
     def terms(self,expected: int=0) -> candidate_audit.Terms:
-        return (('path',self.path_cost),('exits',self.exits),('considered',self.considered),
-                ('poles',self.poles),('cells',self.cells or 0.),('triangles',self.triangles),('expected',expected))
-
-    def assess(self, layout: Patch, stage: str, tolerance: float, target: float | None,
-               gap: float, prefix: tuple[float,...] = (), extra: float = 0.,
-               terms: candidate_audit.Terms = (), labels: tuple[int,...] = (),
-               parents: tuple[candidate_audit.Candidate | None,...] = (),expected: int=0) -> Patch:
-        parameters = candidate_audit.Parameters(tolerance,fill_score.surface_fit_weight.get(),target)
-        base=self.cost(fill_score.Goal(expected_triangles=expected))
-        surface=parameters.weight*gap
-        total=base+surface+extra
-        values=self.terms(expected)+(
-                ('base',base),('surface',surface),('gap',gap),('extra',extra),('total',total))
-        return layout.assessed(candidate_audit.assess(stage,layout.boundary,layout.points,layout.faces,parameters,values+terms,(*prefix,total),
-                                                      (layout.evidence,*parents),labels))
-
-    @property
-    def terminated(self) -> float:
-        return (self.considered - self.exits)/max(1, self.considered)
-
-    def rank(self, quality: float = 0.0) -> tuple[float, ...]:
-        """Flow-led shortlist order: clean flows first, then local smoothness."""
-        return (-self.exits, self.worst_bend + .1*quality, self.mean_bend, self.mean_winding,
-                self.poles)
+        cells = self.cells
+        return candidate_audit.terms(path=self.path_cost,exits=self.exits,considered=self.considered,
+                                     helical=self.helical,poles=self.poles,cells=0. if cells is None else cells.cost,
+                                     triangles=0 if cells is None else cells.triangles,expected=expected)
 
 
 def distance(a: Point, b: Point) -> float:
@@ -512,27 +511,37 @@ def path_loss(completed: bool, winding: float, mean_bend: float, worst_bend: flo
     return turning/(1.+turning)
 
 
-def interior_turn(patch: Patch) -> float:
-    """Upper-tail turning angle along opposite edges at regular interior vertices."""
-    fans: dict[int,list[tuple[int,int]]]={}
-    for face in patch.faces:
-        for i,v in enumerate(face):
-            if v>=patch.boundary:
-                fans.setdefault(v,[]).append((face[i-1],face[(i+1)%len(face)]))
-    points=patch.points
-    turns: list[float]=[]
-    for v,fan in fans.items():
-        if len(fan)!=4:
+def helical_passes(ports: Sequence[Port], through: Sequence[int | None],
+                   returns: Sequence[int | None]) -> int:
+    """How many flows wind around the mesh like a screw thread: they leave the patch, come back
+    through another port and run beside themselves in the same direction. `through` names the
+    port each port's flow leaves by, and `returns` the port it then comes back by.
+
+    Which way two passes run follows from the order of their ends around the border. Passes that
+    cross, such as those of a loop over two sides of a box, and passes in opposite directions,
+    such as those over the end of a limb, are no thread.
+
+    A flow through a corner of the patch, which has two ports, can be stopped but not closed. A
+    patch too short to close any flow counts none, since stopping them all would only add poles
+    (native `flow::helical`).
+    """
+    leaving = Counter(port.vertex for port in ports)
+    inner = [leaving[port.vertex] == 1 for port in ports]
+    if not any(back is not None and back != port and inner[port] and inner[back]
+               for port,back in enumerate(returns)):
+        return 0
+    length = 1+max((port.vertex for port in ports),default=0)
+    count = 0
+    for enter in range(len(returns)):
+        leave = through[enter]
+        again = None if leave is None else returns[leave]
+        last = None if again is None else through[again]
+        if leave is None or again is None or last is None or again == enter:
             continue
-        neighbors={w for corners in fan for w in corners}
-        if len(neighbors)!=4:
-            continue
-        for a in fan[0]:
-            opposite=next((b for b in neighbors if b!=a and (a,b) not in fan and (b,a) not in fan),None)
-            if opposite is not None:
-                turns.append(acos(1.-bend(points[a],points[v],points[opposite])))
-    turns.sort()
-    return turns[9*(len(turns)-1)//10] if turns else pi/2
+        start = ports[enter].vertex
+        out, back, end = ((ports[port].vertex-start) % length for port in (leave,again,last))
+        count += back != 0 and end != out and (back<end<out if back<out else out<end<back)
+    return count
 
 
 def evaluate(patch: Patch, outside: Outside) -> FlowScore:
@@ -540,18 +549,17 @@ def evaluate(patch: Patch, outside: Outside) -> FlowScore:
 
     `flow.rs` is a parity port of this walk; keep the two in step, including summation order.
     """
-    points = dict(outside.points)
-    points.update(enumerate(patch.points))
-    neighbors: defaultdict[int, set[int]] = defaultdict(set)
-    corners: defaultdict[int, list[tuple[int,int]]] = defaultdict(list)
-    nonquads: set[int] = set()
+    points = patch.points
+    neighbors: defaultdict[int, set[FlowVertex]] = defaultdict(set)
+    corners: defaultdict[int, list[tuple[FlowVertex,FlowVertex]]] = defaultdict(list)
+    nonquads: set[FlowVertex] = set()
     for face in (*outside.faces, *patch.faces):
         if len(face) != 4:
             nonquads.update(face)
         size = len(face)
         for i, vertex in enumerate(face):
-            # The walk stops as soon as it reaches a negative outside row.
-            if vertex < 0:
+            # The walk stops as soon as it reaches a vertex beyond the fill.
+            if isinstance(vertex, Beyond):
                 continue
             a, b = face[i-1], face[(i+1) % size]
             adjacent = neighbors[vertex]
@@ -562,14 +570,13 @@ def evaluate(patch: Patch, outside: Outside) -> FlowScore:
                if len(adjacent) == 4 and len(corners[v]) == 4 and v not in nonquads}
     exits = {(port.vertex, port.neighbor): i for i, port in enumerate(outside.ports)}
     considered = left_count = 0
-    turns: list[float] = []
-    windings: list[float] = []
     losses: list[float] = []
-    continuation: dict[tuple[int,int],int | None] = {}
+    through: list[int | None] = [None]*len(outside.ports)
+    continuation: dict[tuple[FlowVertex,int],FlowVertex | None] = {}
     for index, port in enumerate(outside.ports):
         previous, current = port.neighbor, port.vertex
-        path = [previous, current]
-        visited: set[tuple[int, int]] = set()
+        path: list[FlowVertex] = [previous, current]
+        visited: set[tuple[FlowVertex, int]] = set()
         corner = left = False
         while current in regular:
             state = (previous, current)
@@ -596,8 +603,9 @@ def evaluate(patch: Patch, outside: Outside) -> FlowScore:
                     corner = True
                 elif endpoint != index:
                     left = True
+                    through[index] = endpoint
                 break
-            if following < 0:
+            if isinstance(following, Beyond):
                 left = True
                 break
             previous, current = current, following
@@ -605,15 +613,12 @@ def evaluate(patch: Patch, outside: Outside) -> FlowScore:
             continue
         considered += 1
         left_count += left
-        bends = [bend(points[a], points[b], points[c]) for a, b, c in zip(path, path[1:], path[2:])]
-        turns.extend(bends)
+        coords = [v.point if isinstance(v, Beyond) else points[v] for v in path]
+        bends = [bend(a, b, c) for a, b, c in zip(coords, coords[1:], coords[2:])]
         winding = sum(acos(max(-1.0, min(1.0, 1-b))) for b in bends)/pi
-        windings.append(winding)
         losses.append(path_loss(left, winding, sum(bends)/max(1, len(bends)),
                                 max(bends, default=0.)))
-    return FlowScore(considered, left_count, max(turns, default=0.0),
-                     sum(turns)/max(1, len(turns)), sum(windings)/max(1, len(windings)),
-                     max(windings, default=0.0),
+    return FlowScore(considered, left_count, helical_passes(outside.ports,through,outside.returns),
                      sum(v not in regular for v in range(len(patch.points))),
                      sum(losses)/max(1, len(losses)) + .25*max(losses, default=0.),
-                     fill_score.cells(patch.points,patch.faces),sum(len(f)==3 for f in patch.faces))
+                     fill_score.cells(patch.points,patch.faces))

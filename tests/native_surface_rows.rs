@@ -1,25 +1,43 @@
 // SPDX-License-Identifier: CC0-1.0
-use super::*;
-
+use _analysis::disk_input::*;
+use _analysis::row_source::*;
+use _analysis::surface_rows::*;
+use _analysis::vector::PolygonMesh;
+use _analysis::work_queue::SlottedLayout;
+use _analysis::{
+    Point,
+    budget::Budget,
+    errors::Error,
+    region_context::{Problem, RegionContext},
+    work_queue::Expanded,
+};
+use std::collections::BTreeSet;
 /// Measures of equal fills that differ by float noise keep the generator order
-/// (20261213: Sections and Inset offered one 16-quad mesh 9e-8 apart).
+/// (Sections and Inset offered one 16-quad mesh 9e-8 apart).
 #[test]
 fn offers_within_float_noise_keep_the_generator_order() {
-    let offer = |rank| Offer {
-        fill: (
-            Expanded::mapped(
+    let offer = |cost| Offer {
+        fill: SlottedLayout {
+            layout: Expanded::mapped(
                 3,
                 vec![[0.; 3], [1., 0., 0.], [0., 1., 0.]],
                 vec![vec![0, 1, 2]],
             ),
-            vec![0],
-        ),
-        rank,
+            slots: vec![0],
+        },
+        rank: OfferRank {
+            fit: _analysis::fill_score::Fit::within(1.),
+            outside_interval: 0.,
+            cost,
+        },
+        near_count: true,
+        open: true,
+        shape: 0.,
     };
-    let first = offer([1., 0., 8.755_883_525, 0.276_632_04]);
-    assert!(!offer([1., 0., 8.755_883_605, 0.276_631_95]).beats(&first));
-    assert!(!offer([1., 0., 8.8, 0.2766]).beats(&first));
-    assert!(offer([1., 0., 8.7, 0.3]).beats(&first));
+    let first = offer(8.755_883_525);
+    assert!(!offer(8.755_883_605).beats(&first));
+    assert!(!offer(8.8).beats(&first));
+    assert!(offer(8.7).beats(&first));
 }
 
 #[test]
@@ -49,7 +67,6 @@ fn row_admission_rejects_a_whole_quad_facing_backwards() {
             vec![],
             &[],
             &[],
-            false,
             &[],
             source.area,
             &source,
@@ -57,67 +74,132 @@ fn row_admission_rejects_a_whole_quad_facing_backwards() {
         )
     };
     assert!(check(points.clone()).is_ok());
+    assert!(source.unfolded(6, &points, &faces, &budget).unwrap());
     points[4] = [0.5, 0., 1e-7];
     points[5] = [0.5, 1., 1e-7];
+    assert!(!source.unfolded(6, &points, &faces, &budget).unwrap());
     assert!(
         faces
             .iter()
-            .all(|f| crate::face_checks::valid_indexed(&points, f))
+            .all(|f| _analysis::face_checks::valid_indexed(&points, f))
     );
     assert!(matches!(
         check(points),
-        Err(Error::Solve(
-            "Seen against the flat source surface, triangles in this proposed fill have zero area or face opposite ways.",
-            0
-        ))
+        Err(Error::Solve {
+            message: "Seen against the flat source surface, triangles in this proposed fill have zero area or face opposite ways.",
+            reasons: 0,
+        })
     ));
 }
 
 #[test]
 fn shallow_quad_is_built_on_the_surface_without_a_chart() {
-    let mesh = crate::splice::from_patch(
+    let mesh = _analysis::splice::from_patch(
         vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
         vec![vec![0, 1, 2, 3]],
     )
     .unwrap();
     let ctx = RegionContext::new(
         &mesh,
-        [4, 4, 1, 4, 4, 1].map(|n| vec![0; n]).into(),
+        _analysis::domains::FlagColumns::cleared(mesh.counts()),
         &Budget::start(None),
     )
     .unwrap();
-    let disk = super::super::prepare_owned(
+    let disk = _analysis::disk_prepare::prepare_owned(
         &ctx,
         vec![0, 1, 2, 3],
         [0].into(),
         vec![],
         vec![],
-        "ORIGINAL",
         false,
         None,
         None,
         true,
         &[],
-        Some((vec![], None, 1, false)),
+        Some(_analysis::disk_input::SlottedRows {
+            slots: vec![],
+            request: _analysis::disk_input::RowRequest {
+                factor: None,
+                spacing: 1,
+            },
+        }),
         false,
         None,
         false,
     )
     .ok()
     .expect("shallow disk preparation");
-    let layout = &disk.rows.as_ref().unwrap().0;
-    assert_eq!(layout.input.2, vec![vec![0, 1, 2, 3]]);
+    let layout = disk.rows.as_ref().unwrap();
+    // The rim itself, from whichever corner the winning generator starts.
+    let [face] = layout.input.faces.as_slice() else {
+        panic!("one face expected, got {:?}", layout.input.faces);
+    };
+    let start = face.iter().position(|&v| v == 0).unwrap();
+    assert_eq!(
+        (0..4).map(|i| face[(start + i) % 4]).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
     assert!(disk.row_probe.is_some());
     let mut offer = Offer {
-        fill: disk.rows.unwrap(),
-        rank: [1., 1., 0., 0.],
+        fill: _analysis::work_queue::SlottedLayout {
+            layout: disk.rows.unwrap(),
+            slots: Vec::new(),
+        },
+        rank: OfferRank {
+            fit: _analysis::fill_score::Fit::within(0.),
+            outside_interval: 0.,
+            cost: 0.,
+        },
+        near_count: true,
+        open: true,
+        shape: 0.,
     };
-    assert!(!offer.opens_window(true));
-    offer.rank = [1., 0., 0., 0.1];
+    offer.near_count = false;
     assert!(offer.opens_window(false));
     assert!(!offer.opens_window(true));
-    offer.rank[3] = 0.;
+    offer.near_count = true;
     assert!(offer.opens_window(true));
+    // A folded fill ranks after every unfolded one, so it never opens the window.
+    offer.rank.fit.folded = true;
+    assert!(!offer.opens_window(true));
+    assert!(!offer.opens_window(false));
+}
+
+/// A join past a right angle on a gently bent source is a fold when both triangles
+/// lie on the source; one that only turns with the source is not. A triangle far
+/// from the source is a fit miss, not a fold. Fits still reject only joins that
+/// double back.
+#[test]
+fn a_join_past_a_right_angle_folds_where_the_source_is_smooth() {
+    let budget = Budget::start(None);
+    let source_points = [
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [2., 0., 0.3],
+        [0., 1., 0.],
+        [1., 1., 0.],
+        [2., 1., 0.3],
+    ];
+    let ids = [[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4]];
+    let source = RowSource::indexed(
+        ids.map(|row| row.map(|i| source_points[i])).to_vec(),
+        ids.to_vec(),
+        &budget,
+    )
+    .unwrap();
+    let faces = vec![vec![0, 1, 4, 3], vec![1, 2, 5, 4]];
+    let mut points = source_points.to_vec();
+    assert!(source.unfolded(6, &points, &faces, &budget).unwrap());
+    // The second quad pleats back over the first, just above the source.
+    points[2] = [0.1, 0., 0.05];
+    points[5] = [0.1, 1., 0.05];
+    assert!(!source.unfolded(6, &points, &faces, &budget).unwrap());
+    // Raised past vertical, a 103° turn over a 17° source bend, the second quad
+    // lies too far from the source for its nearest normal to judge the join.
+    points[2] = [0.8, 0., 0.9];
+    points[5] = [0.8, 1., 0.9];
+    assert!(source.unfolded(6, &points, &faces, &budget).unwrap());
+    assert!(source.follows_bends(6, &points, &faces, &budget).unwrap());
 }
 
 #[test]
@@ -130,7 +212,10 @@ fn surface_row_splits_share_the_crossing_edge_midpoint() {
         [1., 1., 0.],
         [5., 1., 0.],
     ];
-    let (result, faces) = insert_surface_rows(
+    let PolygonMesh {
+        points: result,
+        faces,
+    } = insert_surface_rows(
         &points,
         &[vec![0, 1, 4, 3], vec![1, 2, 5, 4]],
         &[0, 0, 0, 1, 1, 1],
@@ -152,7 +237,7 @@ fn surface_row_splits_share_the_crossing_edge_midpoint() {
 fn facing_refusal_preserves_crossing_reason_and_border_ids() {
     let border = [[0., 0., 0.], [2., 2., 0.], [0., 2., 0.], [1., 0., 0.]];
     let ids = [10, 20, 30, 40];
-    let result = crate::circle_relax::accepted_normal(
+    let result = _analysis::circle_relax::accepted_normal(
         &border,
         [0., 0., 1.],
         &ids,
@@ -160,8 +245,8 @@ fn facing_refusal_preserves_crossing_reason_and_border_ids() {
         &Budget::start(None),
     );
     assert!(
-        matches!(result, Err(Problem::Refused(reason, Some(vertices), _))
-        if reason.contains("cross or touch") && vertices == ids)
+        matches!(result, Err(Problem::Refused { message, vertices: Some(vertices), .. })
+        if message.contains("cross or touch") && vertices == ids)
     );
 }
 
@@ -216,23 +301,20 @@ fn transverse_rows_on_straight_and_bent_limbs() {
                 points[(LEVELS - 1) * N] = points[2 * N];
             }
             let nf = faces.len();
-            let nv = points.len();
-            let mesh = crate::splice::from_patch(points, faces).unwrap();
-            let ne = mesh.topology.edges.len() / 2;
+            let mesh = _analysis::splice::from_patch(points, faces).unwrap();
             let budget = Budget::start(None);
             let ctx = RegionContext::new(
                 &mesh,
-                [nv, ne, nf, nv, ne, nf].map(|n| vec![0; n]).into(),
+                _analysis::domains::FlagColumns::cleared(mesh.counts()),
                 &budget,
             )
             .unwrap();
-            let disk = super::super::prepare_owned(
+            let disk = _analysis::disk_prepare::prepare_owned(
                 &ctx,
                 (0..N).collect(),
                 (0..nf).collect(),
                 vec![],
                 vec![],
-                "ORIGINAL",
                 false,
                 None,
                 None,
@@ -246,22 +328,51 @@ fn transverse_rows_on_straight_and_bent_limbs() {
             .ok()
             .unwrap();
             let candidate =
-                transverse::build(&disk, 0, &[], &[], Some(1.), 1, false, None, false, &budget)
-                    .unwrap();
+                transverse::build(&disk, 0, &[], &[], Some(1.), 1, None, false, &budget).unwrap();
             if touching {
                 assert!(candidate.is_none(), "touching source sheets were joined");
                 continue;
             }
-            let (layout, _, rows) = candidate.expect("transverse limb fill");
+            let transverse::RowFill {
+                fill: SlottedLayout { layout, .. },
+                rows,
+            } = candidate.expect("transverse limb fill");
             assert!(rows >= 12);
             if height_scale < 1. {
-                let (normal, _) = build_rows(&disk, &[0], &[], &[], Some(1.), 1, false, &budget)
+                let normal = build_rows(&disk, &[0], &[], &[], Some(1.), 1, false, &budget)
                     .unwrap()
-                    .expect("shallow folded disk should reach physical rows");
-                assert_eq!(normal.input.2, layout.input.2);
-                assert_eq!(normal.input.1, layout.input.1);
+                    .expect("shallow folded disk should reach physical rows")
+                    .layout;
+                // Its tip rows fold. The offer tries to repair them before ranking, and these rows
+                // win either way: the unfolded alternatives miss the surface target. The
+                // untwisted limb's fold may survive, leaving the rows as generated for finishing.
+                let source = RowSource::shared(&disk, &budget).unwrap();
+                let unfolded = |points: &[Point], faces: &[Vec<usize>]| {
+                    source.unfolded(usize::MAX, points, faces, &budget).unwrap()
+                };
+                assert!(!unfolded(&layout.input.points, &layout.input.faces));
+                let repaired = unfolded(&normal.input.points, &normal.input.faces);
+                assert!(repaired || twist == 0.);
+                assert!(repaired || normal.input.points == layout.input.points);
+                // A repair may start a face at another corner to choose its diagonal.
+                let cycles = |faces: &[Vec<usize>]| -> Vec<Vec<usize>> {
+                    let from_lowest = |f: &Vec<usize>| {
+                        let k = (0..f.len()).min_by_key(|&k| f[k]).unwrap();
+                        [&f[k..], &f[..k]].concat()
+                    };
+                    faces.iter().map(from_lowest).collect()
+                };
+                assert!(
+                    cycles(&normal.input.faces) == cycles(&layout.input.faces),
+                    "finishing changed the rows' faces"
+                );
+                assert_eq!(normal.input.points[..N], layout.input.points[..N]);
             }
-            let (_, pts, faces) = &*layout.input;
+            let _analysis::adaptive::Input {
+                boundary: _,
+                points: pts,
+                faces,
+            } = &*layout.input;
             let phase = faces[0]
                 .iter()
                 .copied()
@@ -312,10 +423,10 @@ fn curved_disk() -> (RegionContext, DiskInput) {
         .flat_map(|y| (0..side - 1).map(move |x| y * side + x))
         .map(|v| vec![v, v + 1, v + side + 1, v + side])
         .collect();
-    let mesh = crate::splice::from_patch(points, faces).unwrap();
+    let mesh = _analysis::splice::from_patch(points, faces).unwrap();
     let ctx = RegionContext::new(
         &mesh,
-        [49, 84, 36, 49, 84, 36].map(|n| vec![0; n]).into(),
+        _analysis::domains::FlagColumns::cleared(mesh.counts()),
         &Budget::start(None),
     )
     .unwrap();
@@ -325,13 +436,12 @@ fn curved_disk() -> (RegionContext, DiskInput) {
         .chain((1..=last).rev().map(|x| last * side + x))
         .chain((1..=last).rev().map(|y| y * side))
         .collect();
-    let disk = super::super::prepare_owned(
+    let disk = _analysis::disk_prepare::prepare_owned(
         &ctx,
         ring,
         (0..36).collect(),
         vec![],
         vec![],
-        "ORIGINAL",
         false,
         None,
         None,
@@ -350,7 +460,6 @@ fn curved_disk() -> (RegionContext, DiskInput) {
 /// The stepped core fits mirrored patches only; this disk mirrors in x (mask 1).
 #[test]
 fn a_missed_count_publishes_the_stepped_core_and_names_it() {
-    Python::initialize();
     let (_ctx, disk) = curved_disk();
     let n = disk.ring.len();
     assert_eq!(n, 24);
@@ -361,12 +470,11 @@ fn a_missed_count_publishes_the_stepped_core_and_names_it() {
         for cut in 1..h / 2 {
             let wanted = n + w * h - 4 * cut;
             let budget = Budget::start(Some(20.));
-            let layout =
-                inset_density_layout(&disk, &[1], &[], false, wanted as f64, &budget, true)
-                    .expect("inset density layout");
+            let layout = inset_density_layout(&disk, &[1], &[], wanted as f64, &budget, true)
+                .expect("inset density layout");
             let origins = &layout.origins;
             if origins.contains(&"stepped core") {
-                assert_eq!(layout.input.2.len(), wanted, "w={w} cut={cut}");
+                assert_eq!(layout.input.faces.len(), wanted, "w={w} cut={cut}");
                 stepped += 1;
             } else {
                 assert!(
@@ -377,4 +485,41 @@ fn a_missed_count_publishes_the_stepped_core_and_names_it() {
         }
     }
     assert!(stepped > 0, "the stepped core decided no count");
+}
+
+#[test]
+fn improved_matching_finds_the_hole_between_samples() {
+    let mut budget = Budget::start(None);
+    let points = [
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [1., 1., 0.],
+        [0., 1., 0.],
+        [0.4, 0.4, 0.],
+        [0.6, 0.4, 0.],
+        [0.6, 0.6, 0.],
+        [0.4, 0.6, 0.],
+    ];
+    let ids = [
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+    ];
+    let source = RowSource::indexed(
+        ids.map(|row| row.map(|i| points[i])).to_vec(),
+        ids.to_vec(),
+        &budget,
+    )
+    .unwrap();
+    let fill = [[0, 1, 2], [0, 2, 3]]
+        .map(|row| row.map(|i| points[i]))
+        .to_vec();
+    assert!(surface_gap(fill.clone(), &source, &budget).unwrap() < 1e-6);
+    budget.exact_gap = true;
+    assert!((surface_gap(fill, &source, &budget).unwrap() - 0.1).abs() < 1e-6);
 }

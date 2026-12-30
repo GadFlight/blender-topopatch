@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: CC0-1.0
 """Mesh-local reflection constraints for private Topopatch deformation plans."""
+from collections.abc import Iterator, Mapping
 from contextlib import redirect_stdout
+from dataclasses import dataclass
 from io import StringIO
 import numpy as np
 import bmesh
@@ -11,33 +13,32 @@ from bpy.types import Context, Mesh
 from mathutils import Vector
 
 from .mesh_utils import SavedSelectionState, deselect_all, edit_mesh
-from .analysis_engine import (PROJECTION_HIDDEN_MOVED, PROJECTION_MISMATCH,
-                              PROJECTION_OPEN_RIM_MOVED)
+from .analysis_engine import ProjectionFailure, ProjectionKind
 from .geometry import check_deadline
 from .geometry_core import SourceSymmetryError as SourceSymmetryError, SymmetryError as SymmetryError
 from . import batch_symmetry
-from .batch_data import Integers, MeshData
+from .batch_arrays import AxisMap, Maps, MirrorRows
+from .batch_data import MeshData
 
 # Blender 5.2.2 transform_convert_mesh.cc uses this object-local matching distance.
 MIRROR_DISTANCE = 0.00002
 
 
-def projection_error(code: int, indices: set[int], distance: float) -> Exception:
-    if code == PROJECTION_MISMATCH:
-        return _mismatch(indices, distance)
-    if code == PROJECTION_HIDDEN_MOVED:
-        error = SymmetryError(_HIDDEN_MOVED)
-        error.vertices = tuple(sorted(indices))
-        return error
-    if code == PROJECTION_OPEN_RIM_MOVED:
-        error = SymmetryError(_OPEN_RIM_MOVED)
-        error.vertices = tuple(sorted(indices))
-        return error
-    return ValueError(f'Unknown native projection failure code {code}')
+def projection_error(failure: ProjectionFailure) -> Exception:
+    indices = set(failure.rows)
+    match failure.kind:
+        case ProjectionKind.STRICT_MISMATCH:
+            return _mismatch(indices, failure.distance)
+        case ProjectionKind.HIDDEN_MOVED:
+            error = SymmetryError(_HIDDEN_MOVED)
+        case ProjectionKind.OPEN_RIM_MOVED:
+            error = SymmetryError(_OPEN_RIM_MOVED)
+    error.vertices = tuple(sorted(indices))
+    return error
 
 
 def topology_rows(context: Context, data: MeshData, axes: tuple[int, ...],
-                  deadline: float | None) -> tuple[tuple[int, Integers], ...]:
+                  deadline: float | None) -> Maps:
     """Acquire owned topology correspondence without constructing live planning adapters.
 
     Exact graph reflection uses captured data. Only unresolved axes enter Blender's
@@ -47,7 +48,7 @@ def topology_rows(context: Context, data: MeshData, axes: tuple[int, ...],
         check_deadline(deadline, 'matching mirrored topology')
         return ()
     captured = batch_symmetry.exact_maps(data, axes, MIRROR_DISTANCE, deadline)
-    rows: list[tuple[int, Integers]] = []
+    rows: list[AxisMap] = []
     for axis in axes:
         mapping = captured[axis]
         if mapping is None:
@@ -55,11 +56,11 @@ def topology_rows(context: Context, data: MeshData, axes: tuple[int, ...],
             bm.verts.ensure_lookup_table()
             bm.verts.index_update()
             pairs = topology_map(context, bm, axis, deadline)
-            values = np.full(len(data.source.positions), -1, dtype=np.int32)
-            for vertex, other in pairs.items():
-                values[vertex.index] = other.index
-            mapping = batch_symmetry.complete_topology(data,axis,values,MIRROR_DISTANCE,deadline)
-        rows.append((axis, mapping))
+            decoded = MirrorRows.partial(len(data.source.positions),
+                np.array([vertex.index for vertex in pairs], dtype=np.int32),
+                np.array([other.index for other in pairs.values()], dtype=np.int32))
+            mapping = batch_symmetry.complete_topology(data,axis,decoded,MIRROR_DISTANCE,deadline)
+        rows.append(AxisMap(axis, mapping))
     check_deadline(deadline, 'matching mirrored topology')
     return tuple(rows)
 
@@ -104,6 +105,49 @@ _SIGNS = tuple(tuple(-1.0 if mask & (1 << axis) else 1.0 for axis in range(3)) f
 def reflected(point: Vector, mask: int) -> Vector:
     x, y, z = _SIGNS[mask]
     return Vector((x * point.x, y * point.y, z * point.z))
+
+
+@dataclass(frozen=True, slots=True)
+class Member:
+    """One vertex of a reflection orbit and the mirror-axes mask that reflects the orbit's
+    root onto it."""
+    vertex: int
+    mask: int
+
+
+@dataclass(frozen=True, slots=True)
+class Orbit:
+    """The members of one reflection orbit; the root is the member whose mask is 0."""
+    members: tuple[Member, ...]
+
+    @staticmethod
+    def single(vertex: int) -> 'Orbit':
+        """The orbit of a vertex with no mirror images."""
+        return Orbit((Member(vertex, 0),))
+
+    def by_mask(self) -> dict[int, int]:
+        """Map each axes mask to the vertex it reflects the root onto."""
+        return {member.mask: member.vertex for member in self.members}
+
+    def image(self, mask: int) -> int:
+        """Return the vertex the given axes mask reflects the root onto."""
+        for member in self.members:
+            if member.mask == mask:
+                return member.vertex
+        raise KeyError(mask)
+
+    def vertices(self) -> tuple[int, ...]:
+        return tuple(member.vertex for member in self.members)
+
+    def remapped(self, indices: Mapping[int, int]) -> 'Orbit':
+        """The same orbit with each vertex renumbered through `indices`."""
+        return Orbit(tuple(Member(indices[member.vertex], member.mask) for member in self.members))
+
+    def __iter__(self) -> Iterator[Member]:
+        return iter(self.members)
+
+    def __len__(self) -> int:
+        return len(self.members)
 
 
 def topology_map(context: Context, bm: BMesh, axis: int,

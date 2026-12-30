@@ -17,8 +17,7 @@ def main() -> None:
     package = ModuleType('topopatch')
     package.__path__ = [str(ROOT / 'topopatch')]
     with patch.dict(sys.modules, {'topopatch': package}):
-        from topopatch import analysis_engine, batch_tessellation, density_quality
-        from topopatch.adaptive_topology import Patch
+        from topopatch import analysis_engine, batch_tessellation, fill_score
         from topopatch.topopatch_geometry import quadrangulate
         rim = ((0.,0.,0.), (2.,0.,0.), (3.,1.,0.), (2.,2.,0.), (0.,2.,0.), (-1.,1.,0.))
         faces = quadrangulate(rim,(0.,0.,1.))
@@ -37,12 +36,11 @@ def main() -> None:
         assert min(cross_products) > 0 and isclose(sum(cross_products)/2, 2.75)
         crowded = crowded_band()
         regular = band((0., .8, 1.6, 2.4, 3.2, 4.))
-        def quality(mesh: Mesh) -> density_quality.Quality:
-            return density_quality.measure(Patch(16, mesh.points, mesh.faces))
-        a, b = quality(crowded), quality(regular)
-        assert isclose(a.area, 4 * 16 * sin(pi/8)) and isclose(a.area, b.area)
-        assert a.size > b.size and a.transition > b.transition
-        assert b.size < 1e-12 and b.transition < 1e-12
+        def areas(mesh: Mesh) -> list[float]:
+            return [fill_score.area(mesh.points, face) for face in mesh.faces]
+        a, b = areas(crowded), areas(regular)
+        assert isclose(sum(a), 4 * 16 * sin(pi/8)) and isclose(sum(a), sum(b))
+        assert max(a) > 5 * min(a) and isclose(max(b), min(b))
     print('Passed Python concave tessellation, band area and row-spacing checks')
 
 

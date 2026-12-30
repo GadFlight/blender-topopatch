@@ -1,28 +1,23 @@
 // SPDX-License-Identifier: CC0-1.0
 //! Retained spatial band relaxation: ordered uniform diffusion, nearest projection and backtracking.
-use crate::region_context::{Problem, RegionContext, report};
+use crate::Position;
+use crate::orbits::Member;
+use crate::region_context::{Problem, RegionContext};
 use crate::source_reflection::SourceReflection;
 use crate::{
     Point,
     budget::Budget,
-    errors::{Error, SolveError},
-    vector::{cross, mathutils_dot, mathutils_length, sub},
+    errors::{Error, Fault},
+    vector::{mathutils_length, sub},
     work_queue::Expanded,
 };
 use pyo3::prelude::*;
 use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
 
-/// A band relaxation step and the reason of the face that refused it.
-pub(crate) type Step = (f64, Option<String>);
-/// A relaxed band with its surroundings: the band relaxation, the surrounding vertices
-/// that moved, a projection failure of the surroundings, and any other refusal of them.
-pub(crate) type Completed = (
-    BandRelaxed,
-    Vec<(usize, Point)>,
-    Option<crate::orbits::Failure>,
-    Option<Py<PyAny>>,
-);
+use crate::errors::BandStep;
+/// A relaxed band with its surroundings.
+pub(crate) type Completed = crate::region_relax::Completed<BandRelaxed>;
 
 pub(crate) struct Input {
     pub layout: Expanded,
@@ -46,89 +41,109 @@ pub(crate) struct BandRelaxed {
     #[pyo3(get)]
     fraction: f64,
     #[pyo3(get)]
-    shape_fraction: f64,
-    #[pyo3(get)]
     started: bool,
-    #[pyo3(get)]
-    steps: Vec<Step>,
+    steps: Vec<BandStep>,
 }
 #[pymethods]
 impl BandRelaxed {
-    pub(crate) fn positions(&self) -> Vec<(usize, Point)> {
+    #[getter]
+    fn steps(&self) -> Vec<crate::py_errors::PyBandStep> {
+        self.steps.iter().cloned().map(Into::into).collect()
+    }
+    #[pyo3(name = "positions")]
+    fn py_positions(&self) -> Vec<crate::py_base::PyPosition> {
+        crate::py_base::to_python(&self.positions())
+    }
+}
+
+impl BandRelaxed {
+    pub(crate) fn positions(&self) -> Vec<Position> {
         self.moving
             .iter()
             .map(|&v| {
-                (
+                Position::new(
                     if self.sources.is_empty() {
                         v
                     } else {
                         self.sources[v]
                     },
-                    self.layout.input.1[v],
+                    self.layout.input.points[v],
                 )
             })
             .collect()
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "retained mesh, operation settings and execution budget"
-)]
 pub(crate) fn source(
     ctx: &RegionContext,
-    py: Python<'_>,
-    bands: Vec<(Vec<Vec<usize>>, Vec<usize>)>,
-    maps: &Bound<'_, PyAny>,
-    initial: Vec<(usize, Point)>,
-    goal: &str,
+    bands: Vec<crate::region_context::route::Band>,
+    maps: crate::source_constraints::MapsInput,
+    initial: Vec<Position>,
     debug: bool,
     seconds: Option<f64>,
-) -> PyResult<BandRelaxed> {
+) -> Result<BandRelaxed, Fault> {
     if !crate::budget::valid_seconds(seconds)
         || bands.is_empty()
-        || bands.iter().any(|(r, f)| {
-            r.is_empty()
-                || r.iter()
-                    .flatten()
-                    .any(|&v| v >= ctx.flags.hidden_vertices.len())
-                || f.is_empty()
-                || f.iter().any(|&f| f >= ctx.flags.hidden_faces.len())
-        })
+        || bands
+            .iter()
+            .any(|crate::region_context::route::Band { rims: r, faces: f }| {
+                r.is_empty()
+                    || r.iter()
+                        .flatten()
+                        .any(|&v| v >= ctx.flags.hidden.vertices.len())
+                    || f.is_empty()
+                    || f.iter().any(|&f| f >= ctx.flags.hidden.faces.len())
+            })
     {
         return Err(Error::Invalid("Invalid source band relaxation rows").into());
     }
     let budget = Budget::start(seconds);
-    py.detach(|| ctx.prepare(&budget))?;
-    let maps = crate::source_constraints::read_maps(
-        py,
-        maps,
-        &ctx.mesh.topology,
-        ctx.flags.hidden_vertices.len(),
-        &budget,
-    )?;
+    ctx.prepare(&budget)?;
+    let maps = maps.validated(&ctx.mesh.topology, ctx.flags.hidden.vertices.len(), &budget)?;
     if !maps.is_empty() {
         let regions = bands
             .iter()
-            .map(|(r, f)| (r[0].clone(), f.clone()))
+            .map(|band| crate::region_context::route::Region {
+                ring: band.rims[0].clone(),
+                faces: band.faces.clone(),
+            })
             .collect();
-        let _ = report(
-            py,
-            py.detach(|| crate::region_context::images::resolve(ctx, regions, &maps, &budget)),
-        )?;
+        crate::region_context::images::resolve(ctx, regions, &maps, &budget)?;
     } else if bands.len() != 1 {
-        return Err(Error::Solve("Select one patch at a time. Additional selected patches must be matching copies under mesh symmetry.", crate::errors::reason::SEPARATE_PATCHES).into());
+        let patches: Vec<BTreeSet<_>> = bands
+            .iter()
+            .map(|band| band.faces.iter().copied().collect())
+            .collect();
+        return Err(Problem::separate_patches(
+            "Select one patch at a time. Additional selected patches must be matching copies under mesh symmetry.",
+            ctx.smaller_patches(&patches),
+        )
+        .into());
     }
-    let (rings, mut faces) = bands.into_iter().next().unwrap();
-    // A refusal with the source vertex whose reflection failed, if any.
-    struct Refusal(Problem, Option<usize>);
+    let crate::region_context::route::Band {
+        rims: rings,
+        mut faces,
+    } = bands.into_iter().next().unwrap();
+    /// A refusal with the source vertex whose reflection failed, if any.
+    struct Refusal {
+        problem: Problem,
+        failed: Option<usize>,
+    }
     impl From<Error> for Refusal {
         fn from(error: Error) -> Self {
-            Self(error.into(), None)
+            Self {
+                problem: error.into(),
+                failed: None,
+            }
         }
     }
-    // Concurrent searches may be waiting for Python: hold it only to build errors.
-    let prepared = py.detach(|| -> Result<_, Refusal> {
+    /// The band's source context and its relaxation input, with the rows they index.
+    struct Prepared {
+        rim: BTreeSet<usize>,
+        rows: Vec<usize>,
+        input: Input,
+    }
+    let prepared = (|| -> Result<_, Refusal> {
         faces.sort_unstable();
         faces.dedup();
         let current = ctx.with_mesh(&ctx.mesh.updated(&initial)?)?;
@@ -144,7 +159,10 @@ pub(crate) fn source(
         let fixed = rim.clone();
         current
             .require_visible(vertices.iter().copied(), &budget)
-            .map_err(|problem| Refusal(problem, None))?;
+            .map_err(|problem| Refusal {
+                problem,
+                failed: None,
+            })?;
         let correspond = if maps.is_empty() {
             Vec::new()
         } else {
@@ -153,16 +171,19 @@ pub(crate) fn source(
                 repair.hidden.clone(),
                 repair.open_rim.clone(),
                 crate::reflection::MIRROR_DISTANCE,
-                current.flags.hidden_vertices.len(),
+                current.flags.hidden.vertices.len(),
             )?;
             let prepared = (|| {
                 for &v in &vertices {
                     if reflection
                         .orbit(v, &budget)?
                         .iter()
-                        .any(|&(other, _)| repair.geometry_hidden(other))
+                        .any(|&Member { row: other, .. }| repair.geometry_hidden(other))
                     {
-                        return Err(Error::Solve(crate::region_context::HIDDEN_CONTACT, 0));
+                        return Err(Error::Solve {
+                            message: crate::region_context::HIDDEN_CONTACT,
+                            reasons: 0,
+                        });
                     }
                 }
                 crate::circle_coordinates::invariants(
@@ -173,7 +194,10 @@ pub(crate) fn source(
                     &budget,
                 )
             })();
-            prepared.map_err(|error| Refusal(error.into(), reflection.failed))?
+            prepared.map_err(|error| Refusal {
+                problem: error.into(),
+                failed: reflection.failed,
+            })?
         };
         let rows: Vec<_> = vertices.iter().copied().collect();
         let indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, &v)| (v, i)).collect();
@@ -235,14 +259,13 @@ pub(crate) fn source(
             .collect();
         let maps = correspond
             .into_iter()
-            .map(|(m, mapping)| {
-                (
-                    m,
-                    mapping
-                        .into_iter()
-                        .map(|(a, b)| (indices[&a], indices[&b]))
-                        .collect(),
-                )
+            .map(|map| crate::area_fit::MirrorMap {
+                mask: map.mask,
+                partners: map
+                    .partners
+                    .into_iter()
+                    .map(|(a, b)| (indices[&a], indices[&b]))
+                    .collect(),
             })
             .collect();
         let input = Input {
@@ -253,43 +276,23 @@ pub(crate) fn source(
             scale,
             maps,
         };
-        Ok((current, rim, rows, indices, input))
-    });
-    let (current, rim, rows, indices, input) = prepared.map_err(|Refusal(problem, failed)| {
-        let error = problem.exception(py);
+        Ok(Prepared { rim, rows, input })
+    })();
+    let Prepared { rim, rows, input } = prepared.map_err(|Refusal { problem, failed }| {
+        let mut error = Fault::from(problem);
         if let Some(v) = failed {
-            match crate::errors::failure(py, &error) {
-                Ok(mut details) => details.source_reflection_vertex = Some(v),
-                Err(lookup) => return lookup,
-            }
+            error.details().source_reflection_vertex = Some(v);
         }
         error
     })?;
-    let mut result = run(input, py, debug, &budget)?;
-    if goal != "ORIGINAL" {
-        let local = rings
-            .iter()
-            .map(|r| r.iter().map(|i| indices[i]).collect())
-            .collect::<Vec<_>>();
-        (result.layout, result.shape_fraction) = py.detach(|| {
-            crate::band_goal::shape(
-                &result.layout,
-                &local,
-                &current,
-                &rows,
-                &faces,
-                goal,
-                &budget,
-            )
-        })?;
-    }
+    let mut result = run(input, debug, &budget)?;
     result.sources = rows;
     result.faces = faces;
     result.rim = rim.into_iter().collect();
     Ok(result)
 }
 
-fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<BandRelaxed> {
+fn run(input: Input, debug: bool, budget: &Budget) -> Result<BandRelaxed, Fault> {
     let Input {
         layout,
         neighbors,
@@ -298,11 +301,14 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
         scale,
         maps,
     } = input;
-    let (count, points, faces) = layout.input.as_ref();
-    // Concurrent searches may be waiting for Python: hold it only to build errors.
+    let crate::adaptive::Input {
+        boundary: count,
+        points,
+        faces,
+    } = layout.input.as_ref();
     {
-        let masks: Vec<_> = maps.iter().map(|(mask, _)| *mask).collect();
-        let relaxed = py.detach(|| -> PyResult<_> {
+        let masks: Vec<_> = maps.iter().map(|map| map.mask).collect();
+        let relaxed = (|| -> Result<_, Fault> {
             if fixed.is_empty()
                 || neighbors.len() != points.len()
                 || !scale.is_finite()
@@ -312,14 +318,14 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
                 return Err(Error::Invalid("Invalid retained band relaxation input").into());
             }
             budget.check()?;
-            Ok(crate::physical_relax::run(
-                &layout,
-                &masks,
-                crate::reflection::MIRROR_DISTANCE,
-                &fixed,
-                budget,
+            let partners: Vec<Vec<_>> = maps
+                .iter()
+                .map(|map| (0..points.len()).map(|v| map.partners[&v]).collect())
+                .collect();
+            Ok(crate::physical_relax::polish_mapped(
+                &layout, &masks, &partners, None, &fixed, budget, None,
             )?)
-        })?;
+        })()?;
         if let Ok(relaxed) = relaxed {
             return Ok(BandRelaxed {
                 layout: relaxed,
@@ -329,15 +335,45 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
                 rim: Vec::new(),
                 missed: 0,
                 fraction: 1.,
-                shape_fraction: 1.,
                 started: true,
-                steps: if debug { vec![(1., None)] } else { Vec::new() },
+                steps: if debug {
+                    vec![BandStep {
+                        fraction: 1.,
+                        refusal: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
             });
         }
         // Smoothing needs a valid starting surface. A generated band can start with
         // straight-corner quads, which the equilibrium solve below moves into shape.
     }
-    let (tree, targets, reach, normals, areas, indices, order) = py.detach(|| -> PyResult<_> {
+    /// What every backtracking step projects and checks against.
+    struct Guides {
+        tree: crate::surface_projector::TriangleDistance,
+        targets: HashMap<usize, Point>,
+        reach: f64,
+        normals: Vec<Point>,
+        areas: Vec<f64>,
+        indices: HashMap<usize, usize>,
+        order: crate::area_fit::RepresentativeOrder,
+    }
+    /// A valid backtracking step: its positions, missed projections and step fraction.
+    struct Planned {
+        positions: Vec<Point>,
+        missed: usize,
+        fraction: f64,
+    }
+    let Guides {
+        tree,
+        targets,
+        reach,
+        normals,
+        areas,
+        indices,
+        order,
+    } = (|| -> Result<_, Fault> {
         let base = crate::splice::from_patch(points.clone(), faces.clone())?;
         let origin = crate::vector::mean(fixed.iter().map(|&v| points[v]));
         let tolerance = (scale * 1e-6).max(1e-12);
@@ -347,10 +383,13 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
             diffusion.add_neighbor_rows(moving.clone(), &neighbors)?;
             let anchors = fixed
                 .iter()
-                .map(|&v| (v, sub(points[v], origin)))
+                .map(|&v| Position::new(v, sub(points[v], origin)))
                 .collect::<Vec<_>>();
-            let (diagonal, adjacent, rhs) =
-                diffusion.assemble(&moving, &anchors, budget.remaining(), Some(origin))?;
+            let crate::diffusion::System {
+                diagonal,
+                adjacent,
+                rhs,
+            } = diffusion.assemble(&moving, &anchors, budget.remaining(), Some(origin))?;
             let solved = crate::diffusion::solve_checked(
                 &diagonal,
                 &adjacent,
@@ -389,28 +428,39 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
             })
             .collect();
         let indices: HashMap<_, _> = moving.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-        if maps.iter().any(|(_, m)| {
+        if maps.iter().any(|map| {
+            let m = &map.partners;
             moving
                 .iter()
                 .any(|v| !m.contains_key(v) || !indices.contains_key(&m[v]))
         }) {
-            return Err(Error::Solve(
-                "Surface projection would mix fixed and movable mirrored vertices.",
-                0,
-            )
+            return Err(Error::Solve {
+                message: "Surface projection would mix fixed and movable mirrored vertices.",
+                reasons: 0,
+            }
             .into());
         }
-        let order: HashMap<_, _> = points
-            .iter()
-            .enumerate()
-            .map(|(v, &p)| (v, (p, v as i64)))
-            .collect();
-        Ok((tree, targets, reach, normals, areas, indices, order))
-    })?;
+        let order = crate::area_fit::order_by_index(
+            points
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(v, p)| Position::new(v, p)),
+        );
+        Ok(Guides {
+            tree,
+            targets,
+            reach,
+            normals,
+            areas,
+            indices,
+            order,
+        })
+    })()?;
     let started = reach > 0.;
     let symmetry = !maps.is_empty();
     let mut steps = Vec::new();
-    let planned = py.detach(|| {
+    let planned = (|| {
         let mut scratch = crate::validation::PolygonCheck::default();
         for backtrack in 0..16 {
             budget.check()?;
@@ -421,7 +471,11 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
             for &v in &moving {
                 let mut p =
                     std::array::from_fn(|a| points[v][a] + (targets[&v][a] - points[v][a]) * blend);
-                let (hit, _, distance) = tree.nearest(p, budget)?;
+                let crate::surface_projector::Nearest {
+                    point: hit,
+                    distance,
+                    ..
+                } = tree.nearest(p, budget)?;
                 if reach == 0. || distance > reach {
                     missed += 1;
                 } else {
@@ -453,7 +507,10 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
                             .ok_or(crate::errors::Error::Invalid(
                                 "Native band validation disagreed with its diagnostic predicate",
                             ))?;
-                        steps.push((fraction, Some(reason)));
+                        steps.push(crate::errors::BandStep {
+                            fraction,
+                            refusal: Some(reason),
+                        });
                     }
                     failed = true;
                     break;
@@ -465,17 +522,12 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
             for face in faces {
                 let polygon: Vec<_> = face.iter().map(|&v| trial[v]).collect();
                 let normal = crate::validation::polygon_normal(&polygon);
-                if crate::tessellation::polygon_checked(&polygon, &|| budget.check())?
-                    .iter()
-                    .any(|&[a, b, c]| {
-                        mathutils_dot(
-                            cross(sub(polygon[b], polygon[a]), sub(polygon[c], polygon[a])),
-                            normal,
-                        ) <= 0.
-                    })
-                {
+                if !crate::face_checks::forward(&polygon, normal) {
                     if debug {
-                        steps.push((fraction, None));
+                        steps.push(crate::errors::BandStep {
+                            fraction,
+                            refusal: None,
+                        });
                     }
                     failed = true;
                     break;
@@ -484,23 +536,32 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
             if failed {
                 continue;
             }
-            return Ok(Some((trial, missed, fraction)));
+            return Ok(Some(Planned {
+                positions: trial,
+                missed,
+                fraction,
+            }));
         }
         Ok::<_, Error>(None)
-    });
-    let (positions, missed, fraction) = match planned {
+    })();
+    let Planned {
+        positions,
+        missed,
+        fraction,
+    } = match planned {
         Ok(Some(result)) => result,
         result => {
-            let error = match result {
-                Err(error) => PyErr::from(error),
-                _ => SolveError::new_err(if symmetry {
+            let mut error = match result {
+                Err(error) => Fault::from(error),
+                _ => Fault::solve(if symmetry {
                     "Relax Patch found no valid step in 16 smaller trials with both band borders fixed, down to a trial that barely moves. A band face is already invalid or the symmetry projection moves it."
                 } else {
                     "Relax Patch found no valid step in 16 smaller trials with both band borders fixed, down to a trial that barely moves. A band face is already invalid."
                 }),
             };
-            crate::errors::failure(py, &error)?.band_steps(py, steps)?;
-            crate::errors::failure(py, &error)?.projection_started = started;
+            let details = error.details();
+            details.band_steps = Some(steps);
+            details.projection_started = started;
             return Err(error);
         }
     };
@@ -512,7 +573,6 @@ fn run(input: Input, py: Python<'_>, debug: bool, budget: &Budget) -> PyResult<B
         rim: Vec::new(),
         missed,
         fraction,
-        shape_fraction: 1.,
         started,
         steps,
     })

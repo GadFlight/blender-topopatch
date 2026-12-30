@@ -15,12 +15,29 @@ from .batch_arrays import Flags, integer_list
 type RegistrationOption = Literal['REGISTER', 'UNDO', 'UNDO_GROUPED', 'BLOCKING', 'MACRO',
                                   'GRAB_CURSOR', 'GRAB_CURSOR_X', 'GRAB_CURSOR_Y',
                                   'DEPENDS_ON_CURSOR', 'PRESET', 'INTERNAL', 'MODAL_PRIORITY']
-type HistoryRecord = tuple[type[BMVert] | type[BMEdge] | type[BMFace], int]
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryRecord:
+    """One active-element history entry: the element's type and its row."""
+    kind: type[BMVert] | type[BMEdge] | type[BMFace]
+    row: int
+
+    @classmethod
+    def of(cls, element: BMVert | BMEdge | BMFace) -> 'HistoryRecord':
+        return cls(type(element), element.index)
 
 
 def effective_material_slot(index: int, slots: int) -> int:
     """Match Blender's clamped display slot, including the implicit first slot."""
     return max(0, min(index, slots-1))
+
+
+@dataclass(frozen=True, slots=True)
+class DensityReached:
+    """The density a refused Density trial reached, against the density it requested."""
+    reached: float
+    requested: float
 
 
 @dataclass(frozen=True)
@@ -30,7 +47,7 @@ class CandidateRefusal:
     message: str
     reasons: int
     vertices: tuple[int, ...]
-    measured: tuple[float, float] | None
+    measured: DensityReached | None
     diagnostic: str = ''
 
 
@@ -58,13 +75,13 @@ def edit_mesh(context: Context) -> Mesh:
 
 def add_history(bm: BMesh, records: Iterable[HistoryRecord]) -> None:
     """Rebuild the active-element history from element types and indices; tables must be ready."""
-    for element_type, index in records:
-        if element_type is BMVert:
-            bm.select_history.add(bm.verts[index])
-        elif element_type is BMEdge:
-            bm.select_history.add(bm.edges[index])
+    for record in records:
+        if record.kind is BMVert:
+            bm.select_history.add(bm.verts[record.row])
+        elif record.kind is BMEdge:
+            bm.select_history.add(bm.edges[record.row])
         else:
-            bm.select_history.add(bm.faces[index])
+            bm.select_history.add(bm.faces[record.row])
 
 def deselect_all(bm: BMesh) -> None:
     """Clear every selection flag; callers re-select and flush from the elements they keep."""
@@ -79,9 +96,9 @@ def deselect_all(bm: BMesh) -> None:
 SELECTION_FLAGS = ('.select_vert', '.select_edge', '.select_poly')
 
 
-def _domains(bm: BMesh) -> tuple[tuple[str, BMVertSeq | BMEdgeSeq | BMFaceSeq], ...]:
-    return ((SELECTION_FLAGS[0], bm.verts), (SELECTION_FLAGS[1], bm.edges),
-            (SELECTION_FLAGS[2], bm.faces))
+def _domains(bm: BMesh) -> dict[str, BMVertSeq | BMEdgeSeq | BMFaceSeq]:
+    """Each element sequence by its selection flag name, in `SELECTION_FLAGS` order."""
+    return dict(zip(SELECTION_FLAGS, (bm.verts, bm.edges, bm.faces), strict=True))
 
 
 def deselect_rows(bm: BMesh, flags: Mapping[str, Flags]) -> None:
@@ -90,7 +107,7 @@ def deselect_rows(bm: BMesh, flags: Mapping[str, Flags]) -> None:
     The caller guarantees that `flags` describe this mesh's selection (the acquisition
     snapshot of an unchanged input), so clearing only the set rows clears everything.
     """
-    for name, elements in _domains(bm):
+    for name, elements in _domains(bm).items():
         rows = flags[name]
         if len(rows) != len(elements):
             raise ValueError('Captured selection flags do not match the mesh')
@@ -119,23 +136,23 @@ class SavedSelectionState:
                    frozenset(v.index for v in bm.verts if v.select),
                    frozenset(e.index for e in bm.edges if e.select),
                    frozenset(f.index for f in bm.faces if f.select),
-                   tuple((type(element), element.index) for element in bm.select_history))
+                   tuple(HistoryRecord.of(element) for element in bm.select_history))
 
     @classmethod
     def from_flags(cls, context: Context, flags: Mapping[str, Flags],
                    bm: BMesh) -> 'SavedSelectionState':
         """Capture from flag arrays known to equal the mesh's selection; history from the mesh."""
-        for name, elements in _domains(bm):
+        for name, elements in _domains(bm).items():
             if len(flags[name]) != len(elements):
                 raise ValueError('Captured selection flags do not match the mesh')
             elements.index_update()
         verts, edges, faces = (frozenset(integer_list(np.flatnonzero(flags[name]).astype(np.int32)))
                                for name in SELECTION_FLAGS)
         return cls(tuple(context.tool_settings.mesh_select_mode), verts, edges, faces,
-                   tuple((type(element), element.index) for element in bm.select_history))
+                   tuple(HistoryRecord.of(element) for element in bm.select_history))
 
     def restore(self, context: Context, mesh: Mesh | None = None, *,
-                restore_mode: bool = True, reference: Mapping[str, Flags] | None = None) -> None:
+                reference: Mapping[str, Flags] | None = None) -> None:
         """Restore the exact selection state captured by this SavedSelectionState.
 
         `reference` describes the mesh's current selection when the caller knows it (a
@@ -144,8 +161,7 @@ class SavedSelectionState:
         """
         # Mixed selection modes need the original active element type. Retain its index,
         # since a BMesh element reference may become invalid between capture and restore.
-        if restore_mode:
-            context.tool_settings.mesh_select_mode = list(self.mode)
+        context.tool_settings.mesh_select_mode = list(self.mode)
         if mesh is None:
             mesh = edit_mesh(context)
         bm = bmesh.from_edit_mesh(mesh)
@@ -154,9 +170,9 @@ class SavedSelectionState:
         bm.faces.ensure_lookup_table()
         saved = (self.selected_verts, self.selected_edges, self.selected_faces)
         if reference is not None and all(len(reference[name]) == len(elements)
-                                         for name, elements in _domains(bm)):
+                                         for name, elements in _domains(bm).items()):
             changed: list[set[int]] = []
-            for (name, _), chosen in zip(_domains(bm), saved, strict=True):
+            for name, chosen in zip(SELECTION_FLAGS, saved, strict=True):
                 current = np.flatnonzero(reference[name]).astype(np.int32)
                 wanted = np.fromiter(chosen, dtype=np.int32, count=len(chosen))
                 changed.append(set(integer_list(np.setxor1d(current, wanted).astype(np.int32))))

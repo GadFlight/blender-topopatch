@@ -17,13 +17,13 @@ from .geometry_core import (
     SolveFailure as SolveFailure,
     check_deadline as check_deadline,
     cross_2d as cross_2d,
-    diffusion_reference as diffusion_reference,
     native_call as native_call,
     native_reflection_failure as native_reflection_failure,
-    native_solve_failure as native_solve_failure,
     odd_density_message as odd_density_message,
     on_segment as on_segment,
     polygon_failure as polygon_failure,
+    require_even as require_even,
+    require_grid_parity as require_grid_parity,
     segments_cross as segments_cross,
     solve_diffusion as solve_diffusion)
 

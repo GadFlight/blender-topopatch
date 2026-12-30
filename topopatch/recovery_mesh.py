@@ -4,6 +4,7 @@ from __future__ import annotations
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import TYPE_CHECKING, Literal
 import zlib
 import bmesh
@@ -18,7 +19,7 @@ from bpy.types import (Attribute, BoolAttribute, FloatAttribute, FloatColorAttri
                        Float4x4Attribute, Float4Attribute, Mesh)
 from .mesh_utils import HistoryRecord, add_history, RefusedInput
 from .recovery_identity import UnsupportedCacheData, intrinsic_refusal
-from .batch_arrays import BlenderInt, Integers, blender_ints, integer_list
+from .batch_arrays import BlenderInt, FillRows, Integers, OUTSIDE, RowMap, SourceRows, blender_ints
 from .batch_topology import Subset
 from . import mesh_snapshot
 from . import recovery_custom
@@ -165,13 +166,14 @@ def write_attribute(attribute: Attribute, values: Buffer) -> None:
 
 
 @dataclass(frozen=True)
-class DomainRows:
-    point: Integers
-    edge: Integers
-    corner: Integers
-    face: Integers
+class DomainRows[Rows: RowMap[Enum]]:
+    """One relation between rows in each mesh domain."""
+    point: Rows
+    edge: Rows
+    corner: Rows
+    face: Rows
 
-    def domain(self, name: AttributeDomain) -> Integers:
+    def domain(self, name: AttributeDomain) -> Rows:
         match name:
             case 'POINT': return self.point
             case 'EDGE': return self.edge
@@ -181,9 +183,77 @@ class DomainRows:
 
 
 @dataclass(frozen=True)
+class DeformWeights:
+    """Vertex group weights as three parallel columns: vertex row, group index and weight."""
+    vertices: Buffer
+    groups: Buffer
+    values: Buffer
+
+    @property
+    def stored_bytes(self) -> int:
+        return len(self.vertices.data) + len(self.groups.data) + len(self.values.data)
+
+
+@dataclass(frozen=True)
+class ShapeLayer:
+    """One shape key's name and its vertex positions."""
+    name: str
+    positions: Buffer
+
+
+@dataclass(frozen=True, slots=True)
+class UvFlags:
+    """One UV map's name and whether it is the active render and clone map."""
+    name: str
+    render: bool
+    clone: bool
+
+
+type Rims = tuple[tuple[int, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ElementCounts:
+    """How many vertices, edges, corners and faces a captured mesh has."""
+    vertices: int
+    edges: int
+    corners: int
+    faces: int
+
+    @classmethod
+    def of_snapshot(cls, snapshot: mesh_snapshot.Snapshot) -> ElementCounts:
+        return cls(len(snapshot.positions), len(snapshot.edges), len(snapshot.corner_vertices),
+                   len(snapshot.face_offsets) - 1)
+
+    def domain(self, name: AttributeDomain) -> int:
+        match name:
+            case 'POINT': return self.vertices
+            case 'EDGE': return self.edges
+            case 'CORNER': return self.corners
+            case 'FACE': return self.faces
+            case _: raise ValueError(f'Unsupported mesh domain {name}')
+
+    def fits(self, live: BMesh) -> bool:
+        """Whether `live` has this mesh's vertex, edge and face counts."""
+        return (len(live.verts) == self.vertices and len(live.edges) == self.edges
+                and len(live.faces) == self.faces)
+
+
+@dataclass(frozen=True, slots=True)
+class Damage:
+    """What a fill puts right inside its patch before replacing it (`hole_cover`)."""
+    counts: ElementCounts
+    """The size of the mesh as it is."""
+    strays: tuple[int, ...] = ()
+    """The faces that are no part of the patch's surface, which are removed."""
+    rims: Rims = ()
+    """The holes, in rows of the mesh without the stray faces. Each gets a face, after all others."""
+
+
+@dataclass(frozen=True)
 class StatePart:
     state: MeshState
-    rows: DomainRows
+    rows: DomainRows[FillRows]
 
 
 @dataclass
@@ -197,19 +267,21 @@ class MeshState:
     layers use separate lossless owned codecs, without an RNA text conversion.
     Blender-owned Mesh IDs cannot be retained: ALO undo can invalidate them.
     """
-    counts: tuple[int, int, int, int]
+    counts: ElementCounts
     starts: Buffer
     layers: tuple[Layer, ...]
-    weights: tuple[Buffer, Buffer, Buffer] | None
-    shapes: tuple[tuple[str, Buffer], ...]
+    weights: DeformWeights | None
+    shapes: tuple[ShapeLayer, ...]
     history: tuple[HistoryRecord, ...]
     mode: set[Literal['VERT', 'EDGE', 'FACE']]
     uv_active: int
-    uv_flags: tuple[tuple[str, bool, bool], ...]
+    uv_flags: tuple[UvFlags, ...]
     active_face: int | None
     fallback: BMesh | None = None
     strings: tuple[recovery_custom.Strings, ...] = ()
     skins: tuple[recovery_custom.Skin, ...] = ()
+    # What was put right in this capture, but not yet in the mesh it was taken from.
+    damage: Damage | None = None
 
     @classmethod
     def capture(cls, source: BMesh, *, faces: set[int] | None = None,
@@ -230,7 +302,7 @@ class MeshState:
             raise ValueError('A retained face index is outside the source mesh')
         for elements in (source.verts, source.edges, source.faces):
             elements.index_update()
-        history = tuple((type(e), e.index) for e in source.select_history)
+        history = tuple(HistoryRecord.of(e) for e in source.select_history)
         active = source.faces.active.index if source.faces.active is not None else None
         owns_mesh = captured_mesh is None
         mesh = (bpy.data.meshes.new('Topopatch captured mesh') if captured_mesh is None
@@ -238,15 +310,14 @@ class MeshState:
         try:
             if owns_mesh:
                 source.to_mesh(mesh)
-            counts = (len(mesh.vertices), len(mesh.edges), len(mesh.loops), len(mesh.polygons))
-            if geometry is not None and counts != (
-                    len(geometry.positions), len(geometry.edges), len(geometry.corner_vertices),
-                    len(geometry.face_offsets) - 1):
+            counts = ElementCounts(len(mesh.vertices), len(mesh.edges), len(mesh.loops),
+                                   len(mesh.polygons))
+            if geometry is not None and counts != ElementCounts.of_snapshot(geometry):
                 raise ValueError('The retained geometry does not match the captured mesh')
             if geometry is not None:
                 starts = np.ascontiguousarray(geometry.face_offsets[:-1], dtype=np.int32)
             else:
-                starts = np.empty(counts[3], dtype=np.int32)
+                starts = np.empty(counts.faces, dtype=np.int32)
                 mesh.polygons.foreach_get('loop_start', starts)
             subset: Subset | None = None
             if faces is not None:
@@ -254,13 +325,13 @@ class MeshState:
                     corner_vertices = np.asarray(geometry.corner_vertices, dtype=np.int32)
                     corner_edges = np.asarray(geometry.corner_edges, dtype=np.int32)
                 else:
-                    corner_vertices = corner_rows(mesh, '.corner_vert', counts[2])
-                    corner_edges = corner_rows(mesh, '.corner_edge', counts[2])
-                offsets = np.append(starts, np.int32(counts[2]))
-                subset = Subset.capture(counts[0], counts[1], offsets, corner_vertices,
+                    corner_vertices = corner_rows(mesh, '.corner_vert', counts.corners)
+                    corner_edges = corner_rows(mesh, '.corner_edge', counts.corners)
+                offsets = np.append(starts, np.int32(counts.corners))
+                subset = Subset.capture(counts.vertices, counts.edges, offsets, corner_vertices,
                                         corner_edges, np.array(sorted(faces), dtype=np.int32))
-                counts = (len(subset.vertices), len(subset.edges), len(subset.corners),
-                          len(subset.faces))
+                counts = ElementCounts(len(subset.vertices), len(subset.edges),
+                                       len(subset.corners), len(subset.faces))
                 starts = subset.starts
                 history = ()
                 active = None
@@ -270,7 +341,8 @@ class MeshState:
             # them through the deprecated BMesh skin wrapper. Older builds need its codec.
             radius = mesh.attributes.get('skin_modifier_radius')
             ordinary_skin = isinstance(radius, Float2Attribute) and radius.domain == 'POINT'
-            strings, skins = recovery_custom.capture(source, subset, capture_skin=not ordinary_skin)
+            custom = recovery_custom.capture(source, subset, capture_skin=not ordinary_skin)
+            strings, skins = custom.strings, custom.skins
             fallback = False
             string_schema = {(layer.domain, layer.name) for layer in strings}
             for attribute in mesh.attributes:
@@ -292,7 +364,7 @@ class MeshState:
                     mapping = (subset.edge_map if attribute.name == '.corner_edge'
                                else subset.vertex_map)
                     indices = np.asarray(values.unpack(), dtype=np.int32)
-                    values = Buffer.pack(mapping[indices], compress=compress)
+                    values = Buffer.pack(mapping.images(indices), compress=compress)
                 layers.append(Layer(attribute.name, attribute.data_type, attribute.domain, values))
             if fallback:
                 return cls(counts, Buffer(b'', '<i4'), (), None, (), history,
@@ -310,19 +382,20 @@ class MeshState:
                         vertices.append(index)
                         groups.append(group)
                         values.append(weight)
-                weights = (Buffer.pack(np.asarray(vertices), compress=compress),
-                           Buffer.pack(np.asarray(groups), compress=compress),
-                           Buffer.pack(np.asarray(values), compress=compress))
-            shapes = tuple((
+                weights = DeformWeights(Buffer.pack(np.asarray(vertices), compress=compress),
+                                        Buffer.pack(np.asarray(groups), compress=compress),
+                                        Buffer.pack(np.asarray(values), compress=compress))
+            shapes = tuple(ShapeLayer(
                 name,
                 Buffer.pack(np.array([tuple(v[layer]) for v in source.verts
-                    if subset is None or subset.vertex_map.item(v.index) >= 0],
+                    if subset is None or subset.vertex_map.get(v.index) is not OUTSIDE],
                     dtype=np.float32), compress=compress))
                            for name, layer in source.verts.layers.shape.items())
             return cls(counts, Buffer.pack(starts, compress=compress), tuple(layers), weights,
                        shapes, history,
                        set(source.select_mode), mesh.uv_layers.active_index,
-                       tuple((uv.name, uv.active_render, uv.active_clone) for uv in mesh.uv_layers),
+                       tuple(UvFlags(uv.name, uv.active_render, uv.active_clone)
+                             for uv in mesh.uv_layers),
                        active, strings=strings, skins=skins)
         finally:
             if owns_mesh:
@@ -330,7 +403,7 @@ class MeshState:
 
     @classmethod
     def derived(cls, source: MeshState, snapshot: mesh_snapshot.Snapshot,
-                originals: DomainRows, parts: tuple[StatePart, ...]) -> MeshState:
+                originals: DomainRows[SourceRows], parts: tuple[StatePart, ...]) -> MeshState:
         """Assemble retained output from captured survivors and prepared patch attributes."""
         if source.shapes:
             raise RefusedInput('This mesh has shape keys. Replacing vertices would lose their '
@@ -362,7 +435,7 @@ class MeshState:
                          for part, available in zip(parts, part_layers, strict=True)
                          if (found := available.get(key)) is not None]
                 if prior is not None and len(old) > 0:
-                    count = source.counts[('POINT', 'EDGE', 'CORNER', 'FACE').index(schema.domain)]
+                    count = source.counts.domain(schema.domain)
                     if count:
                         assert prior_values is not None
                         width = len(prior_values)//count
@@ -373,12 +446,12 @@ class MeshState:
                             break
                 width = max(1, width)
                 result = np.zeros((len(old), width), dtype=np.dtype(schema.values.dtype))
-                kept = old >= 0
-                if prior_values is not None and np.any(kept):
-                    result[kept] = prior_values.reshape(-1, width)[old[kept]]
+                kept = old.matches()
+                if prior_values is not None and len(kept.rows):
+                    result[kept.rows] = prior_values.reshape(-1, width)[kept.partners]
                 for rows, added_values in added:
-                    keep = rows >= 0
-                    result[rows[keep]] = added_values.reshape(-1, width)[keep]
+                    placed = rows.matches()
+                    result[placed.partners] = added_values.reshape(-1, width)[placed.rows]
                 values = result.reshape(-1)
             described.append((schema.name, schema.kind, schema.domain))
             arrays.append(values)
@@ -396,56 +469,50 @@ class MeshState:
             old = originals.domain(layer.domain)
             values = [b'']*len(old)
             prior = layer.rows()
-            for row in integer_list(np.flatnonzero(old >= 0).astype(np.int32)):
-                values[row] = prior[old.item(row)]
+            for row, original in old.pairs().items():
+                values[row] = prior[original]
             for part in parts:
                 for added in part.state.strings:
                     if (added.name, added.domain) == (layer.name, layer.domain):
-                        rows = part.rows.domain(layer.domain)
-                        for row, value in zip(integer_list(rows), added.rows(), strict=True):
-                            if row >= 0:
-                                values[row] = value
+                        strings_added = added.rows()
+                        for row, target in part.rows.domain(layer.domain).pairs().items():
+                            values[target] = strings_added[row]
             strings.append(recovery_custom.Strings.pack(layer.name, layer.domain, values))
         skins: list[recovery_custom.Skin] = []
         for skin in source.skins:
             radii = np.zeros((len(originals.point), 2), dtype=np.float32)
             flags = np.zeros((len(originals.point), 2), dtype=np.bool_)
-            keep = originals.point >= 0
-            radii[keep] = np.frombuffer(zlib.decompress(skin.radii), dtype=np.float32).reshape(
-                -1, 2)[originals.point[keep]]
-            flags[keep] = np.frombuffer(zlib.decompress(skin.flags), dtype=np.bool_).reshape(
-                -1, 2)[originals.point[keep]]
+            kept = originals.point.matches()
+            radii[kept.rows] = np.frombuffer(zlib.decompress(skin.radii), dtype=np.float32).reshape(
+                -1, 2)[kept.partners]
+            flags[kept.rows] = np.frombuffer(zlib.decompress(skin.flags), dtype=np.bool_).reshape(
+                -1, 2)[kept.partners]
             for part in parts:
                 for added in part.state.skins:
                     if added.name == skin.name:
-                        rows = part.rows.point
-                        keep = rows >= 0
-                        radii[rows[keep]] = np.frombuffer(zlib.decompress(added.radii),
-                            dtype=np.float32).reshape(-1, 2)[keep]
-                        flags[rows[keep]] = np.frombuffer(zlib.decompress(added.flags),
-                            dtype=np.bool_).reshape(-1, 2)[keep]
+                        placed = part.rows.point.matches()
+                        radii[placed.partners] = np.frombuffer(zlib.decompress(added.radii),
+                            dtype=np.float32).reshape(-1, 2)[placed.rows]
+                        flags[placed.partners] = np.frombuffer(zlib.decompress(added.flags),
+                            dtype=np.bool_).reshape(-1, 2)[placed.rows]
             skins.append(recovery_custom.Skin(skin.name, zlib.compress(radii.tobytes(), 1),
                                               zlib.compress(flags.tobytes(), 1)))
-        inverse = np.full(source.counts[0], -1, dtype=np.int32)
-        keep = originals.point >= 0
-        inverse[originals.point[keep]] = np.flatnonzero(keep).astype(np.int32)
+        inverse = originals.point.inverse(source.counts.vertices)
         weight_rows: list[Integers] = []
         weight_groups: list[Integers] = []
         weight_values: list[NDArray[np.float32]] = []
         for state, mapping in [(source, inverse), *((part.state, part.rows.point) for part in parts)]:
-            if state.weights is not None:
-                rows, groups, weights = (buffer.unpack() for buffer in state.weights)
-                mapped = mapping[np.asarray(rows, dtype=np.int32)]
-                keep = mapped >= 0
-                weight_rows.append(mapped[keep])
-                weight_groups.append(np.asarray(groups[keep], dtype=np.int32))
-                weight_values.append(np.asarray(weights[keep], dtype=np.float32))
-        weights = (None if len(weight_rows) == 0 else (
+            if (deform := state.weights) is not None:
+                rows, groups, weights = (deform.vertices.unpack(), deform.groups.unpack(),
+                                         deform.values.unpack())
+                kept = mapping.matches_at(np.asarray(rows, dtype=np.int32))
+                weight_rows.append(kept.partners)
+                weight_groups.append(np.asarray(groups[kept.rows], dtype=np.int32))
+                weight_values.append(np.asarray(weights[kept.rows], dtype=np.float32))
+        weights = (None if len(weight_rows) == 0 else DeformWeights(
             Buffer.pack(np.concatenate(weight_rows)), Buffer.pack(np.concatenate(weight_groups)),
             Buffer.pack(np.concatenate(weight_values))))
-        counts = (len(snapshot.positions), len(snapshot.edges), len(snapshot.corner_vertices),
-                  len(snapshot.face_offsets)-1)
-        return cls(counts, Buffer.pack(snapshot.face_offsets[:-1]), tuple(layers), weights, (), (),
+        return cls(ElementCounts.of_snapshot(snapshot), Buffer.pack(snapshot.face_offsets[:-1]), tuple(layers), weights, (), (),
                    set(source.mode), source.uv_active, source.uv_flags, None,
                    strings=tuple(strings), skins=tuple(skins))
 
@@ -454,11 +521,11 @@ class MeshState:
         assert self.fallback is None
         mesh = bpy.data.meshes.new('Topopatch restored mesh')
         try:
-            vertices, edges, loops, faces = self.counts
-            mesh.vertices.add(vertices)
-            mesh.edges.add(edges)
+            loops = self.counts.corners
+            mesh.vertices.add(self.counts.vertices)
+            mesh.edges.add(self.counts.edges)
             mesh.loops.add(loops)
-            mesh.polygons.add(faces)
+            mesh.polygons.add(self.counts.faces)
             names = {layer.name for layer in self.layers}
             # Allocation can create selection attributes with true defaults. Absence in
             # the captured Mesh means false, not the newly allocated domain's defaults.
@@ -475,9 +542,9 @@ class MeshState:
                 write_attribute(attribute, layer.values)
             if self.uv_flags:
                 mesh.uv_layers.active_index = self.uv_active
-                for name, render, clone in self.uv_flags:
-                    uv = mesh.uv_layers[name]
-                    uv.active_render, uv.active_clone = render, clone
+                for flags in self.uv_flags:
+                    uv = mesh.uv_layers[flags.name]
+                    uv.active_render, uv.active_clone = flags.render, flags.clone
             return mesh
         except BaseException:
             bpy.data.meshes.remove(mesh)
@@ -488,7 +555,8 @@ class MeshState:
         if self.fallback is not None:
             return mesh_snapshot.capture_direct(self.fallback, 0)
         layers = {layer.name: layer for layer in self.layers}
-        vertices, edges, loops, faces = self.counts
+        vertices, edges, loops, faces = (self.counts.vertices, self.counts.edges,
+                                         self.counts.corners, self.counts.faces)
         def integers(name: str, count: int) -> Integers:
             return (np.asarray(layers[name].values.unpack(), dtype=np.int32) if count else
                     np.empty(0, dtype=np.int32))
@@ -501,7 +569,7 @@ class MeshState:
         return mesh_snapshot.Snapshot(0, positions.reshape(-1, 3),
             integers('.edge_verts', edges).reshape(-1, 2),
             np.append(np.asarray(self.starts.unpack(), dtype=np.int32), np.int32(loops)),
-            integers('.corner_vert', loops), flags, (), (), integers('.corner_edge', loops))
+            integers('.corner_vert', loops), flags, integers('.corner_edge', loops))
 
     def subset(self, faces: Integers, positions: dict[int, Vector] | None = None) -> 'MeshState':
         """Select compatible original domains, optionally applying a prepared coordinate phase.
@@ -512,37 +580,36 @@ class MeshState:
         if self.fallback is not None:
             raise ValueError('Native fallback attributes cannot be subset as owned arrays')
         source = self.geometry()
-        subset = Subset.capture(self.counts[0], self.counts[1], source.face_offsets,
+        subset = Subset.capture(self.counts.vertices, self.counts.edges, source.face_offsets,
                                 source.corner_vertices, source.corner_edges, faces)
-        counts = (len(subset.vertices), len(subset.edges), len(subset.corners), len(subset.faces))
-        domains: dict[str, int] = dict(zip(('POINT', 'EDGE', 'CORNER', 'FACE'),
-                                          self.counts, strict=True))
+        counts = ElementCounts(len(subset.vertices), len(subset.edges), len(subset.corners),
+                               len(subset.faces))
         layers: list[Layer] = []
         for layer in self.layers:
             values = layer.values.unpack()
-            size = domains[layer.domain]
+            size = self.counts.domain(layer.domain)
             if size:
                 values = values.reshape(size, -1)[subset.domain(layer.domain)].reshape(-1)
             if layer.name in ('.edge_verts', '.corner_vert', '.corner_edge'):
                 mapping = subset.edge_map if layer.name == '.corner_edge' else subset.vertex_map
-                values = mapping[np.asarray(values, dtype=np.int32)]
+                values = mapping.images(np.asarray(values, dtype=np.int32))
             elif layer.name == 'position' and positions:
                 points = values.reshape(-1, 3).copy()
                 for original, point in positions.items():
-                    row: int = subset.vertex_map.item(original)
-                    if row >= 0:
+                    row = subset.vertex_map.get(original)
+                    if row is not OUTSIDE:
                         points[row] = point.x, point.y, point.z
                 values = points.reshape(-1)
             layers.append(Layer(layer.name, layer.kind, layer.domain, Buffer.pack(values)))
         weights = None
-        if self.weights is not None:
-            vertices, groups, values = (part.unpack() for part in self.weights)
-            mapped = subset.vertex_map[np.asarray(vertices, dtype=np.int32)]
-            keep = mapped >= 0
-            weights = (Buffer.pack(mapped[keep]), Buffer.pack(groups[keep]),
-                       Buffer.pack(values[keep]))
-        shapes = tuple((name, Buffer.pack(buffer.unpack().reshape(-1, 3)[subset.vertices]))
-                       for name, buffer in self.shapes)
+        if (deform := self.weights) is not None:
+            groups, values = deform.groups.unpack(), deform.values.unpack()
+            kept = subset.vertex_map.matches_at(np.asarray(deform.vertices.unpack(), dtype=np.int32))
+            weights = DeformWeights(Buffer.pack(kept.partners), Buffer.pack(groups[kept.rows]),
+                                    Buffer.pack(values[kept.rows]))
+        shapes = tuple(ShapeLayer(shape.name,
+                                  Buffer.pack(shape.positions.unpack().reshape(-1, 3)[subset.vertices]))
+                       for shape in self.shapes)
         return MeshState(counts, Buffer.pack(subset.starts), tuple(layers), weights, shapes, (),
                          set(self.mode), self.uv_active, self.uv_flags, None,
                          strings=tuple(layer.gather(subset.domain(layer.domain))
@@ -561,19 +628,20 @@ class MeshState:
             for elements in (result.verts, result.edges, result.faces):
                 elements.ensure_lookup_table()
                 elements.index_update()
-            if self.weights is not None:
+            if (stored := self.weights) is not None:
                 deform = result.verts.layers.deform.verify()
                 vertices, groups, weights = array('i'), array('i'), array('f')
-                for target, buffer in zip((vertices, groups, weights), self.weights, strict=True):
-                    target.frombytes(buffer.raw())
+                vertices.frombytes(stored.vertices.raw())
+                groups.frombytes(stored.groups.raw())
+                weights.frombytes(stored.values.raw())
                 for vertex, group, weight in zip(vertices, groups, weights, strict=True):
                     result.verts[int(vertex)][deform][int(group)] = float(weight)
-            for name, buffer in self.shapes:
-                layer = result.verts.layers.shape.get(name)
+            for shape in self.shapes:
+                layer = result.verts.layers.shape.get(shape.name)
                 if layer is None:
-                    layer = result.verts.layers.shape.new(name)
+                    layer = result.verts.layers.shape.new(shape.name)
                 values = array('f')
-                values.frombytes(buffer.raw())
+                values.frombytes(shape.positions.raw())
                 for i, vertex in enumerate(result.verts):
                     vertex[layer] = Vector(values[3*i:3*i+3])
             recovery_custom.apply(result, self.strings, self.skins)
@@ -609,7 +677,7 @@ class MeshState:
     def stored_bytes(self) -> int:
         """Stored payload bytes; Python metadata and an optional native fallback are excluded."""
         return (len(self.starts.data) + sum(len(layer.values.data) for layer in self.layers)
-                + sum(len(buffer.data) for buffer in self.weights or ())
-                + sum(len(buffer.data) for _, buffer in self.shapes)
+                + (0 if self.weights is None else self.weights.stored_bytes)
+                + sum(len(shape.positions.data) for shape in self.shapes)
                 + sum(len(layer.offsets)+len(layer.payload) for layer in self.strings)
                 + sum(len(layer.radii)+len(layer.flags) for layer in self.skins))

@@ -7,8 +7,7 @@ import bmesh
 import bpy
 import numpy as np
 from numpy.typing import NDArray
-from bpy.types import (Float2Attribute, FloatVectorAttribute, Int2Attribute, IntAttribute, Mesh,
-                       Object)
+from bpy.types import FloatVectorAttribute, Int2Attribute, IntAttribute, Mesh, Object
 from bmesh.types import BMesh
 from .recovery_identity import intrinsic_collision, boolean_values
 from .batch_arrays import BlenderInt, Flags, Integers, frozen
@@ -22,24 +21,22 @@ class Snapshot:
     face_offsets: NDArray[np.int32]
     corner_vertices: NDArray[np.int32]
     flags: Mapping[str, NDArray[np.bool_]]
-    uv: tuple[NDArray[np.float32], ...]
-    uv_names: tuple[str, ...]
     corner_edges: NDArray[np.int32]
 
 
-def capture(obj: Object, *, include_uv: bool = False) -> Snapshot:
+def capture(obj: Object) -> Snapshot:
     """Read Object Mode storage or export the current Edit Mode BMesh exactly once."""
     source = obj.data
     assert isinstance(source, Mesh)
     if obj.mode != 'EDIT':
-        return read_owned(source, source.session_uid, include_uv=include_uv)
+        return read_owned(source, source.session_uid)
     bm = bmesh.from_edit_mesh(source)
     if intrinsic_collision(bm):
         raise ValueError('Cannot capture ambiguous intrinsic custom-data names')
     mesh = bpy.data.meshes.new('Topopatch acquisition')
     try:
         bm.to_mesh(mesh)
-        return read_owned(mesh, source.session_uid, include_uv=include_uv)
+        return read_owned(mesh, source.session_uid)
     finally:
         bpy.data.meshes.remove(mesh)
 
@@ -59,7 +56,7 @@ def capture_direct(bm: BMesh, source_uid: int) -> Snapshot:
         frozen(np.array([[v.index for v in e.verts] for e in bm.edges],
                          dtype=np.int32).reshape(-1, 2)), frozen(offsets),
         frozen(np.array([v.index for face in bm.faces for v in face.verts], dtype=np.int32)),
-        MappingProxyType(flags), (), (),
+        MappingProxyType(flags),
         frozen(np.array([loop.edge.index for face in bm.faces for loop in face.loops],
                          dtype=np.int32)))
 
@@ -80,7 +77,7 @@ def capture_prepared(bm: BMesh, source_uid: int) -> Snapshot:
         bpy.data.meshes.remove(temporary)
 
 
-def read_owned(mesh: Mesh, source_uid: int, *, include_uv: bool = False) -> Snapshot:
+def read_owned(mesh: Mesh, source_uid: int) -> Snapshot:
     """Copy arrays from already-owned storage; the caller keeps the input phase unchanged."""
     assert not mesh.is_editmode
     positions = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
@@ -108,13 +105,6 @@ def read_owned(mesh: Mesh, source_uid: int, *, include_uv: bool = False) -> Snap
                        ('.hide_edge', len(mesh.edges)), ('.hide_poly', len(mesh.polygons))):
         values = boolean_values(mesh, name, size)
         flags[name] = np.frombuffer(values.tobytes(), dtype=np.bool_)
-    uv: list[NDArray[np.float32]] = []
-    for layer in (mesh.uv_layers if include_uv else ()):
-        values = np.empty(len(mesh.loops) * 2, dtype=np.float32)
-        attribute = mesh.attributes.get(layer.name)
-        assert isinstance(attribute, Float2Attribute)
-        attribute.data.foreach_get('vector', values)
-        uv.append(np.frombuffer(values.tobytes(), dtype=np.float32).reshape(-1, 2))
     corner_edges = np.empty(len(mesh.loops), dtype=BlenderInt)
     corner_edge = mesh.attributes.get('.corner_edge')
     if len(mesh.loops) > 0:
@@ -125,7 +115,6 @@ def read_owned(mesh: Mesh, source_uid: int, *, include_uv: bool = False) -> Snap
                     np.frombuffer(edges.tobytes(), dtype=np.int32).reshape(-1, 2),
                     np.frombuffer(offsets.tobytes(), dtype=np.int32),
                     np.frombuffer(corners.tobytes(), dtype=np.int32), MappingProxyType(flags),
-                    tuple(uv), tuple(layer.name for layer in mesh.uv_layers) if include_uv else (),
                     np.frombuffer(corner_edges.tobytes(), dtype=np.int32))
 
 

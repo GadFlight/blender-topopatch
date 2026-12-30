@@ -4,12 +4,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import numpy as np
 from bmesh.types import BMesh, BMVert, BMFace, BMEdge
-from mathutils import Vector
-from . import candidate_audit
+from . import candidate_audit, fill_score, hole_cover
 from .analysis_engine import NativeEvidence
-from .batch_arrays import Flags, Floats, FloatVector, Integers, frozen, integer_list
+from .batch_arrays import Flags, Floats, FloatVector, Integers, FillRows, SUPPLIED, SourceRows, axis_maps, frozen, integer_list
 from .batch_data import MeshData
-from .batch_splice import Edit, Phase, compose
+from .batch_splice import Phase
 from .mesh_snapshot import Snapshot
 from .patch_application import Bindings, Region
 from .recovery_mesh import Buffer, DomainRows, MeshState, StatePart
@@ -17,24 +16,35 @@ from .recovery_mesh import Buffer, DomainRows, MeshState, StatePart
 
 @dataclass
 class Published:
+    """The live elements a publication created."""
     vertices: list[BMVert]
     faces: list[BMFace]
-    created: list[BMFace]
-    seed: int | None
 
 
-def element_at[T](row: int, originals: Integers, source: Mapping[int,T],
-                  created: Sequence[T], kept: int) -> T:
-    return source[originals.item(row)] if row < kept else created[row-kept]
+@dataclass(frozen=True, slots=True)
+class PublicationFit:
+    """What the finished fill is scored against besides its own layout: its gap in border edge
+    lengths (None when unmeasured), how far it misses the Surface Fit Target, the request, the count a Density request compares with it,
+    its border changes and the fit settings it was measured under."""
+    gap: float | None
+    excess: float
+    request: fill_score.Request
+    made: int | None
+    allowances: int
+    parameters: candidate_audit.Parameters
 
 
-def canonical_row[T](element: T, originals: Integers, source: dict[int,T],
-                     created: list[T], kept: int) -> int:
+def element_at[T](row: int, kept: Integers, source: Mapping[int,T], created: Sequence[T]) -> T:
+    """The live element at a plan row: `kept` source rows come first, then created ones."""
+    return source[kept.item(row)] if row < len(kept) else created[row-len(kept)]
+
+
+def canonical_row[T](element: T, kept: Integers, source: dict[int,T], created: list[T]) -> int:
     if element in created:
-        return kept+created.index(element)
-    original = next((row for row, bound in source.items() if element == bound), -1)
-    row = int(np.searchsorted(originals[:kept], original))
-    if row >= kept or originals.item(row) != original:
+        return len(kept)+created.index(element)
+    original = next((row for row, bound in source.items() if element == bound), None)
+    row = len(kept) if original is None else int(np.searchsorted(kept, original))
+    if row >= len(kept) or kept.item(row) != original:
         raise ValueError('Publication retained an element outside the validated topology plan')
     return row
 
@@ -43,47 +53,41 @@ def evidence_parents(evidence: candidate_audit.Candidate | None, records: Iterab
                      ) -> list[candidate_audit.Candidate | None]:
     """The scored geometry a result came from: its own record, or its regions' fills."""
     return [evidence] if evidence else [layout.evidence for record in records
-        if (layout:=record.relaxed or record.layout) is not None]
+        if (layout:=record.layout) is not None]
+
+
+@dataclass(frozen=True, slots=True)
+class Searched:
+    """A fill as the search left it, before Relax Interior: its mesh and its distance from the
+    source surface. A comparison with another result reads these, never the polished fill."""
+    data: MeshData
+    gap: float | None
 
 
 @dataclass
 class Publication:
+    """A validated topology plan. Each `kept_` array holds the source rows that survive, in
+    order; in the plan those rows come first and created ones follow."""
     source: MeshState
     phase: Phase
     snapshot: Snapshot
     records: tuple[Region, ...]
     selected: tuple[bool, ...]
-    original_points: Integers
-    original_edges: Integers
-    original_faces: Integers
+    kept_points: Integers
+    kept_edges: Integers
+    kept_faces: Integers
     source_face_offsets: Integers
     _state: MeshState | None
-    seed: tuple[int, int, int] | None = None
-    keep_history: bool = False
-    canonical_only: bool = False
-    history: tuple[tuple[type[BMVert] | type[BMEdge] | type[BMFace], int], ...] | None = None
+    published: bool = False
     active_face: int | None = None
     evidence: candidate_audit.Candidate | None = None
     native_evidence: NativeEvidence | None = None
-    fit: tuple[float | None,candidate_audit.Parameters] | None = None
+    fit: PublicationFit | None = None
+    searched: Searched | None = None
 
     @classmethod
     def create(cls, source: MeshState, data: MeshData, records: tuple[Region, ...],
-               selected: tuple[bool, ...], *,
-               initial: dict[int, Vector] | None = None, phase: Phase | None = None,
-               positions: dict[int, Vector] | None = None,
-               seed: tuple[int, int, int] | None = None, keep_history: bool = False,
-               canonical_only: bool = False) -> 'Publication':
-        if phase is None:
-            edits = tuple(Edit(record.ring, record.faces, record.edges, record.vertices,
-                record.relaxed or record.layout, chosen)
-                for record, chosen in zip(records, selected, strict=True)
-                if record.layout is not None)
-            phase = compose(data, edits, None if initial is None else
-                            {row: (point.x, point.y, point.z) for row, point in initial.items()})
-        if positions:
-            phase = replace(phase,data=phase.data.updated(
-                {row:(point.x,point.y,point.z) for row,point in positions.items()}))
+               selected: tuple[bool, ...], *, phase: Phase) -> 'Publication':
         snapshot = phase.data.source
         old = data.source
         keep_edges = np.ones(len(old.edges), dtype=np.bool_)
@@ -91,35 +95,36 @@ class Publication:
         for record in records:
             keep_edges[list(record.edges)] = False
             keep_faces[list(record.faces)] = False
-        def surviving(keep: np.ndarray[tuple[int, ...], np.dtype[np.bool_]], count: int) -> Integers:
-            rows = np.flatnonzero(keep).astype(np.int32)
-            return frozen(np.concatenate((rows, np.full(count-len(rows), -1, dtype=np.int32))))
-        edge_rows=surviving(keep_edges,len(snapshot.edges))
-        face_rows=surviving(keep_faces,len(snapshot.face_offsets)-1)
-        return cls(source.clone(),phase,snapshot,records,selected,phase.originals,edge_rows,
-                   face_rows,old.face_offsets,None,seed,keep_history,canonical_only)
+        covers = 0 if source.damage is None else len(source.damage.rims)
+        if covers and np.any(keep_faces[-covers:]):
+            raise ValueError('A fill kept a face that only covers a hole')
+        kept_edges=frozen(np.flatnonzero(keep_edges).astype(np.int32))
+        kept_faces=frozen(np.flatnonzero(keep_faces).astype(np.int32))
+        return cls(source.clone(),phase,snapshot,records,selected,phase.originals.matches().partners,
+                   kept_edges,kept_faces,old.face_offsets,None)
 
     @property
-    def originals(self) -> DomainRows:
+    def originals(self) -> DomainRows[SourceRows]:
         """Materialize the corner map only for consumers of the full domain mapping."""
-        corners=np.empty(len(self.snapshot.corner_vertices),dtype=np.int32)
         deleted=sorted({f for record in self.records for f in record.faces})
-        source_row=target_row=0
+        runs: list[Integers]=[]
+        source_row=0
         for face in deleted:
             end: int=self.source_face_offsets.item(face)
-            if end>source_row:
-                count=end-source_row
-                corners[target_row:target_row+count]=np.arange(source_row,end,dtype=np.int32)
-                target_row+=count
+            runs.append(np.arange(source_row,end,dtype=np.int32))
             source_row=self.source_face_offsets.item(face+1)
-        end=self.source_face_offsets.item(-1)
-        count=end-source_row
-        corners[target_row:target_row+count]=np.arange(source_row,end,dtype=np.int32)
-        corners[target_row+count:]=-1
-        return DomainRows(self.original_points,self.original_edges,frozen(corners),self.original_faces)
+        runs.append(np.arange(source_row,self.source_face_offsets.item(-1),dtype=np.int32))
+        snapshot=self.snapshot
+        return DomainRows(self.phase.originals,SourceRows.leading(self.kept_edges,len(snapshot.edges)),
+                          SourceRows.leading(np.concatenate(runs),len(snapshot.corner_vertices)),
+                          SourceRows.leading(self.kept_faces,len(snapshot.face_offsets)-1))
 
     def crosses_plane(self, axes: tuple[bool,bool,bool], tolerance: float) -> bool:
-        """Check every appended face, including unselected mirror copies, at its final positions."""
+        """Check every appended face, including unselected mirror copies, at its final positions.
+
+        A band keeps its rim positions, so its captured pairs decide which of its source
+        vertices lie on a plane.
+        """
         count = sum(map(len,self.phase.created_faces))
         if not count:
             return False
@@ -128,9 +133,13 @@ class Publication:
         first: int = offsets.item(0)
         vertices = self.snapshot.corner_vertices[first:]
         starts = offsets-first
+        pairs = axis_maps(self.phase.band_maps)
+        kept = self.phase.originals.matches_at(vertices)
         for axis,enabled in enumerate(axes):
             if enabled:
                 values: FloatVector = np.take(self.snapshot.positions[:,axis],vertices)
+                if axis in pairs:
+                    values[kept.rows[pairs[axis].fixed()[kept.partners]]] = 0.
                 if np.any((np.minimum.reduceat(values,starts) < -tolerance)
                           & (np.maximum.reduceat(values,starts) > tolerance)):
                     return True
@@ -143,33 +152,38 @@ class Publication:
         assert self._state is not None
         return self._state
 
+    def prepare_attributes(self) -> None:
+        for i,record in enumerate(self.records):
+            if record.layout is not None:
+                rows = [self.phase.vertex_rows.image(row) for row in record.ring]
+                rows.extend(self.phase.created_vertices[i])
+                points = self.snapshot.positions
+                record.prepare(tuple((points.item(v,0),points.item(v,1),points.item(v,2)) for v in rows))
+
     def prepare_state(self) -> None:
         """Interpolate attributes only for a result requested by publication or recovery."""
         source,phase,snapshot,records=self.source,self.phase,self.snapshot,self.records
-        for record in records:
-            record.prepare()
-        edge_count=int(np.count_nonzero(self.original_edges>=0))
+        self.prepare_attributes()
         added_edges = {frozenset((snapshot.edges.item(row, 0), snapshot.edges.item(row, 1))): row
-                       for row in range(edge_count, len(snapshot.edges))}
+                       for row in range(len(self.kept_edges), len(snapshot.edges))}
         parts: list[StatePart] = []
         for i, record in enumerate(records):
             state = record.prepared
             assert state is not None and record.layout is not None
             geometry = state.geometry()
-            vertices = np.array([phase.vertex_rows.item(row) for row in record.ring]
+            vertices = np.array([phase.vertex_rows.image(row) for row in record.ring]
                                  + list(phase.created_vertices[i]), dtype=np.int32)
-            point_rows = vertices.copy()
-            point_rows[:len(record.ring)] = -1
-            edges = np.array([added_edges.get(frozenset((vertices.item(geometry.edges.item(row, 0)),
-                vertices.item(geometry.edges.item(row, 1)))), -1) for row in range(len(geometry.edges))], dtype=np.int32)
+            points = FillRows.of([*(SUPPLIED for _ in record.ring), *phase.created_vertices[i]])
+            edges = FillRows.of(added_edges.get(frozenset((vertices.item(geometry.edges.item(row, 0)),
+                vertices.item(geometry.edges.item(row, 1)))), SUPPLIED) for row in range(len(geometry.edges)))
             faces = np.array(phase.created_faces[i], dtype=np.int32)
             corners = np.concatenate([np.arange(snapshot.face_offsets.item(face),
                 snapshot.face_offsets.item(face+1), dtype=np.int32) for face in integer_list(faces)])
-            parts.append(StatePart(state, DomainRows(frozen(point_rows), frozen(edges),
-                                                     frozen(corners), frozen(faces))))
+            parts.append(StatePart(state, DomainRows(points, edges, FillRows(frozen(corners)),
+                                                     FillRows(frozen(faces)))))
         self._state=MeshState.derived(source,snapshot,self.originals,tuple(parts))
-        if self.history is not None:
-            self._state.history = self.history
+        if self.published:
+            self._state.history = ()
             self._state.active_face = self.active_face
 
     def include_evidence(self) -> None:
@@ -183,7 +197,7 @@ class Publication:
 
     def clone(self) -> 'Publication':
         records = tuple(replace(record, coordinates=dict(record.coordinates),
-            donor=None if record.prepared is not None or record.donor is None else record.donor.clone(),
+            donor=None if record.donor is None else record.donor.clone(),
             prepared=None if record.prepared is None else record.prepared.clone())
             for record in self.records)
         return replace(self, source=self.source.clone(), records=records,
@@ -207,67 +221,46 @@ class Publication:
 
     def fits(self, live: BMesh) -> bool:
         """Whether the live mesh still has the element counts this publication was planned on."""
-        return (len(live.verts), len(live.edges), len(live.faces)) == (
-            self.source.counts[0], self.source.counts[1], self.source.counts[3])
+        damage = self.source.damage
+        return (self.source.counts if damage is None else damage.counts).fits(live)
 
     def apply(self, live: BMesh) -> Published:
         if not self.fits(live):
             raise ValueError('Publication input no longer matches its captured topology')
-        for record in self.records:
-            record.prepare()
+        self.prepare_attributes()
+        if self.source.damage is not None:
+            _ = hole_cover.repair(live,self.source.damage)
         for elements in (live.verts, live.edges, live.faces):
             elements.index_update()
         vertex_count = len(self.snapshot.positions)
         edge_count = len(self.snapshot.edges)
         face_count = len(self.snapshot.face_offsets)-1
-        kept_vertices = len(live.verts)-sum(len(record.vertices) for record in self.records)
-        kept_edges = len(live.edges)-sum(len(record.edges) for record in self.records)
-        kept_faces = len(live.faces)-sum(len(record.faces) for record in self.records)
+        kept_vertices,kept_edges,kept_faces = map(len,(self.kept_points,self.kept_edges,self.kept_faces))
         prior = self.source.geometry()
         differences: Flags = np.not_equal(self.snapshot.positions[:kept_vertices],
-            prior.positions[self.original_points[:kept_vertices]])
+            prior.positions[self.kept_points])
         changed = integer_list(np.flatnonzero(differences.any(axis=1)).astype(np.int32))
-        point_rows = {self.original_points.item(row) for row in changed}
+        point_rows = {self.kept_points.item(row) for row in changed}
         edge_rows: set[int] = set()
         face_rows: set[int] = set()
         for row in range(kept_edges,edge_count):
             for column in (0,1):
                 vertex = self.snapshot.edges.item(row,column)
                 if vertex < kept_vertices:
-                    point_rows.add(self.original_points.item(vertex))
-        if self.keep_history:
-            for kind,row in self.source.history:
-                (point_rows if kind is BMVert else edge_rows if kind is BMEdge else face_rows).add(row)
+                    point_rows.add(self.kept_points.item(vertex))
         if (active := live.faces.active) is not None:
             face_rows.add(active.index)
-        seed_edge: int | None = None
-        if self.seed is not None:
-            vertex,neighbor,face = self.seed
-            point_rows.update(self.original_points.item(row) for row in (vertex,neighbor)
-                              if row < kept_vertices)
-            if face < kept_faces:
-                face_rows.add(self.original_faces.item(face))
-            if 'EDGE' in self.source.mode:
-                endpoints = self.snapshot.edges
-                a,b = endpoints[:,0],endpoints[:,1]
-                forward = np.equal(a,vertex)&np.equal(b,neighbor)
-                backward = np.equal(a,neighbor)&np.equal(b,vertex)
-                matching = np.flatnonzero(np.logical_or(forward,backward))
-                if len(matching) != 1:
-                    raise ValueError('Publication omitted the planned selection edge')
-                seed_edge = matching.item(0)
-                if seed_edge < kept_edges:
-                    edge_rows.add(self.original_edges.item(seed_edge))
         flag_changes: dict[str,list[int]] = {}
-        for suffix, original, kept, source_rows in (
-            ('vert',self.original_points,kept_vertices,point_rows),
-            ('edge',self.original_edges,kept_edges,edge_rows),
-            ('poly',self.original_faces,kept_faces,face_rows),
+        for suffix, original, source_rows in (
+            ('vert',self.kept_points,point_rows),
+            ('edge',self.kept_edges,edge_rows),
+            ('poly',self.kept_faces,face_rows),
         ):
+            kept = len(original)
             for prefix in ('.select_', '.hide_'):
                 name = prefix+suffix
                 wanted = self.snapshot.flags[name]
-                different: Flags = np.not_equal(prior.flags[name][original[:kept]],wanted[:kept])
+                different: Flags = np.not_equal(prior.flags[name][original],wanted[:kept])
                 changed_flags = integer_list(np.flatnonzero(different).astype(np.int32))
                 source_rows.update(original.item(row) for row in changed_flags)
                 added_flags: Flags = wanted[kept:]
@@ -276,19 +269,16 @@ class Publication:
         bound = Bindings.capture(live,self.records,point_rows,edge_rows,face_rows)
         made: list[BMFace] = []
         created: list[BMVert] = []
-        first: list[BMFace] = []
-        for i, record in enumerate(self.records):
-            faces, vertices = record.apply(live, bound)
-            if i == 0:
-                first = faces
-            made.extend(faces)
-            created.extend(vertices)
+        for record in self.records:
+            applied = record.apply(live, bound)
+            made.extend(applied.faces)
+            created.extend(applied.vertices)
         if ((len(live.verts),len(live.edges),len(live.faces)) != (vertex_count,edge_count,face_count)
                 or len(created) != vertex_count-kept_vertices or len(made) != face_count-kept_faces):
             raise ValueError('Publication differs from the validated topology plan')
 
         def vertex_at(row: int) -> BMVert:
-            return element_at(row,self.original_points,bound.vertices,created,kept_vertices)
+            return element_at(row,self.kept_points,bound.vertices,created)
 
         edges: list[BMEdge] = []
         for row in range(kept_edges,edge_count):
@@ -299,16 +289,16 @@ class Publication:
             edges.append(edge)
         for row in [*changed, *range(kept_vertices,vertex_count)]:
             vertex_at(row).co = tuple(self.snapshot.positions.item(row, axis) for axis in range(3))
-        for suffix, source, added_elements, original, kept in (
-            ('vert',bound.vertices,created,self.original_points,kept_vertices),
-            ('edge',bound.edges,edges,self.original_edges,kept_edges),
-            ('poly',bound.faces,made,self.original_faces,kept_faces),
+        for suffix, source, added_elements, original in (
+            ('vert',bound.vertices,created,self.kept_points),
+            ('edge',bound.edges,edges,self.kept_edges),
+            ('poly',bound.faces,made,self.kept_faces),
         ):
             for prefix in ('.select_', '.hide_'):
                 name = prefix+suffix
                 wanted = self.snapshot.flags[name]
                 for row in flag_changes[name]:
-                    element = element_at(row,original,source,added_elements,kept)
+                    element = element_at(row,original,source,added_elements)
                     if prefix == '.select_':
                         element.select = wanted.item(row)
                     else:
@@ -316,45 +306,18 @@ class Publication:
         live.select_mode = set(self.source.mode)
         live.select_flush_mode()
         live.select_history.clear()
-        history_rows: dict[BMVert | BMEdge | BMFace, int] = {}
-        if self.keep_history:
-            for kind, row in self.source.history:
-                element = (bound.vertices[row] if kind is BMVert else
-                           bound.edges[row] if kind is BMEdge else bound.faces[row])
-                if element.is_valid and element.select:
-                    original, kept = ((self.original_points, kept_vertices) if kind is BMVert else
-                                      (self.original_edges, kept_edges) if kind is BMEdge else
-                                      (self.original_faces, kept_faces))
-                    history_rows[element] = int(np.searchsorted(original[:kept], row))
-                    live.select_history.add(element)
-        seed = None
-        if self.seed is not None:
-            vertex, _, face = self.seed
-            if 'VERT' in live.select_mode:
-                element = vertex_at(vertex)
-                history_rows[element] = vertex
-            elif 'EDGE' in live.select_mode:
-                assert seed_edge is not None
-                element = element_at(seed_edge,self.original_edges,bound.edges,edges,kept_edges)
-                history_rows[element] = seed_edge
-            else:
-                element = element_at(face,self.original_faces,bound.faces,made,kept_faces)
-                history_rows[element] = face
-            live.select_history.add(element)
-            seed = vertex
         for elements in (live.verts, live.edges, live.faces):
             elements.index_update()
+        self.published = True
         # Retained arrays use canonical plan rows, independent of BMesh slot reuse.
-        self.history = tuple((type(element), history_rows[element]) for element in live.select_history)
         active = live.faces.active
         self.active_face = (None if active is None else
-                            canonical_row(active,self.original_faces,bound.faces,made,kept_faces))
+                            canonical_row(active,self.kept_faces,bound.faces,made))
         if self._state is not None:
-            self._state.history = self.history
+            self._state.history = ()
             self._state.active_face = self.active_face
         live.normal_update()
-        return Published(created, first if self.canonical_only else made, made,
-                         None if seed is None else vertex_at(seed).index)
+        return Published(created, made)
 
     def free(self) -> None:
         self.source.free()

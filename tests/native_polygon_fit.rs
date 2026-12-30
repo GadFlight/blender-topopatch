@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: CC0-1.0
-use super::*;
-
+use _analysis::polygon_fit::*;
+use _analysis::{
+    budget::Budget,
+    vector::{mathutils_dot, mathutils_length, sub},
+};
+use nalgebra::DMatrix;
 #[test]
 fn regularity_derivatives_match_central_differences() {
     for count in [3, 4, 7, 16] {

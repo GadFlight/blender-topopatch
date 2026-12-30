@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: CC0-1.0
-use crate::{band_intersection, budget::Budget};
+use _analysis::{band_intersection, budget::Budget};
 use std::collections::BTreeSet;
 
 #[test]
@@ -24,9 +24,9 @@ fn a_curled_strip_only_crosses_when_its_tip_passes_through_the_base() {
                 &points,
                 &faces,
                 &Budget::start(None),
-                |_, _| true,
-                |a, b, contact| {
-                    assert!(contact[0] > 0.);
+                &|_, _| true,
+                &mut |a, b, contact| {
+                    assert!(contact.crossing > 0.);
                     pairs.insert((a.min(b), a.max(b)));
                 },
             )

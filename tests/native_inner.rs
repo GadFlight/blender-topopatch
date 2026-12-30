@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: CC0-1.0
 //! Local contraction must retain exterior-face and wire attachment semantics.
-use super::*;
-
+use _analysis::Position;
+use _analysis::inner::*;
+use _analysis::{budget::Budget, mesh_input::MeshInput};
 fn ring(side: usize, start: usize, width: usize) -> Vec<usize> {
     let row = |x, y| y * (side + 1) + x;
     (start..start + width)
@@ -41,7 +42,7 @@ fn fixture(side: usize, start: usize, width: usize) -> (MeshInput, Rows, Vec<usi
             })
         })
         .collect();
-    let mesh = crate::splice::from_patch(points, polygons).unwrap();
+    let mesh = _analysis::splice::from_patch(points, polygons).unwrap();
     let flags = Rows {
         vertices: vec![0; (side + 1).pow(2)],
         edges: vec![0; mesh.topology.edges.len() / 2],
@@ -165,7 +166,10 @@ fn source_pinning_reads_hidden_rows_beside_the_selection() {
     faces.retain(|&f| f != hole);
     flags.faces[hole] = 1;
     flags.vertices[flagged] = 1;
-    let fixed: Moves = border.iter().map(|&v| (v, mesh.point(v))).collect();
+    let fixed: Vec<Position> = border
+        .iter()
+        .map(|&v| Position::new(v, mesh.point(v)))
+        .collect();
     let movable = |pin_source| {
         prepare(
             &mesh,

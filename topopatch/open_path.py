@@ -32,10 +32,9 @@ from .batch_constraints import Constraints
 from .batch_repair import Context as RepairContext
 from .batch_adapt import Planner, refuse_source_repair
 from .batch_border import Correspondence, from_ring
-from .batch_circle_fill import positioned
-from . import batch_path
+from . import batch_path, crossings
 from . import batch_diffusion
-from .symmetric_regions import project_correspondence
+from .symmetric_regions import MaskMapping, OrbitOrder, project_correspondence
 from .recovery import retain_relaxation
 
 
@@ -129,17 +128,24 @@ class PathPlan:
     smoothing_limited: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class NativeSmoothing:
+    """A Smooth Path request's Rust helper result and the plan read from it."""
+    smoothed: NativeSmoothedPath
+    plan: PathPlan
+
+
 class PathFitProblem(PatchProblem):
     """The requested curve is invalid, but adding controls may preserve the source bends."""
 
 
 def self_reflections(chain: list[int], constraints: Constraints, *,
-                     complete: bool = True) -> tuple[tuple[int, dict[int, int]], ...]:
+                     complete: bool = True) -> tuple[MaskMapping[int], ...]:
     """Reflections mapping owned chain rows onto themselves, keyed by chain positions."""
     loop = chain[:-1] if chain[0] == chain[-1] else chain
     positions = {v: i for i, v in enumerate(loop)}
-    images = {v: dict((mask, other) for other, mask in constraints.orbit(v)) for v in loop}
-    return tuple((
+    images = {v: constraints.orbit(v).by_mask() for v in loop}
+    return tuple(MaskMapping(
         mask,
         {i: positions[images[v][mask]] for i, v in enumerate(loop) if images[v][mask] in positions})
                  for mask in images[loop[0]] if mask != 0
@@ -147,10 +153,10 @@ def self_reflections(chain: list[int], constraints: Constraints, *,
 
 
 def start_on_plane(chain: list[int],
-                   reflections: tuple[tuple[int, dict[int, int]], ...]) -> list[int]:
+                   reflections: tuple[MaskMapping[int], ...]) -> list[int]:
     """Start a closed self-reflected curve on the plane to keep control stations symmetric."""
     on_plane = [
-        i for i in range(len(chain)-1) if all(mapping[i] == i for _, mapping in reflections)]
+        i for i in range(len(chain)-1) if all(entry.mapping[i] == i for entry in reflections)]
     if not on_plane:
         return chain
     start = min(on_plane, key=lambda i: chain[i])
@@ -159,7 +165,7 @@ def start_on_plane(chain: list[int],
 
 
 def mirrored_goals(data: MeshData, chain: list[int], goals: list[Vector],
-                   reflections: tuple[tuple[int, dict[int, int]], ...], *,
+                   reflections: tuple[MaskMapping[int], ...], *,
                    partial: bool = False) -> list[Vector]:
     """Make goals mirror-invariant through a representative side, preferring fixed ends."""
     if not reflections:
@@ -168,8 +174,9 @@ def mirrored_goals(data: MeshData, chain: list[int], goals: list[Vector],
     endpoints = {0, len(loop)-1} if chain[0] != chain[-1] else set[int]()
     source = data.source.positions
     closed = project_correspondence({i: goals[i] for i in range(len(loop))}, reflections,
-        lambda i: (0 if i in endpoints else 1, source.item(loop[i], 0), source.item(loop[i], 1),
-                   source.item(loop[i], 2), loop[i]), partial=partial)
+        lambda i: OrbitOrder((source.item(loop[i], 0), source.item(loop[i], 1),
+                              source.item(loop[i], 2)), loop[i],
+                             preference=0 if i in endpoints else 1), partial=partial)
     result = [closed[i] for i in range(len(loop))]
     return [*result, result[0].copy()] if chain[0] == chain[-1] else result
 
@@ -187,10 +194,9 @@ def smooth_path(data: MeshData, controls: int, surrounding_layers: int = 0,
     if native is not None:
         if constraints is not None and constraints.data is not data:
             raise ValueError('Symmetry constraints do not belong to this path input phase')
-        _, plan = native_smooth(data, native, (guide, False) if guide else None, controls,
-                                surrounding_layers, even_spacing, constraints, deadline,
-                                export_positions=export_positions)
-        return plan
+        return native_smooth(data, native, batch_selection.PathGuide(guide, False) if guide else None,
+                             controls, surrounding_layers, even_spacing, constraints, deadline,
+                             export_positions=export_positions).plan
     try:
         return plan_path(data, controls, surrounding_layers, deadline,
                          constraints=constraints, even_spacing=even_spacing, guide=guide,
@@ -251,11 +257,11 @@ def _check_pinned_faces(planner: Planner, pinned: list[int], targets: dict[int, 
 
 
 def native_smooth(data: MeshData, native: NativeRegionContext,
-                  guide: tuple[tuple[int, ...], bool] | None, controls: int | None,
+                  guide: batch_selection.PathGuide | None, controls: int | None,
                   surrounding: int, even: bool, constraints: Constraints | None,
                   deadline: float | None, *, export_positions: bool = True,
                   found: Callable[[NativeSmoothedPath], None] = lambda _smoothed: None
-                  ) -> tuple[NativeSmoothedPath, PathPlan]:
+                  ) -> NativeSmoothing:
     """A Smooth Path request's one Rust helper call (`region_path.rs`): the selected path
     unless `guide` retains it, the Control Points it starts from (`controls`, or the
     default when None) or is clamped to, and the fitted, repaired path. `found` receives
@@ -311,10 +317,11 @@ def native_smooth(data: MeshData, native: NativeRegionContext,
             warning = f'Skipped Relax Outward. {error}'
     if finished.smoothing_folded:
         warning = 'Skipped Relax Outward to keep the faces valid.'
-    positions = {v: Vector(p) for v, p in finished.positions()} if export_positions else {}
-    return smoothed,PathPlan(positions, tuple(finished.chain), ' '.join(notes),
-                             controls=smoothed.used, native=finished, warning=warning,
-                             smoothing_limited=smoothing_limited)
+    positions = ({p.vertex: Vector(p.point) for p in finished.positions()} if export_positions
+                 else {})
+    return NativeSmoothing(smoothed, PathPlan(positions, tuple(finished.chain), ' '.join(notes),
+                                              controls=smoothed.used, native=finished, warning=warning,
+                                              smoothing_limited=smoothing_limited))
 
 
 def plan_path(data: MeshData, controls: int, surrounding_layers: int = 0,
@@ -383,7 +390,9 @@ def plan_path(data: MeshData, controls: int, surrounding_layers: int = 0,
         ends = data.source.edges[data.vertex_edges.at(vertex)]
         return sum((planner.point(ends.item(i, 1))-planner.point(ends.item(i, 0))).length
                    for i in range(len(ends)))/len(ends)
-    initial_layers = ceil(max(
+    # Relax Outward spreads the change over as many rings as the path moves across. Without it
+    # nothing around the path moves until a face there would fail.
+    initial_layers = 0 if not surrounding_layers else ceil(max(
         (targets[v]-planner.point(v)).length / max(local_length(v), scale*1e-7) for v in chain))
     result = planner.plan(targets, set(chain), set(pinned), scale, 3*max(1., goal_length/scale),
                           deadline, validation='SOURCE', label='path',
@@ -402,11 +411,11 @@ def plan_path(data: MeshData, controls: int, surrounding_layers: int = 0,
     check_deadline(deadline, 'finishing the path repair')
     if surrounding_layers > 0:
         try:
-            prepared = positioned(data, positions)
+            prepared = data.moved(positions)
             border = from_ring(
                 prepared, tuple(chain), set(),
                 surrounding_layers+result.surrounding_layers, False, deadline,
-                () if constraints is None else tuple(axis for axis, _ in constraints.maps),
+                () if constraints is None else tuple(entry.axis for entry in constraints.maps),
                 None if constraints is None else Correspondence(constraints.maps,owner=constraints.source_owner()))
             smoothed = {v: co for v, co in (positions | border.plan(deadline, True)).items()
                         if planner.point(v) != co or v in targets}
@@ -523,18 +532,21 @@ class SmoothPath(BudgetOperation):
                 def found(smoothed: NativeSmoothedPath) -> None:
                     assert acquisition is not None
                     if guide is None:
-                        acquisition.retain_path_guide((tuple(smoothed.chain), smoothed.boundary))
+                        acquisition.retain_path_guide(
+                            batch_selection.PathGuide(tuple(smoothed.chain), smoothed.boundary))
                     self.controls = smoothed.controls
-                smoothed, plan = native_smooth(
+                smoothing = native_smooth(
                     data, native, guide,
                     self.controls if self.properties.is_property_set('controls') else None,
                     self.surrounding_layers, self.even_spacing, constraints, deadline,
                     export_positions=False, found=found)
+                smoothed, plan = smoothing.smoothed, smoothing.plan
                 chain, boundary_input = tuple(smoothed.chain), smoothed.boundary
                 limit = smoothed.limit
                 closed = chain[0] == chain[-1]
             else:
-                chain, boundary_input = acquisition.path_guide(deadline)
+                selected_path = acquisition.path_guide(deadline)
+                chain, boundary_input = selected_path.chain, selected_path.boundary
                 closed = chain[0] == chain[-1]
                 if not self.properties.is_property_set('controls'):
                     self.controls = default_controls(len(chain), closed=closed)
@@ -557,21 +569,24 @@ class SmoothPath(BudgetOperation):
             if plan.native is not None:
                 with native_call('checking the completed path', handle=constraints.refused):
                     seconds = None if plan.smoothing_limited else remaining_seconds(deadline)
-                    positions, verified_edges = plan.native.checked(seconds)
-                    plan.positions = {v: Vector(p) for v, p in positions}
+                    checked = plan.native.checked(seconds)
+                    verified_edges = checked.edges
+                    plan.positions = {p.vertex: Vector(p.point) for p in checked.positions}
             else:
                 if plan.smoothing_limited:
                     constraints = Constraints(data,constraints.maps,None)
                 plan.positions = constraints.checked(plan.positions)
-                images = [dict((mask, other) for other, mask in constraints.orbit(index))
-                          for index in plan.path]
+                crossings.refuse(data, plan.positions, set(),
+                                 None if plan.smoothing_limited else deadline)
+                images = [constraints.orbit(index).by_mask() for index in plan.path]
                 paths = [tuple(image[mask] for image in images) for mask in images[0]]
                 if any(acquisition.path_routing().stepped(list(path)) for path in paths):
                     raise CircleRetry('A mirrored path is missing a corresponding edge.')
             changed = ''
             if plan.controls is not None:
                 reason = 'fit a stable curve' if plan.controls < self.controls else 'keep the curve valid'
-                changed = f'Used {plan.controls} Control Points to {reason}.'
+                changed = (f'Used {plan.controls} Control Points to {reason}'
+                           + ('.' if limit else f' (requested {self.controls}).'))
             self.adjustment_note = ' '.join(part for part in (limit, changed) if part)
             self.result_warning = plan.warning
             self.search_limited = plan.smoothing_limited

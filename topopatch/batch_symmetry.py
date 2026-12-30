@@ -10,8 +10,10 @@ from mathutils.kdtree import KDTree
 from . import adaptive_topology
 from .geometry_core import remaining_seconds, native_call
 from .analysis_engine import current_engine, using_native
+from .batch_arrays import AxisMap, Maps, MirrorRows, UNPAIRED, Unpaired
 from .batch_data import Floats, Integers, MeshData, frozen, integer_list
 from .geometry import check_deadline
+from .mesh_utils import RefusedInput
 
 if TYPE_CHECKING:
     from .mesh_snapshot import Snapshot
@@ -108,8 +110,17 @@ def topology_check(source: 'Snapshot', check: Callable[[], None]) -> Callable[[I
     return matches
 
 
+def refuse_unplaced(positions: Floats, problem: str) -> None:
+    """Refuse a mesh with vertices whose positions are not finite, naming them."""
+    broken = np.flatnonzero(~np.isfinite(positions).all(axis=1))
+    if len(broken):
+        refusal = RefusedInput(f'{len(broken)} vertices of this mesh have positions that are not numbers{problem}')
+        refusal.vertices = tuple(broken.item(i) for i in range(len(broken)))
+        raise refusal
+
+
 def geometric_maps(data: MeshData, axes: tuple[int, ...], tolerance: float,
-                   deadline: float | None) -> tuple[tuple[int, Integers], ...]:
+                   deadline: float | None) -> Maps:
     """Reciprocal spatial matching with loose reach and connected ambiguity resolution.
 
     KDTree supplies spatial queries only; positions, edge lengths and neighborhoods
@@ -122,15 +133,16 @@ def geometric_maps(data: MeshData, axes: tuple[int, ...], tolerance: float,
     if len(axes) == 0:
         return ()
     # Both engines reject non-finite rows; KDTree queries would silently skip them.
-    if not np.all(np.isfinite(data.source.positions)):
-        raise ValueError('Reflection coordinates must be finite')
+    refuse_unplaced(data.source.positions,', so Mirror cannot pair them. '
+                    + 'Move or delete the marked vertices, or turn Mirror off.')
     native = data.native_regions(deadline)
     if native is not None:
         with native_call('matching mirrored topology'):
             owner = native.geometric_constraints(axes, tolerance,
                 remaining_seconds(deadline))
         check_deadline(deadline, 'matching mirrored topology')
-        maps=tuple((axis,np.frombuffer(rows,dtype=np.int32)) for axis,rows in owner.maps_view())
+        maps=tuple(AxisMap(view.axis,MirrorRows(np.frombuffer(view.rows,dtype=np.int32)))
+                   for view in owner.maps_view())
         data.bind_source_maps(maps,owner)
         return maps
     source = data.source
@@ -161,7 +173,7 @@ def geometric_maps(data: MeshData, axes: tuple[int, ...], tolerance: float,
             neighbors[vertex] = set(integer_list(rows)) - {vertex}
         return neighbors[vertex]
 
-    result: list[tuple[int, Integers]] = []
+    result: list[AxisMap] = []
     for axis in axes:
         memo: dict[int, int | None] = {}
 
@@ -216,60 +228,65 @@ def geometric_maps(data: MeshData, axes: tuple[int, ...], tolerance: float,
             for vertex in order:
                 if vertex not in memo:
                     memo[vertex] = None
-        mapping = np.full(len(points), -1, dtype=np.int32)
-        for vertex, other in memo.items():
-            if other is not None and memo.get(other) == vertex:
-                mapping[vertex] = other
-        result.append((axis, frozen(mapping)))
+        pairs = [(vertex, other) for vertex, other in memo.items()
+                 if other is not None and memo.get(other) == vertex]
+        result.append(AxisMap(axis, MirrorRows.partial(len(points),
+            np.array([v for v, _ in pairs], dtype=np.int32),
+            np.array([w for _, w in pairs], dtype=np.int32))))
     check_deadline(deadline, 'matching mirrored topology')
     return tuple(result)
 
 
-def complete_topology(data: MeshData, axis: int, topology: Integers, tolerance: float,
-                      deadline: float | None) -> Integers:
+def complete_topology(data: MeshData, axis: int, topology: MirrorRows, tolerance: float,
+                      deadline: float | None) -> MirrorRows:
     """Fill undecoded reciprocal pairs only when every incident edge and face corresponds."""
-    hidden=data.source.flags['.hide_vert']
-    if not np.any((topology<0)&~hidden.astype(bool)):
-        return frozen(topology)
-    geometric=geometric_maps(data,(axis,),tolerance,deadline)[0][1]
+    hidden=data.source.flags['.hide_vert'].astype(bool)
+    unmatched=~topology.matched()
+    if not np.any(unmatched&~hidden):
+        return topology
+    geometric=geometric_maps(data,(axis,),tolerance,deadline)[0].map
     ids=np.arange(len(topology),dtype=np.int32)
-    other=np.maximum(0,geometric)
-    agreed=(geometric>=0)&np.equal(geometric[other],ids)&((topology<0)|np.equal(topology,geometric))
-    proof=np.where(agreed & agreed[other],geometric,-1).astype(np.int32)
-    missing=(topology<0)&(topology[other]<0)&(proof>=0)&~hidden.astype(bool)&~hidden[other].astype(bool)
+    other=geometric.partner_or_self()
+    agreed=geometric.reciprocal()&(unmatched|topology.agrees(geometric))
+    proven=agreed&agreed[other]
+    proof=MirrorRows.partial(len(topology),ids[proven],other[proven])
+    missing=unmatched&unmatched[other]&proven&~hidden&~hidden[other]
     candidates=integer_list(ids[missing & (ids<=other)])
-    result=topology.copy()
     native=data.native_input() if using_native() else None
     accepted: list[int]
     if native is not None:
         with native_call('checking local topology mirror pairs'):
-            accepted=native.local_mirror_pairs(proof,candidates,remaining_seconds(deadline))
+            accepted=native.local_mirror_pairs(proof.rows,candidates,remaining_seconds(deadline))
     else:
         data.index()
-        def star(v: int, reflect: bool) -> list[tuple[int,...]]:
-            def mapped(i: int) -> int:
-                return proof.item(i) if reflect else i
-            rows: list[tuple[int,...]]=[(mapped(i),) for i in integer_list(data.neighbors(v))]
+        def star(v: int, reflect: bool) -> list[tuple[int,...]] | None:
+            """The sorted neighbor and face rings of `v`, reflected by the proof; None when
+            the proof leaves a neighbor unpaired."""
+            def mapped(i: int) -> int | Unpaired:
+                return proof.get(i) if reflect else i
+            rows: list[tuple[int | Unpaired,...]]=[(mapped(i),) for i in integer_list(data.neighbors(v))]
             for f in integer_list(data.vertex_faces.at(v)):
                 ring=integer_list(data.corners(f))
                 if reflect:
                     ring.reverse()
                 k=ring.index(v)
                 rows.append(tuple(mapped(i) for i in ring[k:]+ring[:k]))
-            return sorted(rows)
+            complete=[tuple(i for i in row if i is not UNPAIRED) for row in rows]
+            if any(len(row)!=len(full) for row,full in zip(complete,rows,strict=True)):
+                return None
+            return sorted(complete)
         accepted=[]
         for v in candidates:
             check_deadline(deadline,'checking local topology mirror pairs')
-            if star(v,True)==star(proof.item(v),False):
+            partner=proof.get(v)
+            if partner is not UNPAIRED and star(v,True)==star(partner,False):
                 accepted.append(v)
-    for v in accepted:
-        partner=proof.item(v)
-        result[v],result[partner]=partner,v
-    return frozen(result)
+    rows=np.array(accepted,dtype=np.int32)
+    return topology.with_pairs(rows,proof.images(rows))
 
 
 def exact_maps(data: MeshData, axes: tuple[int, ...], tolerance: float,
-               deadline: float | None) -> dict[int, Integers | None]:
+               deadline: float | None) -> dict[int, MirrorRows | None]:
     """None means this axis needs Blender's topology correspondence, never a partial proof."""
     check_deadline(deadline, 'matching mirrored topology')
     engine = current_engine() if using_native() else None
@@ -281,7 +298,7 @@ def exact_maps(data: MeshData, axes: tuple[int, ...], tolerance: float,
         points: Floats = source.positions
         coordinates = tuple((x, y, z) for x, y, z in points.tolist())
         reference = adaptive_topology.Patch(len(points), coordinates, ())
-    result: dict[int, Integers | None] = {}
+    result: dict[int, MirrorRows | None] = {}
     def check() -> None:
         check_deadline(deadline, 'matching mirrored topology')
     python_maps = (spatial_exact(reference, axes, tolerance, check,
@@ -301,12 +318,16 @@ def exact_maps(data: MeshData, axes: tuple[int, ...], tolerance: float,
             assert reference is not None
             mapping = python_maps[axis]
         check()
-        if mapping is not None:
-            hidden = source.flags['.hide_vert']
-            if np.any(hidden):
-                # Whole-map filtering is cheaper than asking Python about each pair.
-                mapping = mapping.copy()
-                mapping[np.logical_or(hidden, hidden[mapping])] = -1
-            mapping = frozen(mapping) if mapping.flags.writeable else mapping
-        result[axis] = mapping
+        if mapping is None:
+            result[axis] = None
+            continue
+        # An exact map pairs every row. Whole-map filtering is cheaper than asking Python
+        # about each pair.
+        hidden = source.flags['.hide_vert']
+        kept = ~np.logical_or(hidden, hidden[mapping])
+        if np.all(kept):
+            result[axis] = MirrorRows(frozen(mapping) if mapping.flags.writeable else mapping)
+        else:
+            rows = np.flatnonzero(kept).astype(np.int32)
+            result[axis] = MirrorRows.partial(len(mapping), rows, mapping[rows])
     return result

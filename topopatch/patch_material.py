@@ -5,6 +5,8 @@ from collections import Counter
 from .preferences import configure
 from .mesh_snapshot import material_indices
 from colorsys import hsv_to_rgb
+from dataclasses import asdict, dataclass
+import json
 from typing import TYPE_CHECKING, ClassVar, Protocol, final, override, TypeGuard
 import bmesh
 import bpy
@@ -17,9 +19,10 @@ from bpy.ops import OperatorResult
 from .modeless import ModelessOperator, ModelessRetry, publish_from_edit_mode
 from .geometry import CircleRetry
 from . import operation_ui
+from .development import decoded_object, read_json
 from .mesh_utils import RefusedInput, RegistrationOption, edit_mesh, effective_material_slot
+from .batch_arrays import Maps, map_buffers, BlenderInt, blender_ints
 from .batch_data import MeshData, Integers, integer_list, matching_faces
-from .batch_arrays import BlenderInt, blender_ints
 from .batch_regions import Selection
 from .batch_region_input import bands, regions
 from .batch_outward import Reflections
@@ -44,8 +47,31 @@ def has_other_material_use(holder: ID, material: Material, slot_count: int) -> b
     return slot_count == 0 or not _counts_users(holder) or holder.user_of_id(material) > slot_count
 
 
-def native_material_patch(data: MeshData, maps: tuple[tuple[int, Integers], ...],
-                          slots: tuple[Integers, int] | None) -> NativeMaterialPatch | None:
+@dataclass(frozen=True, slots=True)
+class FaceSlots:
+    """Every face's material index and the mesh's material slot count."""
+    indices: Integers
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
+class FaceSetPlan:
+    """The face-set attribute to write (None to create it), its current values and the new
+    face-set identifier."""
+    attribute: IntAttribute | None
+    values: Integers
+    identifier: int
+
+
+@dataclass(frozen=True, slots=True)
+class SlotUse:
+    """A datablock's slot holding a material."""
+    holder: ID
+    material: Material | None
+
+
+def native_material_patch(data: MeshData, maps: Maps,
+                          slots: FaceSlots | None) -> NativeMaterialPatch | None:
     """A Patch to Material request's one Rust helper call, or None under Python Code Only.
 
     It makes the decisions of `patch_faces` and, given the mesh's face slots and slot
@@ -55,14 +81,14 @@ def native_material_patch(data: MeshData, maps: tuple[tuple[int, Integers], ...]
     if native is None:
         return None
     with native_call('matching material faces', refusal=native_refusal):
-        found = native.material_patch(maps, None if slots is None else slots[0],
-                                      0 if slots is None else slots[1], None)
+        found = native.material_patch(map_buffers(maps), None if slots is None else slots.indices,
+                                      0 if slots is None else slots.count, None)
         if found.failure is not None:
             raise found.failure
     return found
 
 
-def patch_faces(data: MeshData, maps: tuple[tuple[int, Integers], ...], *,
+def patch_faces(data: MeshData, maps: Maps, *,
                 unmatched: list[int] | None = None) -> set[int]:
     """Resolve faces or rims; reflect face connectivity, never incident outside faces.
 
@@ -82,15 +108,15 @@ def patch_faces(data: MeshData, maps: tuple[tuple[int, Integers], ...], *,
     if not faces:
         selection = Selection(data)
         selected_bands = bands(selection, None)
-        selected = ([(rings[0], region) for rings, region in selected_bands]
-                    if selected_bands is not None else regions(selection, None,
-                        allow_holes=True))
-        faces = {face for _, region in selected for face in region}
+        selected = ([band.faces for band in selected_bands]
+                    if selected_bands is not None else [region.faces for region in regions(
+                        selection, None, allow_holes=True)])
+        faces = {face for region in selected for face in region}
     if maps:
         data.index()
         reflections = Reflections(maps)
-        axes = sum(1 << axis for axis, _ in maps)
-        images_by_mask = {mask: Reflections(tuple(pair for pair in maps if mask & (1 << pair[0])))
+        axes = sum(1 << entry.axis for entry in maps)
+        images_by_mask = {mask: Reflections(tuple(pair for pair in maps if mask & (1 << pair.axis)))
                           for mask in range(1, axes+1) if mask & axes == mask}
         cached_images: dict[int, dict[int, int]] = {}
 
@@ -98,15 +124,16 @@ def patch_faces(data: MeshData, maps: tuple[tuple[int, Integers], ...], *,
             if (cached := cached_images.get(vertex)) is not None:
                 return cached
             try:
-                result = {mask: row for row, mask in reflections.orbit(vertex) if mask}
+                result = {mask: row for mask, row in reflections.orbit(vertex).by_mask().items()
+                          if mask}
             except MissingSourceMirror:
                 result = {}
                 for mask, subset in images_by_mask.items():
+                    # `subset` holds exactly the axes in `mask`, so this is its all-axes image.
                     try:
-                        row, _ = subset.orbit(vertex)[-1]
+                        result[mask] = subset.orbit(vertex).image(mask)
                     except MissingSourceMirror:
                         continue
-                    result[mask] = row
             cached_images[vertex] = result
             return result
 
@@ -201,8 +228,7 @@ def border_material_slot(data: MeshData, faces: set[int], materials: dict[int, i
 
 
 def validate_assignment(mesh: Mesh, materials: dict[int, int], create_face_set: bool, *,
-                        preserve_specialized: bool, base_slot: int
-                        ) -> tuple[IntAttribute | None, Integers, int] | None:
+                        preserve_specialized: bool, base_slot: int) -> FaceSetPlan | None:
     if preserve_specialized:
         slots = len(mesh.materials)
         if not 1 <= base_slot <= max(1, slots):
@@ -218,7 +244,7 @@ def validate_assignment(mesh: Mesh, materials: dict[int, int], create_face_set: 
                                   or attribute.domain != 'FACE'):
         raise ModelessRetry('The existing sculpt face-set attribute has an incompatible type.')
     values = face_set_values(mesh)
-    return attribute, values, next_face_set(values)
+    return FaceSetPlan(attribute, values, next_face_set(values))
 
 
 def refusal(mesh: Mesh, materials: dict[int, int], create_face_set: bool, *,
@@ -270,10 +296,11 @@ def assign(mesh: Mesh, indices: set[int], create_face_set: bool, *,
     for face_index in indices:
         polygons[face_index].material_index = index
     if face_set is not None:
-        attribute, values, identifier = face_set
+        attribute = face_set.attribute
         if attribute is None:
             attribute = mesh.attributes.new('.sculpt_face_set', 'INT', 'FACE')
-        values[np.fromiter(indices, dtype=np.int32, count=len(indices))] = identifier
+        values = face_set.values
+        values[np.fromiter(indices, dtype=np.int32, count=len(indices))] = face_set.identifier
         attribute.data.foreach_set('value', blender_ints(values))
     mesh.update()
     return len(indices)
@@ -351,10 +378,10 @@ def clean_unused_materials() -> int:
         if not opaque and len(indices) < count:
             compact.append((mesh, indices))
     candidates = set(bpy.data.materials) - used
-    slot_uses: Counter[tuple[ID, Material | None]] = Counter(
-        (mesh, material) for mesh in bpy.data.meshes
+    slot_uses: Counter[SlotUse] = Counter(
+        SlotUse(mesh, material) for mesh in bpy.data.meshes
         for material in mesh.materials if material in candidates)
-    slot_uses.update((obj, slot.material) for objects in users.values() for obj in objects
+    slot_uses.update(SlotUse(obj, slot.material) for objects in users.values() for obj in objects
                      for slot in obj.material_slots
                      if slot.link == 'OBJECT' and slot.material in candidates)
     references = bpy.data.user_map(subset=list(candidates))
@@ -363,7 +390,7 @@ def clean_unused_materials() -> int:
             continue
         if (material.use_fake_user or material.library is not None
                 or material.override_library is not None
-                or any(has_other_material_use(holder, material, slot_uses[holder, material])
+                or any(has_other_material_use(holder, material, slot_uses[SlotUse(holder, material)])
                        for holder in holders)):
             used.add(material)
     unused = [material for material in bpy.data.materials if material not in used]
@@ -388,6 +415,16 @@ def clean_unused_materials() -> int:
     return len(unused)
 
 
+@dataclass(frozen=True, slots=True)
+class Choices:
+    """What Patch to New Material was asked to do with the patch."""
+    material_name: str
+    create_face_set: bool
+    clean_up_unused: bool
+    preserve_specialized: bool
+    base_slot: int
+
+
 @final
 class PatchToMaterial(ModelessOperator):
     bl_idname: ClassVar[str] = 'mesh.topopatch_to_material'
@@ -404,7 +441,12 @@ class PatchToMaterial(ModelessOperator):
         name_warning: str = ''
         assignment_note: str = ''
         unmatched_mirrors: bool = False
+        applied: str = ''
+        retained_note: str = ''
     else:
+        applied: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'},
+            description='The last choices this call applied, which a refused adjustment returns to')
+        retained_note: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
         material_name: StringProperty(name='Material Name',default='Patch',options={'SKIP_SAVE'})
         name_warning: StringProperty(default='',options={'HIDDEN','SKIP_SAVE'})
         assignment_note: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
@@ -439,6 +481,9 @@ class PatchToMaterial(ModelessOperator):
     def result_status(self) -> operation_ui.Status:
         if self.failure_reason or not self.assignment_note:
             return super().result_status()
+        if self.retained_note:
+            return operation_ui.Status('Previous result retained', self.retained_note, 'WARNING',
+                                       self.bl_label)
         warning = self.unmatched_mirrors or bool(self.name_warning)
         return operation_ui.Status('Applied', self.assignment_note,
                                    'WARNING' if warning else 'SUCCESS', self.bl_label)
@@ -446,6 +491,28 @@ class PatchToMaterial(ModelessOperator):
     @override
     def modeless_execute(self, context: Context) -> OperatorResult:
         configure(context)
+        self.retained_note = ''
+        requested = Choices(self.material_name,self.create_face_set,self.clean_up_unused,
+                            self.preserve_specialized,self.base_slot)
+        try:
+            self.publish(context, requested)
+        except ModelessRetry as error:
+            # Adjusting starts from the input, so the last result has to be made again.
+            stored = read_json(self.applied) if self.applied else None
+            if self.publication_started or not decoded_object(stored) or stored == asdict(requested):
+                raise
+            name,slot = stored['material_name'],stored['base_slot']
+            assert isinstance(name,str) and isinstance(slot,int)
+            self.publish(context, Choices(name,stored['create_face_set'] is True,
+                stored['clean_up_unused'] is True,stored['preserve_specialized'] is True,slot))
+            self.retained_note = f'{error} Kept the previous result. {self.assignment_note}'
+            self.report({'INFO'}, self.retained_note)
+        else:
+            self.applied = json.dumps(asdict(requested))
+            self.report({'INFO'}, self.assignment_note)
+        return {'FINISHED'}
+
+    def publish(self, context: Context, choices: Choices) -> None:
         self.name_warning = ''
         try:
             obj = context.object
@@ -461,11 +528,11 @@ class PatchToMaterial(ModelessOperator):
             bm = bmesh.from_edit_mesh(edit_mesh(context))
             bm.faces.index_update()
             bm.faces.ensure_lookup_table()
-            border = self.preserve_specialized and self.base_slot==0
+            border = choices.preserve_specialized and choices.base_slot==0
             slot_count = len(edit_mesh(context).materials)
             # The border slot is decided with the faces, so the whole mesh's slots go along.
-            slots = ((np.fromiter((face.material_index for face in bm.faces), dtype=np.int32,
-                                  count=len(bm.faces)), slot_count)
+            slots = (FaceSlots(np.fromiter((face.material_index for face in bm.faces), dtype=np.int32,
+                                           count=len(bm.faces)), slot_count)
                      if border and using_native() else None)
             found = native_material_patch(data, maps, slots)
             if found is None:
@@ -476,7 +543,7 @@ class PatchToMaterial(ModelessOperator):
             materials = {index: bm.faces[index].material_index for index in indices}
         except RefusedInput as error:
             raise ModelessRetry(str(error)) from error
-        base_slot = self.base_slot
+        base_slot = choices.base_slot
         if border and found is not None:
             if found.slot_refusal is not None:
                 raise ModelessRetry(found.slot_refusal)
@@ -488,15 +555,15 @@ class PatchToMaterial(ModelessOperator):
             except RefusedInput as error:
                 raise ModelessRetry(str(error)) from error
         reason = refusal(edit_mesh(context), materials,
-                         self.create_face_set, preserve_specialized=self.preserve_specialized,
+                         choices.create_face_set, preserve_specialized=choices.preserve_specialized,
                          base_slot=base_slot)
         if reason is not None:
             raise ModelessRetry(reason)
         def publish() -> None:
             mesh = edit_mesh(context)
-            requested = self.material_name or 'Patch'
-            assigned = assign(mesh, indices, self.create_face_set,
-                              preserve_specialized=self.preserve_specialized,
+            requested = choices.material_name or 'Patch'
+            assigned = assign(mesh, indices, choices.create_face_set,
+                              preserve_specialized=choices.preserve_specialized,
                               base_slot=base_slot,material_name=requested)
             created = mesh.materials[-1]
             assert created is not None
@@ -512,13 +579,11 @@ class PatchToMaterial(ModelessOperator):
                 notes.append(f'{len(unmatched)} selected {unit} a missing or ambiguous mirror match.')
             if self.name_warning:
                 notes.append(self.name_warning)
-            if self.create_face_set:
+            if choices.create_face_set:
                 notes.append('Created a face set.')
-            if self.clean_up_unused:
+            if choices.clean_up_unused:
                 removed = clean_unused_materials()
                 unit = 'material' if removed == 1 else 'materials'
                 notes.append(f'Removed {removed} unused {unit}.')
             self.assignment_note = ' '.join(notes)
         publish_from_edit_mode(context, self, publish)
-        self.report({'INFO'}, self.assignment_note)
-        return {'FINISHED'}

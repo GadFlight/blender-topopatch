@@ -31,13 +31,20 @@ def resample(points: list[Vector], count: int, deadline: float | None = None) ->
     return [*result, points[-1].copy()]
 
 
+@dataclass(frozen=True, slots=True)
+class PoleWeight:
+    """A nonzero basis function at one parameter: the pole it scales and its weight."""
+    pole: int
+    weight: float
+
+
 @dataclass
 class PathSpline:
     poles: list[Vector]
     knots: list[float]
     degree: int
 
-    def basis(self, t: float) -> list[tuple[int, float]]:
+    def basis(self, t: float) -> list[PoleWeight]:
         """Evaluate only the at-most-four nonzero clamped B-spline basis functions."""
         span = min(len(self.poles) - 1, bisect_right(self.knots, t) - 1)
         values = [1.0, *([0.0] * self.degree)]
@@ -50,10 +57,10 @@ class PathSpline:
                 values[r] = saved + right[r + 1] * value
                 saved = left[j - r] * value
             values[j] = saved
-        return [(span - self.degree + i, value) for i, value in enumerate(values)]
+        return [PoleWeight(span - self.degree + i, value) for i, value in enumerate(values)]
 
     def evaluate(self, t: float) -> Vector:
-        return sum((self.poles[i] * weight for i, weight in self.basis(t)), Vector())
+        return sum((self.poles[b.pole] * b.weight for b in self.basis(t)), Vector())
 
 
 def fit_spline(points: list[Vector], controls: int, deadline: float | None = None) -> PathSpline:
@@ -85,8 +92,8 @@ def fit_spline(points: list[Vector], controls: int, deadline: float | None = Non
         if step % 256 == 0:
             check_deadline(deadline, 'fitting the path')
         basis = spline.basis(step / (len(samples) - 1))
-        residual = sample - end * sum(w for i, w in basis if i == size - 1)
-        free = [(i - 1, w) for i, w in basis if 0 < i < size - 1]
+        residual = sample - end * sum(b.weight for b in basis if b.pole == size - 1)
+        free = [(b.pole - 1, b.weight) for b in basis if 0 < b.pole < size - 1]
         for i, weight in free:
             rhs[i] += residual * weight
             for j, other in free:
@@ -130,7 +137,7 @@ class ClosedSpline:
     """Uniform periodic cubic basis; wrapped poles give the seam matching derivatives."""
     poles: list[Vector]
 
-    def basis(self, t: float) -> list[tuple[int, float]]:
+    def basis(self, t: float) -> list[PoleWeight]:
         position = (t % 1.0) * len(self.poles)
         segment = int(position)
         u = position - segment
@@ -141,10 +148,10 @@ class ClosedSpline:
         for offset, weight in enumerate(weights, -1):
             index = (segment + offset) % len(self.poles)
             basis[index] = basis.get(index, 0.0) + weight
-        return list(basis.items())
+        return [PoleWeight(index, weight) for index, weight in basis.items()]
 
     def evaluate(self, t: float) -> Vector:
-        return sum((self.poles[i] * weight for i, weight in self.basis(t)), Vector())
+        return sum((self.poles[b.pole] * b.weight for b in self.basis(t)), Vector())
 
 
 def solve_periodic(matrix: list[dict[int, float]], rhs: list[float],
@@ -196,11 +203,12 @@ def fit_closed_spline(points: list[Vector], controls: int,
         if step % 256 == 0:
             check_deadline(deadline, 'fitting the closed path')
         basis = spline.basis(step / len(samples))
-        for i, weight in basis:
+        for b in basis:
+            i, weight = b.pole, b.weight
             for axis in range(3):
                 rhs[axis][i] += sample[axis] * weight
-            for j, other in basis:
-                matrix[i][j] = matrix[i].get(j, 0.0) + weight * other
+            for c in basis:
+                matrix[i][c.pole] = matrix[i].get(c.pole, 0.0) + weight * c.weight
     solved = [solve_periodic(matrix, values, deadline) for values in rhs]
     spline.poles = [origin + Vector(tuple(axis[i] for axis in solved)) * scale
                     for i in range(controls)]

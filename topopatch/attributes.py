@@ -210,12 +210,11 @@ class FacePhase:
                  for name, values in source.flags.items()}
         geometry = mesh_snapshot.Snapshot(source.source_uid,
             frozen(source.positions[subset.vertices]),
-            frozen(subset.vertex_map[source.edges[subset.edges]]),
+            frozen(subset.vertex_map.images(source.edges[subset.edges]).reshape(-1, 2)),
             frozen(np.append(subset.starts, np.int32(len(subset.corners)))),
-            frozen(subset.vertex_map[source.corner_vertices[subset.corners]]),
+            frozen(subset.vertex_map.images(source.corner_vertices[subset.corners])),
             MappingProxyType(flags),
-            tuple(frozen(uv[subset.corners]) for uv in source.uv), source.uv_names,
-            frozen(subset.edge_map[source.corner_edges[subset.corners]]))
+            frozen(subset.edge_map.images(source.corner_edges[subset.corners])))
         subset_changed: Flags = np.asarray(np.any(np.not_equal(source.positions[subset.vertices],
             original.positions[subset.vertices]), axis=1), dtype=np.bool_)
         changed = np.flatnonzero(subset_changed).astype(np.int32)
@@ -230,61 +229,8 @@ class FacePhase:
         self._overlay = None
 
 
-@dataclass
-class Phase:
-    """Execution-local binding of a live mesh to the attribute capture taken from it.
-
-    Captured rows are the live element indices, so the mesh must keep its captured
-    topology from binding until the last donor is taken: planning never edits the live
-    mesh, and publication runs after it. A donor whose faces no longer match the capture
-    is refused, and the caller takes a fresh capture instead.
-    This adapter must never enter retained operation state.
-    """
-    state: 'recovery_mesh.MeshState'
-    source: BMesh
-    geometry: mesh_snapshot.Snapshot
-
-    def matches(self) -> bool:
-        return (len(self.source.verts), len(self.source.edges), len(self.source.faces)) == (
-            self.state.counts[0], self.state.counts[1], self.state.counts[3])
-
-    @classmethod
-    def bind(cls, source: BMesh, state: 'recovery_mesh.MeshState') -> 'Phase | None':
-        if state.fallback is not None:
-            return None
-        phase = cls(state, source, state.geometry())
-        if not phase.matches():
-            return None
-        source.verts.index_update()
-        source.faces.index_update()
-        return phase
-
-    def donor(self, faces: list[BMFace]) -> Donor | None:
-        if not self.matches():
-            return None
-        for face in faces:
-            row = face.index
-            a: int = self.geometry.face_offsets.item(row)
-            b: int = self.geometry.face_offsets.item(row+1)
-            if [v.index for v in face.verts] != integer_list(self.geometry.corner_vertices[a:b]):
-                return None
-        ordered = sorted(faces, key=lambda f: f.index)
-        positions = {v.index: v.co.copy() for f in faces for v in f.verts}
-        rows = tuple(f.index for f in ordered)
-        result = Donor.queued(self.state, np.array(rows, dtype=np.int32), positions)
-        result.face_ids = rows
-        return result
-
-
-def donor(source: BMesh, indices: set[int], phase: Phase | None = None) -> Donor:
+def donor(source: BMesh, indices: set[int]) -> Donor:
     """Capture compact domains without reconstructing a BMesh for numerical planning."""
-    if phase is not None:
-        source.faces.ensure_lookup_table()
-        if any(not 0 <= i < len(source.faces) for i in indices):
-            raise ValueError('A retained face index is outside the source mesh')
-        result = phase.donor([source.faces[i] for i in sorted(indices)])
-        if result is not None:
-            return result
     state = recovery_mesh.MeshState.capture(source, faces=indices)
     try:
         if state.fallback is not None:
@@ -320,7 +266,7 @@ def prepared_attributes(source: Donor, points: tuple[tuple[float, float, float],
         if donors:
             provenance = batch_attributes.plan(donor_positions, donor_offsets, donor_corners,
                                                positions, offsets, corners, materials=materials,
-                source_slots=None if materials is None else np.asarray([f.material_index for f in donors],dtype=np.int32))
+                                               source_slots=np.array([f.material_index for f in donors], dtype=np.int32))
             # Blender interpolates at the destination vertex position. Sample the
             # donor surface using the disposable adapter, then restore layout coordinates.
             vertex_samples = provenance.vertex_samples.tolist()
@@ -349,10 +295,10 @@ def prepared_attributes(source: Donor, points: tuple[tuple[float, float, float],
         local.normal_update()
         state = recovery_mesh.MeshState.capture(local)
         if state.weights is not None:
-            rows, groups, weights = state.weights
             # BMesh interpolation may extrapolate beyond valid deform weights. The
             # native mapping setter used by publication clamps those values to [0, 1].
-            state.weights = rows, groups, recovery_mesh.Buffer.pack(np.clip(weights.unpack(), 0, 1))
+            state.weights = replace(state.weights, values=recovery_mesh.Buffer.pack(
+                np.clip(state.weights.values.unpack(), 0, 1)))
         return state
     finally:
         local.free()

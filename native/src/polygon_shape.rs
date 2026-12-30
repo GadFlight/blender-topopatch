@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: CC0-1.0
 //! Polygon corner/side targets stay owned through surface projection and exterior repair.
+use crate::Position;
 use crate::vector::add;
 use crate::{
     Point,
     budget::Budget,
-    errors::{Error, SolveError},
+    errors::{Error, Fault},
+    goal_surface::{self, Moves, Patch},
     region::plan::RepairPlan,
-    region_context::{polygon::PolygonInput, report},
+    region_context::{FineSurface, polygon::PolygonInput},
     vector::{cross, mathutils_dot, mathutils_length, mathutils_normalized, sub},
 };
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use topopatch_mesh::crossings;
 #[pyclass(frozen)]
 pub(crate) struct PolygonShape {
     source: crate::region_context::RegionContext,
     faces: std::sync::Arc<Vec<i32>>,
-    positions: Vec<(usize, Point)>,
-    surface: Option<crate::surface_projector::SurfaceProjector>,
+    positions: Vec<Position>,
+    /// The surface the sides moved over, taken along with them.
+    surface: Moves,
     #[pyo3(get)]
     pub missed: usize,
     #[pyo3(get)]
@@ -30,8 +34,8 @@ impl PolygonShape {
     fn faces_view(&self) -> crate::mesh_input::IndexBuffer {
         crate::mesh_input::IndexBuffer::shared(self.faces.clone())
     }
-    fn positions(&self) -> Vec<(usize, Point)> {
-        self.positions.clone()
+    fn positions(&self) -> Vec<crate::py_base::PyPosition> {
+        crate::py_base::to_python(&self.positions)
     }
 }
 impl PolygonShape {
@@ -41,12 +45,15 @@ impl PolygonShape {
         vertex_mode: bool,
         edge_mode: bool,
     ) -> Result<crate::region_context::Prepared, Error> {
-        self.source
-            .prepared_owned(&self.positions, &self.faces, vertex_mode, edge_mode)
-    }
-    /// The projector of an Original Surface polygon, which guides its fill.
-    pub(crate) fn guide(&self) -> Option<crate::surface_projector::SurfaceProjector> {
-        self.surface.clone()
+        let phase = self
+            .source
+            .prepared_owned(&self.positions, &self.faces, vertex_mode, edge_mode)?
+            .moved_from(&self.source);
+        let Moves {
+            triangles, added, ..
+        } = &self.surface;
+        let fine = FineSurface::new(&phase.mesh, triangles, added);
+        Ok(phase.with_fine(fine))
     }
 }
 fn mul(p: Point, s: f64) -> Point {
@@ -55,12 +62,11 @@ fn mul(p: Point, s: f64) -> Point {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shape(
     input: &PolygonInput,
-    py: Python<'_>,
     angles: f64,
     equal: f64,
     goal: &str,
     seconds: Option<f64>,
-) -> PyResult<PolygonShape> {
+) -> Result<PolygonShape, Fault> {
     if !crate::budget::valid_seconds(seconds) {
         return Err(Error::Invalid("Invalid Polygon shape options").into());
     }
@@ -81,10 +87,7 @@ pub(crate) fn shape(
             ]
         })
         .collect();
-    let fitted = report(
-        py,
-        py.detach(|| crate::polygon_fit::fit(&plane, angles, equal, &budget)),
-    )?;
+    let fitted = crate::polygon_fit::fit(&plane, angles, equal, &budget)?;
     let corners: HashMap<_, _> = frame
         .rows
         .iter()
@@ -123,7 +126,7 @@ pub(crate) fn shape(
             .fold(0f64, f64::max)
             > scale * 1e-5
     {
-        return Err(Error::Solve("Flat requires coplanar corners. Choose Original Surface to retain their heights, or increase regularity to bring them into a plane.", 0).into());
+        return Err(Error::Solve { message: "Flat requires coplanar corners. Choose Original Surface to retain their heights, or increase regularity to bring them into a plane.", reasons: 0 }.into());
     }
     let mut targets = Vec::new();
     let mut indices = HashMap::new();
@@ -144,17 +147,17 @@ pub(crate) fn shape(
                 ),
             );
             if let Some(&row) = indices.get(&v) {
-                targets[row] = (v, point);
+                targets[row] = Position::new(v, point);
             } else {
                 indices.insert(v, targets.len());
-                targets.push((v, point));
+                targets.push(Position::new(v, point));
             }
             if i < lengths.len() {
                 travelled += lengths[i];
             }
         }
     }
-    let boundary: Vec<_> = targets.iter().map(|&(_, p)| p).collect();
+    let boundary: Vec<_> = targets.iter().map(|p| p.point).collect();
     let ring: Vec<_> = outline
         .sides
         .iter()
@@ -168,19 +171,17 @@ pub(crate) fn shape(
         crate::reflection::MIRROR_DISTANCE,
     );
     let surface = if goal == "ORIGINAL" {
-        Some(py.detach(|| {
-            crate::surface_projector::SurfaceProjector::from_mesh(
-                &source.mesh,
-                source.flags.hidden_vertices.as_ref().clone(),
-                source.flags.hidden_faces.as_ref().clone(),
-                outline.faces.iter().copied().collect(),
-                boundary.clone(),
-                normal,
-                1.,
-                false,
-                budget.remaining(),
-            )
-        })?)
+        Some(crate::surface_projector::SurfaceProjector::from_mesh(
+            &source.mesh,
+            source.flags.hidden.vertices.as_ref().clone(),
+            source.flags.hidden.faces.as_ref().clone(),
+            outline.faces.iter().copied().collect(),
+            boundary.clone(),
+            normal,
+            1.,
+            false,
+            budget.remaining(),
+        )?)
     } else {
         None
     };
@@ -188,56 +189,73 @@ pub(crate) fn shape(
     let mut attempted = false;
     let result = (|| {
         if let Some(surface) = &surface {
-            let correspondence = py.detach(|| {
-                crate::circle_coordinates::invariants(source, &ring, &[], &mut reflection, &budget)
-            })?;
+            let correspondence = crate::circle_coordinates::invariants(
+                source,
+                &ring,
+                &[],
+                &mut reflection,
+                &budget,
+            )?;
             attempted = true;
             started = surface.distance() > 0.;
-            let (projected, m, o) =
-                py.detach(|| surface.project_checked(&boundary, 1., &budget))?;
-            missed = m;
-            outside = o;
-            let rows: Vec<_> = targets.iter().map(|&(v, _)| v).collect();
-            let order = rows
-                .iter()
-                .map(|&v| (v, (source.point(v), v as i64)))
-                .collect();
-            let projected = py.detach(|| {
-                crate::area_fit::correspond(
-                    &rows,
-                    &indices,
-                    &projected,
-                    &correspondence,
-                    &order,
-                    &budget,
-                )
-            })?;
-            for ((_, point), projected) in targets.iter_mut().zip(projected) {
-                *point = projected;
+            let projection = surface.project_checked(&boundary, 1., &budget)?;
+            let projected = projection.points;
+            missed = projection.missed;
+            outside = projection.outside;
+            let rows: Vec<_> = targets.iter().map(|p| p.vertex).collect();
+            let order = crate::area_fit::order_by_index(
+                rows.iter().map(|&v| Position::new(v, source.point(v))),
+            );
+            let projected = crate::area_fit::correspond(
+                &rows,
+                &indices,
+                &projected,
+                &correspondence,
+                &order,
+                &budget,
+            )?;
+            for (target, projected) in targets.iter_mut().zip(projected) {
+                target.point = projected;
             }
         }
         if angles == 0. && equal == 0. {
             for &v in &frame.rows {
-                targets[indices[&v]].1 = source.point(v);
+                targets[indices[&v]].point = source.point(v);
             }
         }
         let mut replaced = outline.faces.clone();
+        let mut patches = vec![Patch {
+            rims: vec![ring.clone()],
+            faces: outline.faces.iter().copied().collect(),
+        }];
+        let mut normals = vec![normal];
         if input.constrained {
-            let images = report(
-                py,
-                py.detach(|| super_images(source, &ring, &outline.faces, &input.maps, &budget)),
-            )?;
-            replaced.extend(images.into_iter().flat_map(|(_, faces, _, _)| faces));
+            let images = super_images(source, &ring, &outline.faces, &input.maps, &budget)?;
+            replaced.extend(images.iter().flat_map(|image| image.faces.iter().copied()));
+            for image in images {
+                if image.faces.iter().all(|f| !outline.faces.contains(f)) {
+                    patches.push(Patch {
+                        rims: vec![image.ring],
+                        faces: image.faces,
+                    });
+                    normals.push(std::array::from_fn(|k| {
+                        if image.mask & (1 << k) != 0 {
+                            -normal[k]
+                        } else {
+                            normal[k]
+                        }
+                    }));
+                }
+            }
             crate::circle_finish::source_projection(
                 source,
-                py,
                 input.maps.clone(),
                 &mut targets,
                 true,
                 &budget,
             )?;
         }
-        let moving: HashSet<_> = targets.iter().map(|p| p.0).collect();
+        let moving: HashSet<_> = targets.iter().map(|p| p.vertex).collect();
         let fixed: Vec<_> = replaced
             .iter()
             .flat_map(|&f| source.corners(f))
@@ -248,11 +266,11 @@ pub(crate) fn shape(
             .collect();
         let scale = targets
             .iter()
-            .map(|&(_, p)| mathutils_length(sub(p, frame.center)))
+            .map(|p| mathutils_length(sub(p.point, frame.center)))
             .fold(0f64, f64::max);
         let frontier = targets
             .iter()
-            .map(|&(v, _)| v)
+            .map(|p| p.vertex)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -261,53 +279,69 @@ pub(crate) fn shape(
             repair.source_owned(input.maps.clone(), &eligibility)?;
         }
         let mut diffusion = crate::diffusion::Diffusion::new(&source.mesh, scale * 1e-7)?;
-        let (layers, worst, outcome, junctions) = repair.grow(
-            py,
+        let growth = repair.grow(
             &mut diffusion,
             &eligibility,
             targets,
             frontier,
             fixed,
-            replaced.into_iter().collect(),
+            replaced.iter().copied().collect(),
             3.,
             "EXTERIOR",
             0,
             false,
             budget.remaining(),
         )?;
-        if outcome != "complete" {
-            let error = SolveError::new_err("Retained Polygon exterior repair did not complete");
-            crate::errors::failure(py, &error)?.repair(
-                py,
-                (layers, worst, outcome, junctions, 3.),
-                repair,
-            )?;
+        if growth.outcome != crate::region::plan::Outcome::Complete {
+            let mut error = Fault::solve("Retained Polygon exterior repair did not complete");
+            crate::py_errors::IncompleteRepair {
+                growth,
+                limit: 3.,
+                owner: repair,
+            }
+            .attach(error.details());
             return Err(error);
         }
+        let mut positions = repair.trial_positions()?;
+        crossings::refuse(source, &positions, &replaced, &budget)?;
+        // The patch's surface follows its new sides.
+        let mut targets: HashMap<usize, Point> = patches
+            .iter()
+            .flat_map(|patch| patch.rims.iter().flatten())
+            .map(|&v| (v, source.point(v)))
+            .collect();
+        for p in &positions {
+            targets.entry(p.vertex).and_modify(|point| *point = p.point);
+        }
+        let maps = if input.constrained {
+            input.maps.clone()
+        } else {
+            Default::default()
+        };
+        let surface = goal_surface::carry(source, &patches, &normals, &targets, maps, &budget)?;
+        let inner: HashSet<_> = surface.moved.iter().map(|p| p.vertex).collect();
+        positions.retain(|p| !inner.contains(&p.vertex));
+        positions.extend(surface.moved.iter().copied());
         Ok(PolygonShape {
             source: source.shared(),
             faces: std::sync::Arc::new(outline.faces.iter().map(|&f| f as i32).collect()),
-            positions: repair.geometry()?,
+            positions,
             surface,
             missed,
             outside,
             started,
         })
     })();
-    result.inspect_err(|error: &PyErr| {
+    result.map_err(|mut error: Fault| {
         if attempted {
-            crate::errors::failure(py, error)
-                .expect("exception attributes")
-                .projection_status = Some((missed, outside));
-            crate::errors::failure(py, error)
-                .expect("exception attributes")
-                .projection_started = started;
+            let details = error.details();
+            details.projection_status = Some(crate::errors::ProjectionMisses { missed, outside });
+            details.projection_started = started;
         }
         if let Some(vertex) = reflection.failed {
-            crate::errors::failure(py, error)
-                .expect("exception attributes")
-                .source_reflection_vertex = Some(vertex);
+            error.details().source_reflection_vertex = Some(vertex);
         }
+        error
     })
 }
 fn super_images(
@@ -319,7 +353,10 @@ fn super_images(
 ) -> Result<Vec<crate::region_context::images::Image>, crate::region_context::Problem> {
     crate::region_context::images::replacement(
         source,
-        vec![(ring.to_vec(), faces.iter().copied().collect())],
+        vec![crate::region_context::route::Region {
+            ring: ring.to_vec(),
+            faces: faces.iter().copied().collect(),
+        }],
         maps,
         budget,
     )

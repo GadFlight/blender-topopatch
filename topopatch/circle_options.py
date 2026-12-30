@@ -7,7 +7,9 @@ from .budget import TRIS
 from .density_controls import DensityOperation
 from .patch_operator import draw_patch_controls
 from . import operation_ui
-from .surface import AUTOMATIC_COARSE_START, GoalShape, ProjectionStatus
+from .fill_settings import (AUTOMATIC_COARSE_START, STORED_AUTOMATIC, Automatic, read_coarseness,
+                            stored_level)
+from .surface import GoalShape, ProjectionStatus
 
 type CircleInterior = Literal['CIRCULARIZE', 'SMOOTH', 'ADAPTIVE', 'DENSITY', 'CONCENTRIC',
                               'CONCENTRIC_GRID', 'INSET_DENSITY']
@@ -23,10 +25,10 @@ class CircleOptions(DensityOperation):
         return TRIS if self.allow_tris else 0
 
     def get_coarse_auto(self) -> bool:
-        return self.coarse_spacing < 0
+        return isinstance(read_coarseness(self.coarse_spacing), Automatic)
 
     def set_coarse_auto(self, value: bool) -> None:
-        self.coarse_spacing = -1 if value else max(1, self.coarse_spacing)
+        self.coarse_spacing = STORED_AUTOMATIC if value else max(1, self.coarse_spacing)
 
     if TYPE_CHECKING:
         interior: CircleInterior = 'SMOOTH'
@@ -40,8 +42,8 @@ class CircleOptions(DensityOperation):
         coarse_auto: bool = True
     else:
         density: FloatProperty(name='Density', default=1., min=2.**-126, precision=3,
-            options={'SKIP_SAVE'}, description='Target face count relative to the original patch; '
-            + '1 keeps the approximate count, 2 doubles it; fixed boundaries constrain the result')
+            options={'SKIP_SAVE'}, description='Face density relative to the faces around the patch; '
+            + '1 matches their typical size, 2 asks for twice as many faces; fixed boundaries constrain the result')
         coarse_auto: BoolProperty(name='Auto', options={'SKIP_SAVE'},
             description='Choose coarseness automatically',
             get=get_coarse_auto, set=set_coarse_auto)
@@ -78,7 +80,7 @@ class CircleOptions(DensityOperation):
                 ('CONCENTRIC', 'Replace Concentric', 'Nested rings ending at one central point', 4),
                 ('CONCENTRIC_GRID', 'Replace Concentric Grid',
                  'Concentric rings with an automatic grid core before points become crowded', 5),
-                ('DENSITY', 'Alt Density', 'Target an original-patch face-count multiplier', 3)])
+                ('DENSITY', 'Alt Density', 'Fit the requested density with the Adaptive Fill layouts', 3)])
 
     @override
     def density_interior(self) -> str:
@@ -86,15 +88,14 @@ class CircleOptions(DensityOperation):
 
     def projection_status(self) -> ProjectionStatus:
         spacing = self.coarse_spacing if self.interior == 'ADAPTIVE' else 1
-        status = ProjectionStatus(guided_search=True, coarse_auto=spacing < 0,
-                                  coarse_spacing=AUTOMATIC_COARSE_START if spacing < 0 else spacing)
+        status = ProjectionStatus(coarseness=read_coarseness(spacing))
         self.configure_density(status)
         return status
 
     def resolve_spacing(self, status: ProjectionStatus) -> None:
         # A refused or interrupted attempt keeps Auto, so later adjustments search again.
-        if status.coarse_auto and self.failure_reason == '':
-            self.coarse_spacing = (status.coarse_used[0] if status.coarse_used else
+        if isinstance(status.coarseness, Automatic) and self.failure_reason == '':
+            self.coarse_spacing = (stored_level(status.coarse_used[0]) if status.coarse_used else
                 status.coarse_start if status.coarse_start is not None else AUTOMATIC_COARSE_START)
 
     @override
@@ -118,8 +119,8 @@ class CircleOptions(DensityOperation):
         return self.shape_note
 
     @override
-    def compares_grid_quality(self) -> bool:
-        return self.interior == 'ADAPTIVE' and self.coarse_spacing == 0
+    def requests_fan(self) -> bool:
+        return self.interior == 'CONCENTRIC'
 
     def draw_options(self, layout: UILayout, context: Context) -> None:
         self.draw_status(layout, context)

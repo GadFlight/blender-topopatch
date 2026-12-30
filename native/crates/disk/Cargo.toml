@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: CC0-1.0
+[package]
+license = "CC0-1.0"
+name = "topopatch-disk"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+topopatch-base = { path = "../base" }
+topopatch-mesh = { path = "../mesh" }
+topopatch-search = { path = "../search" }
+topopatch-shapes = { path = "../shapes" }
+topopatch-rows = { path = "../rows" }
+nalgebra = { version = "0.34", default-features = false, features = ["std"] }
+rayon = "1.11"

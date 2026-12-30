@@ -5,13 +5,19 @@ use crate::orbits::{self, Failure, Orbits};
 use crate::vector::{cross, mathutils_dot as dot, mathutils_length as length, sub};
 use crate::{Point, budget::Budget, errors::Error};
 
+/// A region row and the orbit row it projects through.
+#[derive(Clone, Copy)]
+pub(super) struct OrbitRow {
+    pub row: usize,
+    pub orbit: usize,
+}
+
 pub(super) struct Reflection<'a> {
     pub orbits: &'a Orbits,
-    /// Region row / orbit row pairs in source vertex order, matching Python's sweep order.
-    pub mapping: &'a [(usize, usize)],
+    /// Region rows with their orbit rows in source vertex order, matching Python's sweep
+    /// order.
+    pub mapping: &'a [OrbitRow],
     pub tolerance: f64,
-    /// Implicit boundary counterparts are projected for checks, but only proposals are written.
-    pub boundary: Option<&'a [usize]>,
 }
 
 impl Reflection<'_> {
@@ -19,68 +25,68 @@ impl Reflection<'_> {
         &self,
         points: &mut [Point],
         moved: &[bool],
-    ) -> (Vec<usize>, Option<Failure>) {
+    ) -> Result<Vec<usize>, Failure> {
         let mut positions = vec![None; self.orbits.len()];
         let mut inverse = vec![None; self.orbits.len()];
-        for &(row, orbit) in self.mapping {
+        for &OrbitRow { row, orbit } in self.mapping {
             positions[orbit] = Some(points[row].map(f64::from));
             inverse[orbit] = Some(row);
         }
         let order: Vec<_> = self
             .mapping
             .iter()
-            .filter(|(row, _)| moved[*row])
-            .map(|&(_, orbit)| orbit)
+            .filter(|mapped| moved[mapped.row])
+            .map(|mapped| mapped.orbit)
             .collect();
-        if let Some(boundary) = self.boundary {
-            self.orbits.complete_boundary(&mut positions, boundary);
-        }
         let projected = orbits::project(self.orbits, &mut positions, &order, false, self.tolerance);
-        if projected.failure.is_some() {
-            return (Vec::new(), projected.failure);
+        if let Some(failure) = projected.failure {
+            return Err(failure);
         }
-        for (orbit, point) in projected.assignments {
-            if let Some(row) = inverse[orbit] {
-                points[row] = point.map(|v| v as f32);
-            } else {
-                assert!(self.boundary.is_some(), "complete projected repair orbit");
-            }
+        for assignment in projected.assignments {
+            let row = inverse[assignment.row].expect("complete projected repair orbit");
+            points[row] = assignment.point.map(|v| v as f32);
         }
-        (
-            projected
-                .changed
-                .into_iter()
-                .filter_map(|orbit| inverse[orbit])
-                .collect(),
-            None,
-        )
+        Ok(projected
+            .changed
+            .into_iter()
+            .filter_map(|orbit| inverse[orbit])
+            .collect())
     }
 }
 
-fn triangles(corners: &[usize], points: &[Point], source: &[[usize; 3]]) -> Vec<[usize; 3]> {
-    if corners.len() != 4 {
-        return source.to_vec();
-    }
-    let [a, b, c, d] = std::array::from_fn(|i| corners[i]);
-    if dot(
-        cross(sub(points[b], points[a]), sub(points[c], points[a])),
-        cross(sub(points[d], points[a]), sub(points[c], points[a])),
-    ) > 0.
-    {
-        vec![[a, b, d], [b, c, d]]
+/// The triangles a face shows at `points`, which repair both judges and pushes open.
+/// An outline that crosses itself shows none, so push those of the source face.
+fn triangles<'a>(
+    corners: &'a [usize],
+    polygon: &[Point],
+    base: &[Point],
+    budget: &Budget,
+) -> Result<impl Iterator<Item = [usize; 3]> + Clone + use<'a>, Error> {
+    use rayon::iter::Either;
+    let check = || budget.check();
+    let shown = if let Some(current) = crate::face_checks::shown_checked(polygon, &check)? {
+        Either::Left(current)
     } else {
-        vec![[a, b, c], [a, c, d]]
-    }
+        let source: Vec<_> = corners.iter().map(|&v| base[v]).collect();
+        match crate::face_checks::shown_checked(&source, &check)? {
+            Some(original) => Either::Left(original),
+            None => {
+                Either::Right(crate::tessellation::polygon_checked(&source, &check)?.into_iter())
+            }
+        }
+    };
+    Ok(shown.map(|t| t.map(|i| corners[i])))
 }
 
 fn folded(
     region: &Region,
     face: usize,
-    triangles: &[[usize; 3]],
+    triangles: impl Iterator<Item = [usize; 3]>,
     points: &[Point],
     fixed: &[bool],
-) -> bool {
-    triangles.iter().any(|&[a, b, c]| {
+    budget: &Budget,
+) -> Result<bool, Error> {
+    crate::face_checks::any_checked(triangles, &|| budget.check(), &|[a, b, c]: [usize; 3]| {
         let normal = cross(sub(points[b], points[a]), sub(points[c], points[a]));
         let signed = dot(region.normals[face], normal);
         if fixed[a] && fixed[b] && fixed[c] {
@@ -100,6 +106,26 @@ fn folded(
     })
 }
 
+fn intrinsic_normal(
+    polygon: &[Point],
+    points: &[Point],
+    triangles: impl Iterator<Item = [usize; 3]>,
+    budget: &Budget,
+) -> Result<Option<Point>, Error> {
+    let normal = crate::validation::polygon_normal(polygon);
+    let folded = crate::face_checks::any_checked(
+        triangles,
+        &|| budget.check(),
+        &|[a, b, c]: [usize; 3]| {
+            dot(
+                normal,
+                cross(sub(points[b], points[a]), sub(points[c], points[a])),
+            ) <= 0.
+        },
+    )?;
+    Ok(folded.then_some(normal))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_projected(
     region: &Region,
@@ -110,43 +136,20 @@ pub(super) fn run_projected(
     reflection: Option<&Reflection<'_>>,
     intrinsic: bool,
     seconds: Option<f64>,
-) -> Result<(bool, Option<Failure>), Error> {
+) -> Result<Swept, Error> {
     let budget = Budget::start(seconds);
     budget.check()?;
     let mut incident = vec![Vec::new(); points.len()];
-    let mut source_triangles = Vec::with_capacity(rows.len());
     for (i, &f) in rows.iter().enumerate() {
         budget.check()?;
         let corners = &region.corners[f];
         for &v in corners {
             incident[v].push(i);
         }
-        let source: Vec<_> = corners.iter().map(|&v| region.base[v]).collect();
-        source_triangles.push(
-            crate::tessellation::polygon_checked(&source, &|| budget.check())?
-                .into_iter()
-                .map(|t| t.map(|i| corners[i]))
-                .collect::<Vec<_>>(),
-        );
     }
     let mut scratch = crate::validation::PolygonCheck::default();
     let mut polygon = Vec::new();
     let mut dirty = vec![true; rows.len()];
-    let intrinsic_normal =
-        |polygon: &[Point], corners: &[usize], points: &[Point], triangles: &[[usize; 3]]| {
-            if !intrinsic {
-                return None;
-            }
-            let normal = crate::validation::polygon_normal(polygon);
-            let invalid = triangles.iter().any(|&[a, b, c]| {
-                dot(
-                    normal,
-                    cross(sub(points[b], points[a]), sub(points[c], points[a])),
-                ) <= 0.
-            });
-            debug_assert_eq!(polygon.len(), corners.len());
-            invalid.then_some(normal)
-        };
     let mut valid = false;
     for _ in 0..128 {
         budget.check()?;
@@ -159,8 +162,12 @@ pub(super) fn run_projected(
             dirty[i] = false;
             polygon.clear();
             polygon.extend(region.corners[f].iter().map(|&v| points[v]));
-            let current = triangles(&region.corners[f], points, &source_triangles[i]);
-            let folded_normal = intrinsic_normal(&polygon, &region.corners[f], points, &current);
+            let current = triangles(&region.corners[f], &polygon, &region.base, &budget)?;
+            let folded_normal = if intrinsic {
+                intrinsic_normal(&polygon, points, current.clone(), &budget)?
+            } else {
+                None
+            };
             if folded_normal.is_none()
                 && crate::validation::canonical_polygon(
                     &polygon,
@@ -169,7 +176,7 @@ pub(super) fn run_projected(
                     &mut scratch,
                     &|| budget.check(),
                 )?
-                && !folded(region, f, &current, points, fixed)
+                && !folded(region, f, current.clone(), points, fixed, &budget)?
             {
                 continue;
             }
@@ -230,10 +237,10 @@ pub(super) fn run_projected(
         if let (Some(reflection), Some(moved)) = (reflection, moved)
             && moved.iter().any(|&on| on)
         {
-            let (mirrored, failure) = reflection.project(points, &moved);
-            if failure.is_some() {
-                return Ok((false, failure));
-            }
+            let mirrored = match reflection.project(points, &moved) {
+                Ok(mirrored) => mirrored,
+                Err(failure) => return Ok(Swept::Projection(failure)),
+            };
             for v in mirrored {
                 for &other in &incident[v] {
                     dirty[other] = true;
@@ -247,8 +254,9 @@ pub(super) fn run_projected(
             budget.check()?;
             polygon.clear();
             polygon.extend(region.corners[f].iter().map(|&v| points[v]));
-            let current = triangles(&region.corners[f], points, &source_triangles[i]);
-            dirty[i] = intrinsic_normal(&polygon, &region.corners[f], points, &current).is_some()
+            let current = triangles(&region.corners[f], &polygon, &region.base, &budget)?;
+            dirty[i] = intrinsic
+                && intrinsic_normal(&polygon, points, current.clone(), &budget)?.is_some()
                 || !crate::validation::canonical_polygon(
                     &polygon,
                     region.normals[f],
@@ -256,7 +264,7 @@ pub(super) fn run_projected(
                     &mut scratch,
                     &|| budget.check(),
                 )?
-                || folded(region, f, &current, points, fixed);
+                || folded(region, f, current, points, fixed, &budget)?;
         }
         if !dirty.iter().any(|&on| on) {
             valid = true;
@@ -266,5 +274,13 @@ pub(super) fn run_projected(
             break;
         }
     }
-    Ok((valid, None))
+    Ok(if valid { Swept::Valid } else { Swept::Invalid })
+}
+
+/// How a projected repair sweep ended.
+pub(super) enum Swept {
+    Valid,
+    Invalid,
+    /// The orbit projection failed, with orbit rows.
+    Projection(Failure),
 }

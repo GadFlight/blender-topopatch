@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import numpy as np
 from .batch_data import MeshData
-from .batch_arrays import Integers,integer_list
+from .batch_arrays import Maps, integer_list
 from .batch_outward import Reflections
 from .batch_regions import Region
 from . import batch_region_input as region_input
@@ -20,7 +20,7 @@ class Plan:
 
 def plan(data: MeshData, deadline: float | None,
          images: Callable[[int], dict[int, int] | None] | None = None, *,
-         maps: tuple[tuple[int,Integers],...] = ()) -> Plan:
+         maps: Maps = ()) -> Plan:
     """Use the existing-edge route; a face step is never permission to divide a quad.
 
     Python Code Only; the Rust helper routes face steps inside its fill call."""
@@ -50,8 +50,8 @@ def plan(data: MeshData, deadline: float | None,
             geometry.check_deadline(deadline, 'checking mirrored face-step corners')
             if images(vertex) is None:
                 raise geometry.CircleRetry('A face-step corner has no mirrored counterpart.')
-    resolved = tuple((
-        tuple( boundary.region_boundary(data, set(faces), allow_holes=True, deadline=deadline)),
-        faces)
-                     for _, faces in region_input.circle_regions(data, deadline))
+    resolved = tuple(Region(
+        tuple( boundary.region_boundary(data, set(region.faces), allow_holes=True, deadline=deadline)),
+        region.faces)
+                     for region in region_input.circle_regions(data, deadline))
     return Plan(data, resolved)

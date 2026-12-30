@@ -62,10 +62,10 @@ def surface(data: MeshData, faces: tuple[int, ...], deadline: float | None = Non
             np.cumsum(sizes[ngons], dtype=np.int32)))
         ngon_corners = np.concatenate([local[offsets.item(f):offsets.item(f+1)]
                                        for f in integer_list(ngons)])
-        extra, owners = mesh_triangles(positions, ngon_offsets, ngon_corners)
+        extra = mesh_triangles(positions, ngon_offsets, ngon_corners)
         for local_face, face in enumerate(integer_list(ngons)):
             triangulated[triangle_starts.item(face):triangle_starts.item(face+1)] = (
-                extra[owners == local_face])
+                extra.triangles[extra.owners == local_face])
     check_deadline(deadline, 'measuring the selected circle patch')
     face_area = Area(positions, offsets, local).measure(positions)
     # Keep ordered float32 vector accumulation: tiny centroid shifts can change

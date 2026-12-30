@@ -1,13 +1,21 @@
 # SPDX-License-Identifier: CC0-1.0
 
 """Triangulate individual n-gons in their dominant coordinate plane."""
+from dataclasses import dataclass
 from .batch_arrays import Floats
 
 type Point2 = tuple[float, float]
 type Point3 = tuple[float, float, float]
 
 
-def _projection(points: list[Point3]) -> tuple[int, float]:
+@dataclass(frozen=True, slots=True)
+class Projection:
+    """The dominant normal axis a polygon is projected along and its winding sign there."""
+    axis: int
+    winding: float
+
+
+def _projection(points: list[Point3]) -> Projection:
     ox, oy, oz = points[0]
     x, y, z = points[1]
     ux, uy, uz = x - ox, y - oy, z - oz
@@ -24,7 +32,7 @@ def _projection(points: list[Point3]) -> tuple[int, float]:
         if abs(normal[candidate]) > abs(normal[axis]):
             axis = candidate
     winding = -1.0 if normal[axis] < 0.0 else 1.0
-    return axis, winding
+    return Projection(axis, winding)
 
 
 def _orient(a: Point2, b: Point2, c: Point2) -> float:
@@ -60,7 +68,8 @@ def polygon(points: Floats) -> list[tuple[int, int, int]]:
         (float(points.item(index, 0)), float(points.item(index, 1)), float(points.item(index, 2)))
         for index in range(count)
     ]
-    axis, winding = _projection(rows)
+    projection = _projection(rows)
+    axis, winding = projection.axis, projection.winding
     first, second = (axis + 1) % 3, (axis + 2) % 3
     vertices = [(row[first], row[second]) for row in rows]
     previous = [(index + count - 1) % count for index in range(count)]

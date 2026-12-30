@@ -13,20 +13,29 @@ from .batch_data import MeshData
 from .batch_repair import Context
 from .geometry import CircleRetry, check_deadline
 from .batch_boundary import HIDDEN_CONTACT
+from .symmetry import Orbit
 
 class FaceChecks(Protocol):
     polygons: list[Integers]
     def blocked(self, positions: Floats, reference: Floats, deadline: float | None, *,
                 final: bool = False) -> set[int]: ...
 
-type Orbit = Callable[[int], tuple[tuple[int, int], ...]]
+type OrbitOf = Callable[[int], Orbit]
 type Project = Callable[[Floats, list[int]], None]
 type Expand = Callable[[set[int]], set[int]]
 type FinalBlocks = Callable[[Floats, Floats], set[int]]
 
 
+@dataclass(frozen=True)
+class Grown:
+    """The vertices surrounding layers reached, ring and interior included, and those of
+    them that may move."""
+    reached: set[int]
+    movable: set[int]
+
+
 def grow(data: MeshData, ring: set[int], interior: set[int], layers: int, move_boundary: bool,
-         deadline: float | None) -> tuple[set[int], set[int]]:
+         deadline: float | None) -> Grown:
     """Grow through visible edges, preserving hidden vertices and open mesh rims."""
     context = Context(data,deadline=deadline)
     reached, frontier = ring | interior, set(ring)
@@ -39,16 +48,16 @@ def grow(data: MeshData, ring: set[int], interior: set[int], layers: int, move_b
             break
         reached.update(frontier)
         movable.update(frontier)
-    return reached, movable
+    return Grown(reached, movable)
 
 
 def protect(movable: set[int], ring: set[int], interior: set[int], move_boundary: bool,
-            hidden: Flags, orbit: Orbit, *, pin_hidden: bool = False) -> None:
+            hidden: Flags, orbit: OrbitOf, *, pin_hidden: bool = False) -> None:
     """Keep fixed orbits out of the move and apply the caller's hidden-geometry policy."""
-    protected = {v for root in interior | (set[int]() if move_boundary else ring) for v,
-                 _ in orbit(root)}
+    protected = {v for root in interior | (set[int]() if move_boundary else ring)
+                 for v in orbit(root).vertices()}
     for vertex in tuple(movable):
-        members = {v for v, _ in orbit(vertex)}
+        members = set(orbit(vertex).vertices())
         if members & protected:
             movable.difference_update(members)
         elif any(hidden.item(v) for v in members):
@@ -86,8 +95,8 @@ class Sweep:
         if self.surface is not None:
             for v in only:
                 check_deadline(self.deadline,'projecting the relaxed surroundings')
-                hit,_,_,_ = nearest_point(self.surface,Vector((
-                    proposal.item(v,0),proposal.item(v,1),proposal.item(v,2))))
+                hit = nearest_point(self.surface,Vector((
+                    proposal.item(v,0),proposal.item(v,1),proposal.item(v,2)))).location
                 if hit is not None:
                     proposal[v] = hit.x,hit.y,hit.z
         self.project(proposal,only)

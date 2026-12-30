@@ -17,84 +17,308 @@ deciding between equally ranked layouts can make the two settings differ.
 from . import candidate_audit
 from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
-from typing import Protocol
+from typing import Final, Protocol
 from dataclasses import dataclass, replace
 from itertools import pairwise
-from math import dist, isfinite, log, sqrt
-from sys import maxsize
+from math import dist, inf, isfinite, log, pi, sqrt, tan
 from time import monotonic
+from types import MappingProxyType
 import numpy as np
 from mathutils import Vector
-from . import (batch_boundary, batch_face_checks, batch_patch, density_policy, fill_refinement, fill_score, surface,
-               geometry, material_crossings, material_strips, physical_relax,
-               source_repair)
-from .adaptive_topology import Outside, Patch, Point, Port, evaluate
-from .batch_arrays import Integers
-from .batch_data import MeshData, integer_list
-from .batch_surface_rows import cap, coarsen_material, grid_corners, rounded
-from .candidate_symmetry import invariant, preserves_seam, reflection_maps
+from . import (batch_boundary, batch_face_checks, batch_patch, batch_surface_rows, density_policy, fill_rating, fill_refinement, fill_score,
+               geometry, material_crossings, material_flow, material_strips, mesh_snapshot,
+               source_repair, surface)
+from .adaptive_topology import Geometry, Outside, Patch, Point, SlottedLayout
+from .batch_arrays import AxisMap, Maps as Maps, MirrorRows, UNPAIRED, Unpaired, frozen
+from .batch_band_layout import RimMaps, layout_maps
+from .batch_data import MeshData, integer_list, replacing_together
+from .batch_surface_rows import cap, coarsen_material, grid_corners, rounded, unfolded, unfolded_cells
+from .candidate_symmetry import preserves_seam, reflection_maps
 from .disk_partners import coordinates, generated_maps
+from .fill_settings import AUTOMATIC, Automatic, Coarseness, FaceTarget, Level, Loops, Reference, Scan, row_spacing
 from .geometry_core import area, check_deadline, triangle_indices
+from .fill_score import dot, sub
+from .material_crossings import Layout
 from .material_plan import (DomainRefusal, domain_loops, face_edges, missing_rim_refusal, odd_material_border,
-                            source_symmetry_refusal, unmatched_vertex)
+                            unmatched_vertex)
 from .patch_intersections import triangles_clear
+from .row_mesh import edge
 from .symmetry import MIRROR_DISTANCE
 from . import material_contours
-from .surface import triangle_source
-from .adaptive_input import Graph
-from .batch_construction import snapshot
 from .surface import project_rows
+from .adaptive_input import Graph
 
-type Layout = tuple[tuple[Point,...],tuple[tuple[int,...],...],tuple[int,...]]
-type JoinedInput = tuple[Layout,tuple[candidate_audit.Candidate,...]]
-type Produced = tuple[list[JoinedInput],bool,tuple[int | None] | None]
-# Border vertex ids, points (the border first) and faces of one domain alternative.
-type Piece = tuple[tuple[int,...],tuple[Point,...],tuple[tuple[int,...],...]]
-type Maps = tuple[tuple[int,Integers],...]
-# The layout, its material slots, whether the search was limited, and the coarseness
-# levels of its fitted parts.
-type Chosen = tuple[Patch,tuple[int,...],bool,tuple[int,...]]
+@dataclass(frozen=True, slots=True)
+class JoinedInput:
+    """An offered whole-disk layout, the audit records it was built from and the coarseness
+    levels of its fitted parts (native `JoinedInput`)."""
+    layout: Layout
+    parents: tuple[candidate_audit.Candidate,...] = ()
+    levels: tuple[Level,...] = ()
 
-# Marks a layout that came from the whole disk or a strip, not from material domains.
-WHOLE = -1
+
+@dataclass(frozen=True, slots=True)
+class Joined:
+    """Layouts one producer offers and whether its search was time-limited (native `Joined`)."""
+    inputs: list[JoinedInput]
+    limited: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Piece:
+    """One material domain's layout: the source vertex of each of its leading border points,
+    its points (the border first) and its faces (native `material_layout::Piece`)."""
+    boundary: tuple[int,...]
+    points: tuple[Point,...]
+    faces: tuple[tuple[int,...],...]
+
+
+@dataclass(frozen=True, slots=True)
+class DomainPieces:
+    """A material domain's source faces, the proposal that may replace them, and its slot
+    (native `DomainPieces`)."""
+    original: Piece
+    proposal: Piece
+    slot: int
+
+
+@dataclass(frozen=True, slots=True)
+class CopyKey:
+    """A domain's material slot and border vertices, which identify a reflected copy
+    (native `CopyKey`)."""
+    slot: int
+    border: frozenset[int]
+
+
+@dataclass(frozen=True, slots=True)
+class Reflection:
+    """The piece a reflected piece copies and the mask that reflects it (native `Reflection`)."""
+    parent: int
+    mask: int
+
+
+@dataclass(frozen=True, slots=True)
+class BorderImage:
+    """A domain border's image under a mirror mask (native `BorderImage`)."""
+    mask: int
+    border: list[int]
+
+
+@dataclass(frozen=True, slots=True)
+class Refittable:
+    """A domain a Density walk can fit again to another share: its piece, members, border and
+    the masks that fix the border (native `Refittable`)."""
+    piece: int
+    members: list[int]
+    border: tuple[int,...]
+    fixed: tuple[int,...]
+
+
+@dataclass(slots=True)
+class Share:
+    """A domain family's fitted face count and the share of the target it wanted (native `Share`)."""
+    made: float = 0.
+    wanted: float = 0.
+
+
+@dataclass(frozen=True, slots=True)
+class DiskFit:
+    """A fitted domain or disk, the coarseness it used and whether its search was time-limited
+    (native `DiskFit`)."""
+    layout: Patch
+    level: Level | None
+    limited: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Chosen:
+    """The chosen material fill, whether its search was limited and the coarseness levels of
+    its fitted parts (native `material_disk::Chosen`)."""
+    fill: SlottedLayout
+    limited: bool
+    used: tuple[Level,...]
+
+
+@dataclass(frozen=True, slots=True)
+class MaterialBandFill:
+    """The fill of a material band, whether its search was time-limited, and its cost beside
+    the fills of other coarseness levels (native `MaterialBandFill`)."""
+    fill: SlottedLayout
+    limited: bool
+    # Its cost beside the fills of other coarseness levels.
+    cost: fill_score.LevelCost
+
+
+@dataclass(frozen=True, slots=True)
+class Admitted:
+    """The joined material layout that ranked best: its index among the offered layouts, its
+    fill, whether its ranking or seam refinement was time-limited, its order and its cost
+    beside the fills of other coarseness levels (native `material_layout::Admitted`)."""
+    index: int
+    patch: Patch
+    limited: bool
+    order: 'JoinOrder'
+    cost: fill_score.LevelCost
+
+
+@dataclass(frozen=True, slots=True)
+class RankedJoin:
+    """The admitted layout with its slots, how it ranks, whether its ranking was limited,
+    and the index of the offered layout it came from (native `RankedJoin`)."""
+    fill: SlottedLayout
+    order: 'JoinOrder'
+    limited: bool
+    source: int
+
+
+@dataclass(frozen=True, slots=True)
+class Assessed:
+    """A ranked layout, carrying its audit record, and its rank (native `Assessed`)."""
+    patch: Patch
+    rank: fill_score.Rank
+
+
+# Compared in field order: the rating, then the pole count (native `DensityRank`).
+@dataclass(frozen=True, order=True, slots=True)
+class DensityRank:
+    """How a densified material fill ranks."""
+    rating: fill_score.Rank
+    poles: int
+
+
+@dataclass(frozen=True, slots=True)
+class DensityRating:
+    """A densification rank and the audit record it was logged under (native `DensityRating`)."""
+    rank: DensityRank
+    link: candidate_audit.Candidate
+
+@dataclass(frozen=True, slots=True)
+class StationAction:
+    """Inserting a station on every edge of one shared reflection orbit: the shortest edge,
+    the domains whose parity it flips and the orbit's edges (native `material_resample` `Action`)."""
+    length: float
+    flips: set[int]
+    orbit: list[tuple[int,int]]
+
+
+@dataclass(frozen=True, slots=True)
+class ParityPivot:
+    """One reduced parity row and the actions that combine into it (native `Pivot`)."""
+    row: set[int]
+    actions: set[int]
+
+
+@dataclass(frozen=True, order=True, slots=True)
+class JoinOrder:
+    """How a joined material layout ranks, compared in field order (native `JoinOrder`)."""
+    folded: bool
+    excess: float
+    outside_interval: bool
+    total: float
+    """The cost rounded to published precision."""
+
+    def key(self) -> candidate_audit.Key:
+        return candidate_audit.Key.of(folded=float(self.folded),excess=self.excess,
+                                      outside_interval=float(self.outside_interval),total=self.total)
 
 
 @dataclass(frozen=True)
 class Options:
     """How one disk is fitted (native `material::Options`)."""
     mode: str
-    loops: int | None
-    goal: str
-    # The Density request's factor and scan direction.
-    density: tuple[float,int] | None
+    loops: Loops
+    density: density_policy.DensityRequest | None
     # The face-count factor the fit aims at (`ProjectionStatus.density_search_target`).
     trial_factor: float
+    # What `trial_factor` multiplies: the source's faces for a Density request alone.
+    reference: Reference
     allow_tris: bool
     axes: tuple[int,...]
-    relax: bool
-    spacing: int
-    automatic: bool
+    coarseness: Coarseness
     # A Density request matches the source's face sizes with inset rings.
     inset: bool
-    # Relax Interior smooths the joined fill against the source faces, not each domain.
-    joint_relax: bool
-    walk: tuple[float,int] | None = None
-    interval: tuple[float,float] | None = None
+    # One coarseness level compared beside others, which leaves other levels to that comparison.
+    level_compared: bool = False
+    walk: density_policy.WalkOrigin | None = None
+    interval: density_policy.DensityBounds | None = None
+
+    @property
+    def target(self) -> FaceTarget:
+        """The face count this fill aims for."""
+        return FaceTarget(self.trial_factor,self.reference)
+
+    def resampled(self, before: int, after: int) -> 'Options':
+        """The same request on a source resampled from `before` faces to `after`. Factors of the
+        source's face count, the walk's among them, keep the counts they stand for."""
+        if self.reference is Reference.BORDER:
+            return self
+        def scaled(factor: float) -> float:
+            return factor*before/after
+        walk,interval = self.walk,self.interval
+        return replace(self,trial_factor=scaled(self.trial_factor),
+            walk=None if walk is None else replace(walk,station=scaled(walk.station)),
+            interval=None if interval is None else density_policy.DensityBounds(
+                scaled(interval.lower),scaled(interval.upper)))
 
 
 class Fit(Protocol):
     """The planners one disk's domains use, supplied by `batch_region_plan`."""
     def domain(self, data: MeshData, border: tuple[int,...], members: set[int],
                masks: tuple[int,...], selected: set[int] | None, options: Options,
-               deadline: float | None) -> tuple[Patch,int | None,bool]:
+               deadline: float | None) -> DiskFit:
         """One domain's fill, the coarseness it used and whether it was cut short."""
         ...
 
     def band(self, data: MeshData, loops: list[list[int]], members: set[int],
-             fixed: tuple[int,...], options: Options, rows: int | None,
-             deadline: float | None) -> Patch:
-        """A domain bounded by several loops, its loops first in order."""
+             fixed: dict[int,dict[int,int]], maps: Maps, options: Options, rows: int | None,
+             deadline: float | None) -> DiskFit:
+        """A domain bounded by several loops, its loops first in order. `fixed` pairs its
+        border vertices under each mask, by the captured `maps`."""
         ...
+
+
+def adaptive_domain(data: MeshData, border: tuple[int,...], members: set[int], masks: tuple[int,...],
+                    options: Options, deadline: float | None) -> DiskFit:
+    """One disk domain filled as Adaptive does (native `material_fit`)."""
+    # Adaptive domains are surface rows on the source, or the odd-rim inset.
+    spacing = row_spacing(options.coarseness)
+    level = spacing if options.density is None else None
+    factor = None if options.density is None else options.trial_factor
+    if options.allow_tris and len(border)%2:
+        target = None if factor is None else factor*len(members)
+        odd = batch_surface_rows.odd_inset(data,border,members,AUTOMATIC,masks,
+            options.axes,deadline,target)
+        return DiskFit(odd.inset.layout,level,odd.limited)
+    frame = batch_patch.plane([data.point(v) for v in border],set(border))
+    center, normal = frame.center, frame.normal
+    token=batch_surface_rows.row_interval.set(options.interval)
+    unfitted: geometry.CircleRetry | geometry.CalculationLimit = geometry.CircleRetry(
+        'No tested layout fits this material region.')
+    try:
+        rows = batch_surface_rows.build(data,border,members,center,normal,[],masks,options.axes,
+                                        factor,spacing,deadline)
+    except (geometry.CircleRetry,geometry.CalculationLimit) as error:
+        rows,unfitted=None,error
+    finally:
+        batch_surface_rows.row_interval.reset(token)
+    if rows is not None:
+        return DiskFit(rows.layout,level,False)
+    # An inset grid stands in for refused rows, as on a whole disk. Toward a face
+    # count it starts from its cap (native `material_disk.rs`).
+    try:
+        grid = batch_surface_rows.manual_inset(data,border,members,True,
+            AUTOMATIC if factor is None else 0,masks,
+            options.axes,deadline,options.allow_tris).layout
+        if factor is not None:
+            grid = batch_surface_rows.retarget_cap(data,border,members,grid,
+                factor*len(members),masks,options.axes,deadline)
+    except geometry.CircleRetry as error:
+        if (str(unfitted)==batch_face_checks.ROWS_FACE_FAILURE
+                and batch_face_checks.summarize(error,batch_face_checks.INSET_FACE_FAILURE)
+                is not error):
+            raise geometry.CircleRetry(batch_face_checks.ADAPTIVE_FACE_FAILURE) from error
+        raise unfitted from error
+    return DiskFit(grid,None,isinstance(unfitted,geometry.CalculationLimit))
 
 
 @dataclass
@@ -105,7 +329,7 @@ class Prepared:
     # The pieces each layout replaced.
     choices: list[list[int]]
     # The coarseness each piece's fill used.
-    levels: list[int | None]
+    levels: list[Level | None]
     # The first odd material border.
     odd: DomainRefusal | None
     # A domain fill was built, even one identical to its source faces.
@@ -113,14 +337,13 @@ class Prepared:
     missing_rim: DomainRefusal | None
     region_failure: geometry.CircleRetry | None
     limited: bool
-    evidence: tuple[candidate_audit.Candidate | None,...] = ()
+    # Each piece's audit record.
+    evidence: tuple[candidate_audit.Candidate | None,...]
 
     def generated(self) -> list[JoinedInput]:
-        return [(layout,self.parents(choice))
+        return [JoinedInput(layout,tuple(link for i in choice if (link:=self.evidence[i]) is not None),
+                            tuple(level for i in choice if (level:=self.levels[i]) is not None))
                 for layout,choice in zip(self.layouts,self.choices,strict=True) if choice]
-
-    def parents(self, indices: list[int]) -> tuple[candidate_audit.Candidate,...]:
-        return tuple(p for i in indices if 0<=i<len(self.evidence) and (p:=self.evidence[i]) is not None)
 
 
 class ReflectionMismatch(geometry.CircleRetry):
@@ -138,22 +361,50 @@ def material_seam_vertices(layout: Patch, slots: tuple[int,...]) -> tuple[int,..
     return tuple(sorted(fixed))
 
 
-def source_point(data: MeshData, v: int) -> Point:
-    p = data.source.positions
-    return p.item(v,0),p.item(v,1),p.item(v,2)
+SEAM_SLIDE: Final = .25  # How far along a segment of a material border a vertex may slide.
+
+
+def slide_on_seams(layout: Patch, slots: tuple[int,...], moved: list[Vector]) -> tuple[Point,...]:
+    """`moved` with each vertex on a material border put back onto that border: to the nearest
+    place on its two segments, no farther than `SEAM_SLIDE` along either. Border ends and
+    junctions return to their own places (native `slide_on_seams`)."""
+    owners: dict[tuple[int,int],set[int]] = defaultdict(set)
+    for face,slot in zip(layout.faces,slots,strict=True):
+        for a,b in face_edges(face):
+            owners[min(a,b),max(a,b)].add(slot)
+    seam: dict[int,list[int]] = defaultdict(list)
+    for (a,b),found in sorted(owners.items()):
+        if len(found)>1:
+            seam[a].append(b)
+            seam[b].append(a)
+    points: list[Point] = [(p.x,p.y,p.z) for p in moved]
+    for v,neighbors in seam.items():
+        own = Vector(layout.points[v])
+        points[v] = layout.points[v]
+        if len(neighbors)!=2:
+            continue
+        nearest = (own-moved[v]).length
+        for u in neighbors:
+            along = Vector(layout.points[u])-own
+            if along.length_squared==0.:
+                continue
+            place = own+along*min(SEAM_SLIDE,max(0.,(moved[v]-own).dot(along)/along.length_squared))
+            if (place-moved[v]).length<nearest:
+                nearest,points[v] = (place-moved[v]).length,(place.x,place.y,place.z)
+    return tuple(points)
 
 
 def material_reflect(points: tuple[Point,...], faces: tuple[tuple[int,...],...],
-                     mask: int) -> tuple[tuple[Point,...],tuple[tuple[int,...],...]]:
+                     mask: int) -> Geometry:
     sx,sy,sz = (-1. if mask & (1<<axis) else 1. for axis in range(3))
     reflected = tuple((sx*x,sy*y,sz*z) for x,y,z in points)
     if mask.bit_count()%2:
         faces = tuple((face[0],*reversed(face[1:])) for face in faces)
-    return reflected,faces
+    return Geometry(reflected,faces)
 
 
 def material_assemble(ring: Sequence[int], positions: dict[int,Point],
-                      pieces: list[tuple[Piece,Piece,int]],
+                      pieces: list[DomainPieces],
                       choices: list[list[int]]) -> list[Layout]:
     """One whole-disk layout per choice: a domain uses its proposal when the choice names
     it and its source faces otherwise. Border vertices are shared by source index."""
@@ -163,10 +414,11 @@ def material_assemble(ring: Sequence[int], positions: dict[int,Point],
         points = [positions[v] for v in ring]
         polygons: list[tuple[int,...]] = []
         slots: list[int] = []
-        for i,(original,proposal,slot) in enumerate(pieces):
-            boundary,patch,faces = proposal if i in choice else original
+        for i,domain in enumerate(pieces):
+            piece = domain.proposal if i in choice else domain.original
+            boundary,faces = piece.boundary,piece.faces
             local: list[int] = []
-            for j,p in enumerate(patch):
+            for j,p in enumerate(piece.points):
                 if j<len(boundary):
                     key = boundary[j]
                     if key not in ids:
@@ -177,17 +429,21 @@ def material_assemble(ring: Sequence[int], positions: dict[int,Point],
                     local.append(len(points))
                     points.append(p)
             polygons.extend(tuple(local[v] for v in face) for face in faces)
-            slots.extend([slot]*len(faces))
-        layouts.append((tuple(points),tuple(polygons),tuple(slots)))
+            slots.extend([domain.slot]*len(faces))
+        layouts.append(Layout(tuple(points),tuple(polygons),tuple(slots)))
     return layouts
 
 
-def offer(layouts: list[Layout], fitted: list[int], layout: Layout) -> int:
-    try:
-        index = layouts.index(layout)
-    except ValueError:
-        layouts.append(layout)
-        index = len(layouts)-1
+def offer(layouts: list[JoinedInput], fitted: list[int], offered: JoinedInput) -> int:
+    """Add a generated layout, or its audit records to the equal one already offered. An
+    unfitted equal, such as the source, takes over its levels too (native `offer`)."""
+    index = next((i for i,known in enumerate(layouts) if known.layout==offered.layout),len(layouts))
+    if index==len(layouts):
+        layouts.append(offered)
+    elif index in fitted:
+        layouts[index] = replace(layouts[index],parents=layouts[index].parents+offered.parents)
+    else:
+        layouts[index] = replace(offered,parents=offered.parents+layouts[index].parents)
     if index not in fitted:
         fitted.append(index)
     return index
@@ -195,7 +451,7 @@ def offer(layouts: list[Layout], fitted: list[int], layout: Layout) -> int:
 
 def target_width(source: Layout, target: float) -> float:
     """The edge length of `target` square faces covering the source's area."""
-    points,faces,_ = source
+    points,faces = source.points,source.faces
     total = 0.
     for face in faces:
         s = [0.,0.,0.]
@@ -211,42 +467,19 @@ def target_width(source: Layout, target: float) -> float:
     return max(sqrt(total/max(target,1.)),1e-12)
 
 
-def fraction(deadline: float | None, share: float) -> float | None:
-    """A deadline after `share` of the time left."""
-    if deadline is None:
-        return None
-    now = monotonic()
-    return now+max(0.,deadline-now)*share
+def seated_point(point: Point, vertex: int | None, fixed: dict[int,dict[int,int]],
+                 axes: tuple[int,...]) -> Point:
+    """`point` with the planes its source vertex is paired with itself across set to 0."""
+    held = {axis for axis in axes if vertex is not None and fixed.get(1<<axis,{}).get(vertex)==vertex}
+    x,y,z = point
+    return 0. if 0 in held else x,0. if 1 in held else y,0. if 2 in held else z
 
 
-def outside(data: MeshData, ring: tuple[int,...], faces: set[int] | frozenset[int],
-            rings: Sequence[Sequence[int]] | None = None) -> Outside:
-    """The fan of retained faces around the rim (native `material_source::outside_rings`).
-
-    A band's rim concatenates its `rings`; each ring closes on itself. Only negative
-    indices belong to exterior vertices."""
-    data.index()
-    ids = {v:i for i,v in enumerate(ring)}
-    exterior = sorted({f for v in ring for f in integer_list(data.vertex_faces.at(v))}-set(faces))
-    beyond: dict[int,Point] = {}
-    outside_faces: list[tuple[int,...]] = []
-    ports: set[tuple[int,int]] = set()
-    border_edges = {frozenset(pair) for r in ((ring,) if rings is None else rings)
-                    for pair in pairwise((*r,r[0]))}
-    for f in exterior:
-        poly = integer_list(data.corners(f))
-        for v in poly:
-            if v not in ids:
-                ids[v] = -v-1
-                beyond[-v-1] = source_point(data,v)
-        outside_faces.append(tuple(ids[v] for v in poly))
-        for a,b in pairwise(poly+poly[:1]):
-            if frozenset((a,b)) not in border_edges:
-                if ids[a]>=0:
-                    ports.add((ids[a],ids[b]))
-                if ids[b]>=0:
-                    ports.add((ids[b],ids[a]))
-    return Outside(beyond,tuple(outside_faces),tuple(Port(a,b) for a,b in sorted(ports)))
+def contour_band(data: MeshData, loops: Sequence[Sequence[int]], faces: Sequence[int], count: int,
+                 inset: bool, deadline: float | None) -> material_contours.ContourMesh | None:
+    """`count` rows between a two-loop domain's rims, if the rims can take them."""
+    first,second = ([source_repair.source_point(data,v) for v in loop] for loop in loops)
+    return material_contours.contour_rows(first,second,count,inset,surface.region_surface(data,faces).tree,deadline)
 
 
 def prepare_materials(data: MeshData, ring: tuple[int,...], faces: frozenset[int], fit: Fit,
@@ -263,18 +496,20 @@ def prepare_materials(data: MeshData, ring: tuple[int,...], faces: frozenset[int
     ids = sorted(faces)
     rows = [integer_list(data.corners(f)) for f in ids]
     def point(v: int) -> Point:
-        return source_point(data,v)
+        return source_repair.source_point(data,v)
     # A domain with an inadmissible source face must be rebuilt before a separately
     # valid proposal can change the density of another domain.
     complete = True
-    copies: dict[tuple[int,frozenset[int]],Piece] = {}
-    reflected: dict[tuple[int,frozenset[int]],candidate_audit.Candidate | None] = {}
+    copies: dict[CopyKey,Piece] = {}
+    reflected: dict[CopyKey,candidate_audit.Candidate | None] = {}
+    # The reflections of disks without a fill.
+    unfilled: set[CopyKey] = set()
     evidence: list[candidate_audit.Candidate | None] = []
-    pieces: list[tuple[Piece,Piece,int]] = []
+    pieces: list[DomainPieces] = []
     odd: DomainRefusal | None = None
     missing_rim: DomainRefusal | None = None
     region_failure: geometry.CircleRetry | None = None
-    levels: list[int | None] = []
+    levels: list[Level | None] = []
     built = False
     limited = False
     # The Inset modes offer only the fill of every domain.
@@ -283,18 +518,29 @@ def prepare_materials(data: MeshData, ring: tuple[int,...], faces: frozenset[int
              if not source_only and options.density is not None else [])
     total_area = sum(areas)
     domains = domain_loops(rows,slots,deadline)
-    def domain_options(members: list[int]) -> Options | None:
-        if total_area<=0:
-            return None
-        wanted = len(ids)*options.trial_factor*sum(areas[i] for i in members)/total_area
+    def area_of(members: Sequence[int]) -> float:
+        return sum(areas[i] for i in members)
+    def wanted_options(members: Sequence[int], wanted: float) -> Options:
+        """A domain aiming for `wanted` faces."""
         factor = max(wanted,1.)/len(members)
-        return replace(options,density=(factor,0),trial_factor=factor)
-    with source_repair.replacing_together(data,faces):
-        for members,loops in domains:
+        return replace(options,density=density_policy.DensityRequest(factor,Scan.EXACT),trial_factor=factor,
+                       reference=Reference.SOURCE)
+    def share(members: Sequence[int]) -> float:
+        """The domain's share of the target, by area."""
+        return len(ids)*options.trial_factor*area_of(members)/total_area
+    def domain_options(members: list[int]) -> Options | None:
+        return None if total_area<=0 else wanted_options(members,share(members))
+    copy_of: dict[CopyKey,Reflection] = {}
+    refittable: list[Refittable] = []
+    piece_members: list[list[int]] = []
+    reflections: list[Reflection | None] = []
+    with replacing_together(data,faces):
+        for found in domains:
+            members,loops = found.members,found.loops
             local = domain_options(members)
             domain = options if local is None else local
             border = list(loops[0]) if len(loops)==1 else []
-            band = len(loops)>=2 and domain.goal=='ORIGINAL'
+            band = len(loops)>=2
             check_deadline(deadline,'refilling material regions')
             vertices: list[int] = []
             indices: dict[int,int] = {}
@@ -307,11 +553,12 @@ def prepare_materials(data: MeshData, ring: tuple[int,...], faces: frozenset[int
                         vertices.append(v)
                     face.append(indices[v])
                 old_faces.append(tuple(face))
-            old: Piece = tuple(vertices),tuple(map(point,vertices)),tuple(old_faces)
+            old = Piece(tuple(vertices),tuple(map(point,vertices)),tuple(old_faces))
             slot = slots[members[0]]
             link=None
+            reflection: Reflection | None = None
             proposal = old
-            level: int | None = None
+            level: Level | None = None
             members_faces = [ids[i] for i in members]
             if len(border)<3 and not band and missing_rim is None:
                 if loops:
@@ -324,181 +571,349 @@ def prepare_materials(data: MeshData, ring: tuple[int,...], faces: frozenset[int
                 odd = DomainRefusal(slot,len(members_faces),tuple(v for loop in loops for v in loop))
             if source_only:
                 evidence.append(None)
-                pieces.append((old,old,slot))
+                pieces.append(DomainPieces(old,old,slot))
+                piece_members.append(members)
+                reflections.append(None)
                 levels.append(None)
                 complete = False
                 continue
             border_missing = len(border)<3 and not band
-            key = slot,frozenset(border)
+            key = CopyKey(slot,frozenset(border))
             if band:
                 border = [v for loop in loops for v in loop]
                 boundary_set = set(border)
-                def mapped(v: int, mask: int) -> int | None:
+                def mapped(v: int, mask: int) -> int | Unpaired:
                     w = v
-                    for axis,mapping in maps:
-                        if mask & (1<<axis):
-                            image = mapping.item(w) if w<len(mapping) else -1
-                            if image<0:
-                                return None
+                    for entry in maps:
+                        if mask & (1<<entry.axis):
+                            image = entry.map.at(w)
+                            if image is UNPAIRED:
+                                return UNPAIRED
                             w = image
                     return w
-                fixed = tuple(mask for mask in masks
-                              if all((w:=mapped(v,mask)) is not None and w in boundary_set
-                                     for v in boundary_set))
+                fixed: dict[int,dict[int,int]] = {}
+                for mask in masks:
+                    pairs = {v:w for v in border if (w:=mapped(v,mask)) is not UNPAIRED and w in boundary_set}
+                    if len(pairs)==len(boundary_set):
+                        fixed[mask]=pairs
                 requested = band_rows
                 if requested is None and require_all:
-                    requested = (max(1,rounded(2*len(members_faces)/len(border)))
-                                 if domain.loops is None else domain.loops+1)
+                    full = surface.target_count(replace(domain.target,factor=1.),data,members_faces)
+                    requested = (max(1,rounded(2*full/len(border)))
+                                 if domain.loops is AUTOMATIC else domain.loops+1)
                 compact = None
+                excess = 0.
                 if requested is not None and len(loops)==2:
-                    member_set = set(members_faces)
-                    surface = triangle_source(data,member_set,sorted(
-                        {v for f in member_set for v in integer_list(data.corners(f))}))
-                    compact = material_contours.contour_rows(
-                        [point(v) for v in loops[0]],[point(v) for v in loops[1]],requested,
-                        domain.mode=='CONCENTRIC',surface.tree,deadline)
+                    compact = contour_band(data,loops,members_faces,requested,
+                                           domain.mode=='CONCENTRIC',deadline)
                     if compact is not None and domain.axes and not preserves_seam(
-                            Patch(len(border),tuple(compact[0]),tuple(compact[1])),domain.axes):
+                            Patch(len(border),tuple(seated_point(
+                                p,border[i] if i<len(border) else None,fixed,domain.axes)
+                                for i,p in enumerate(compact.points)),tuple(compact.quads)),domain.axes):
                         compact = None
-                if compact is not None:
-                    proposal = tuple(border),tuple(compact[0]),tuple(compact[1])
+                    if compact is not None:
+                        # A row count estimated from the face count may be too low to follow the
+                        # surface. The band builder adds rows until it does, so such a contour
+                        # band is only its fallback.
+                        if band_rows is None and domain.loops is AUTOMATIC and not fill_refinement.first_only.get():
+                            excess = surface.FitSurface(surface.region_surface(data,members_faces)).excess(
+                                Patch(len(border),tuple(compact.points),tuple(compact.quads)),deadline)
+                        # The join records its domains' generators as its parents.
+                        link = candidate_audit.assess('material contours',len(border),compact.points,
+                            compact.quads,candidate_audit.Parameters(surface.surface_tolerance.get(),
+                            fill_score.surface_fit_weight.get(),None),candidate_audit.terms(rows=requested,excess=excess),
+                            candidate_audit.Key.of(rows=requested),(),[slot]*len(compact.quads))
+                fallback = (None if compact is None or excess<=0. else
+                            Piece(tuple(border),tuple(compact.points),tuple(compact.quads)))
+                if compact is not None and fallback is None:
+                    proposal = Piece(tuple(border),tuple(compact.points),tuple(compact.quads))
                     built = True
                 else:
                     if len(loops)>2:
-                        ring_count = None if domain.loops is None else domain.loops+1
+                        ring_count = None if domain.loops is AUTOMATIC else domain.loops+1
                     else:
-                        ring_count = domain.loops+1 if domain.loops is not None and require_all else None
+                        ring_count = domain.loops+1 if domain.loops is not AUTOMATIC and require_all else None
                     try:
-                        plan = fit.band(data,loops,set(members_faces),fixed,domain,ring_count,deadline)
-                    except geometry.CalculationLimit:
+                        plan = fit.band(data,loops,set(members_faces),fixed,maps,domain,ring_count,deadline)
+                    except geometry.CalculationLimit as error:
                         limited = True
-                        complete = False
+                        if fallback is None:
+                            DomainRefusal(slot,len(members_faces),tuple(border)).record(error)
+                            complete = False
+                        else:
+                            proposal = fallback
+                            built = True
                     except geometry.CircleRetry as error:
-                        if region_failure is None:
-                            region_failure = DomainRefusal(slot,len(members_faces),tuple(border)).error(
-                                str(error),error)
-                        complete = False
+                        if fallback is not None:
+                            proposal = fallback
+                            built = True
+                        else:
+                            refused = DomainRefusal(slot,len(members_faces),tuple(border))
+                            refused.record(error)
+                            if region_failure is None:
+                                region_failure = refused.error(str(error),error)
+                            complete = False
                     else:
-                        link=plan.evidence
-                        proposal = tuple(border),plan.points,plan.faces
+                        link=plan.layout.evidence
+                        proposal = Piece(tuple(border),plan.layout.points,plan.layout.faces)
                         built = True
+                        level = plan.level
+                        limited |= plan.limited
             elif key in copies:
                 # A reflected copy shares its parent's fit, whose coarseness is counted once.
                 link=reflected[key]
+                reflection = copy_of[key]
                 proposal = copies[key]
+            elif key in unfilled:
+                complete = False
             elif len(border)>=3:
-                images: list[tuple[int,list[int]]] = []
+                images: list[BorderImage] = []
                 fixed_masks: list[int] = []
                 for mask in masks:
                     image = list(border)
-                    for axis,mapping in maps:
-                        if mask & (1<<axis):
+                    for entry in maps:
+                        if mask & (1<<entry.axis):
                             for k,v in enumerate(image):
-                                w = mapping.item(v) if v<len(mapping) else -1
-                                if w<0:
+                                w = entry.map.at(v)
+                                if w is UNPAIRED:
                                     raise unmatched_vertex(vertex=v)
                                 image[k] = w
-                    if frozenset(image)==key[1]:
+                    if frozenset(image)==key.border:
                         fixed_masks.append(mask)
                     else:
-                        images.append((mask,image))
+                        images.append(BorderImage(mask,image))
                 fit_options = domain
-                if regular_islands and not require_all and all(v not in ring for v in border):
-                    fit_options = replace(domain,mode='GRID',density=None,joint_relax=False)
+                gridded = regular_islands and not require_all and all(v not in ring for v in border)
+                if gridded:
+                    fit_options = replace(domain,mode='GRID',density=None)
                 try:
-                    layout,used,cut = fit.domain(data,tuple(border),set(members_faces),
-                                                 tuple(fixed_masks),selected,fit_options,deadline)
-                except geometry.CalculationLimit:
-                    raise
-                except geometry.CircleRetry as error:
-                    if region_failure is None:
-                        region_failure = DomainRefusal(slot,len(members_faces),tuple(border)).error(
-                            str(error),error)
+                    fitted_domain = fit.domain(data,tuple(border),set(members_faces),
+                                               tuple(fixed_masks),selected,fit_options,deadline)
+                except (geometry.CalculationLimit,geometry.CircleRetry) as error:
+                    refused = DomainRefusal(slot,len(members_faces),tuple(border))
+                    refused.record(error)
+                    if isinstance(error,geometry.CalculationLimit):
+                        limited = True
+                    elif region_failure is None:
+                        region_failure = refused.error(str(error),error)
+                    unfilled.update(CopyKey(slot,frozenset(image.border)) for image in images)
                     complete = False
                 else:
-                    limited |= cut
-                    level = used
-                    for mask,image in images:
-                        points,polygons = material_reflect(layout.points,layout.faces,mask)
-                        reflected[slot,frozenset(image)]=layout.evidence
-                        copies[slot,frozenset(image)] = tuple(image),points,polygons
+                    layout = fitted_domain.layout
+                    limited |= fitted_domain.limited
+                    level = fitted_domain.level
+                    for image in images:
+                        mirrored = material_reflect(layout.points,layout.faces,image.mask)
+                        copy = CopyKey(slot,frozenset(image.border))
+                        reflected[copy]=layout.evidence
+                        copies[copy] = Piece(tuple(image.border),mirrored.points,mirrored.faces)
+                        copy_of[copy] = Reflection(len(pieces),image.mask)
+                    if not gridded and local is not None:
+                        refittable.append(Refittable(len(pieces),members,tuple(border),tuple(fixed_masks)))
                     link=layout.evidence
-                    proposal = tuple(border),layout.points,layout.faces
+                    proposal = Piece(tuple(border),layout.points,layout.faces)
                     built = True
             if border_missing:
                 complete = False
             evidence.append(link)
-            pieces.append((old,proposal,slot))
+            pieces.append(DomainPieces(old,proposal,slot))
+            piece_members.append(members)
+            reflections.append(reflection)
             levels.append(level)
+    base = len(pieces)
+    def family(piece: int) -> int:
+        reflection = reflections[piece]
+        return piece if reflection is None else reflection.parent
+    # A Density walk bounds the joined fill. Each domain aims at its share of the target
+    # by area, but all of a domain's usable fills can lie far from its share (624
+    # faces against a share of about 500, for example),
+    # and the join then misses the interval while the other domains meet theirs. Hold the
+    # domain that missed its share by the largest ratio and fit the others again to share
+    # what remains. The joins that mix these fills with the first ones are ranked with the
+    # rest (native `prepare_materials`).
+    alternative: list[int | None] = [None]*base
+    extra: list[DomainPieces] = []
+    if (complete and total_area>0 and refittable and options.walk is not None
+            and options.interval is not None):
+        lo,hi = options.interval.lower,options.interval.upper
+        def made(piece: int) -> int:
+            return len(pieces[piece].proposal.faces)
+        # The walk also tries targets outside its interval; refitting toward one of those
+        # cannot bring the join inside.
+        if lo<=options.trial_factor<hi and not lo<=sum(made(p) for p in range(base))/len(ids)<hi:
+            missed: dict[int,Share] = {}
+            for piece in range(base):
+                entry = missed.setdefault(family(piece),Share())
+                entry.made += made(piece)
+                entry.wanted += share(piece_members[piece])
+            # The last of equal misses, as Rust's `max_by` keeps it.
+            held_family,worst = None,-inf
+            for key in sorted(missed):
+                family_share = missed[key]
+                miss = (abs(log(family_share.made/max(family_share.wanted,1.))) if family_share.made
+                        else inf)
+                if miss>=worst:
+                    held_family,worst = key,miss
+            refit = [entry for entry in refittable if entry.piece!=held_family]
+            moved_families = {entry.piece for entry in refit}
+            held = sum(made(p) for p in range(base) if family(p) not in moved_families)
+            moved_area = sum(area_of(piece_members[p]) for p in range(base)
+                             if family(p) in moved_families)
+            remaining = len(ids)*options.trial_factor-held
+            for entry in refit if remaining>0 else ():
+                piece,members,border = entry.piece,entry.members,entry.border
+                check_deadline(deadline,'refilling material regions')
+                wanted = remaining*area_of(members)/moved_area
+                if abs(wanted-share(members))<.5:
+                    continue
+                try:
+                    refitted = fit.domain(data,border,{ids[i] for i in members},entry.fixed,
+                                          selected,wanted_options(members,wanted),deadline)
+                except geometry.CalculationLimit:
+                    limited = True
+                    continue
+                except geometry.CircleRetry:
+                    continue
+                layout = refitted.layout
+                limited |= refitted.limited
+                # A domain often refits to its first fill; its mixes would only repeat joins
+                # already made.
+                first = pieces[piece].proposal
+                if layout.points==first.points and layout.faces==first.faces:
+                    continue
+                fitted = {piece:Piece(border,layout.points,layout.faces)}
+                for copy in range(base):
+                    if (reflection:=reflections[copy]) is not None and reflection.parent==piece:
+                        mirrored = material_reflect(layout.points,layout.faces,reflection.mask)
+                        fitted[copy] = Piece(pieces[copy].proposal.boundary,mirrored.points,mirrored.faces)
+                for p,proposal in fitted.items():
+                    alternative[p] = base+len(extra)
+                    extra.append(DomainPieces(pieces[p].original,proposal,pieces[p].slot))
+                    evidence.append(layout.evidence)
+                    levels.append(refitted.level)
+    # The families fitted again; each mix of first and second fits is one join, or only
+    # the join of every second fit when there are more than three families.
+    moved = [p for p in range(base) if reflections[p] is None and alternative[p] is not None]
+    mixes = (() if not moved else range(1,1<<len(moved)) if len(moved)<=3
+             else ((1<<len(moved))-1,))
     choices: list[list[int]] = [[]]
     if complete:
-        choices.append(list(range(len(pieces))))
+        choices.append(list(range(base)))
     positions = {v:point(v) for v in ring}
-    for original,changed,_ in pieces:
-        positions.update((v,point(v)) for v in original[0])
-        positions.update((v,point(v)) for v in changed[0])
-    return Prepared(material_assemble(ring,positions,pieces,choices),choices,levels,odd,built,
-                    missing_rim,region_failure,limited,tuple(evidence))
+    for domain_pieces in pieces:
+        positions.update((v,point(v)) for v in domain_pieces.original.boundary)
+        positions.update((v,point(v)) for v in domain_pieces.proposal.boundary)
+    layouts = material_assemble(ring,positions,pieces,choices)
+    for mix in mixes:
+        choice: list[int] = []
+        for p in range(base):
+            alternate = alternative[p]
+            owner = family(p)
+            bit = moved.index(owner) if owner in moved else None
+            choice.append(alternate if alternate is not None and bit is not None and mix>>bit&1 else p)
+        chosen = [pieces[k] if k<base else extra[k-base] for k in choice]
+        layouts.extend(material_assemble(ring,positions,chosen,[list(range(base))]))
+        choices.append(choice)
+    return Prepared(layouts,choices,levels,odd,built,missing_rim,region_failure,limited,
+                    tuple(evidence))
+
+
+@dataclass(frozen=True, slots=True)
+class Span:
+    """A stretch of a path between two of its stations, by their places on it."""
+    first: int
+    last: int
+
+
+@dataclass(frozen=True, slots=True)
+class OfferedLayout:
+    """A layout to join: how far its count is from the target, its place among those offered, itself."""
+    count_error: float
+    index: int
+    layout: Layout
+
+
+@dataclass(frozen=True, slots=True)
+class JoinedLayout:
+    """The best joined layout so far: its rank, its place among those offered, its fill and labels."""
+    rank: fill_score.Rank
+    index: int
+    patch: Patch
+    labels: tuple[int,...]
+
+
+@dataclass(frozen=True, order=True, slots=True)
+class SeamArc:
+    """A seam vertex between two others, most uneven first: the negated imbalance, its place, and
+    its neighbors in order of their places."""
+    imbalance: float
+    place: Point
+    vertex: int
+    ends: list[int]
+
+
+@dataclass(frozen=True, slots=True)
+class Placement:
+    """A seam placement: its rank, every point, and the fill they make."""
+    rank: fill_score.Rank
+    points: list[Point]
+    patch: Patch
 
 
 def admitted_layout(data: MeshData, ring: tuple[int,...], members: frozenset[int],
                     layouts: list[Layout], deadline: float | None, masks: tuple[int,...],
-                    target: float | None, guide: tuple[tuple[Point,...],tuple[tuple[int,...],...]] | None,
-                    fitted: list[int], seam_width: float | None, *,
+                    target: float | None,
+                    fitted: list[int], *,
                     parents: tuple[tuple[candidate_audit.Candidate,...],...] = (),
-                    interval: tuple[float,float] | None = None,
-                    rings: Sequence[Sequence[int]] | None = None, retained: Outside | None = None
-                    ) -> tuple[int,Patch,bool,fill_score.Rank]:
+                    interval: density_policy.DensityBounds | None = None,
+                    rings: Sequence[Sequence[int]] | None = None, retained: Outside | None = None,
+                    mirrors: RimMaps | None = None, spacing: int = 1) -> Admitted:
     """The joined layout that ranks best against the exterior fan (native `admitted_layout`).
 
     Layouts nearest the Density target are joined first. Within its interval the
-    score compares flow, surface fit and the spacing of closed seams.
+    score compares flow, surface fit and how rows cross the seams.
     Without a target, a domain layout then slides its seam vertices along the seam
-    toward even spacing; with a guide, Relax Interior smooths each material's vertices.
+    toward even spacing.
     """
     boundary = len(ring)
-    outside_fan = retained if retained is not None else outside(data,ring,members,rings)
+    outside_fan = (retained if retained is not None else
+                   source_repair.outside(data,ring,members,deadline,rings))
     scoring = surface.FitSurface.capture(data,members)
+    request = (fill_score.Request.coarseness(spacing,scoring.source.unit) if target is None else
+               fill_score.Request.density(target))
+    bounds = () if interval is None else candidate_audit.terms(lower=interval.lower,upper=interval.upper)
     def cost(patch: Patch, labels: tuple[int,...],stage: str, inputs: tuple[candidate_audit.Candidate | None,...]
-             ) -> tuple[Patch,fill_score.Rank]:
+             ) -> Assessed:
         check_deadline(deadline,'ranking material fills')
-        flow=evaluate(patch,outside_fan)
-        rank=scoring.rank(patch,target,flow.cost(),deadline)
-        return rated(patch,labels,stage,inputs,rank,flow.terms()),rank
-    def rated(patch: Patch,labels: tuple[int,...],stage: str,inputs: tuple[candidate_audit.Candidate | None,...],
-              rank: fill_score.Rank, flow: candidate_audit.Terms=()) -> Patch:
-        score=rank.score()
-        terms=score.terms if interval is None else (*score.terms,('lower',interval[0]),('upper',interval[1]))
-        return patch.assessed(candidate_audit.assess(stage,boundary,patch.points,patch.faces,score.parameters,
-                                                      terms+flow,score.key,inputs,labels))
-    def improve(result: Patch, materials: tuple[int,...], best_value: fill_score.Rank
-                ) -> tuple[Patch,fill_score.Rank]:
-        polygons = result.faces
-        seam = material_seam_vertices(result,materials)
-        if guide is not None:
-            groups: dict[int,set[int]] = defaultdict(set)
-            for poly,slot in zip(polygons,materials,strict=True):
-                check_deadline(deadline,'preparing material surface relaxation')
-                groups[slot].update(i for i in poly if i>=boundary and i not in seam)
-            relax_base = result
-            for corners_only in (True,False):
-                try:
-                    relaxed = physical_relax.smooth(relax_base,masks,deadline,seam,
-                                                    source_surface=guide,corners_only=corners_only)
-                except geometry.CircleRetry:
-                    continue
-                for slot in sorted(groups):
-                    pts = tuple(relaxed.points[i] if i in groups[slot] else p
-                                for i,p in enumerate(result.points))
-                    trial_patch = Patch(boundary,pts,polygons)
-                    trial_patch,value = cost(trial_patch,materials,"material smoothing",(result.evidence,))
-                    if value<best_value and valid_patch(trial_patch,check_contacts=True):
-                        best_value,result = value,trial_patch
-        return result,best_value
-    def key(rank: fill_score.Rank, layout: Patch) -> tuple[float,bool,float]:
+        rating=fill_rating.rated(scoring.source,patch,outside_fan,request,deadline,labels=labels,
+            # Joining orders folds itself, after trying to repair them (`JoinOrder`).
+            surface=fill_rating.SurfaceCheck(surface.surface_gap(patch,scoring.source,deadline),False))
+        return Assessed(rating.assessed(patch,stage,inputs,labels,bounds),rating.rank)
+    def folds(layout: Patch) -> bool:
+        return not unfolded(layout,scoring.source,deadline,len(layout.points))
+    def unfold(layout: Patch, labels: tuple[int,...]) -> Patch | None:
+        """The join with its sharp folds cleared, so that it competes without them. The repair
+        knows no materials, so the vertices on material borders go back onto their curves
+        afterwards. None when the repair fails."""
+        try:
+            repaired=unfolded_cells(list(map(Vector,layout.points)),list(layout.faces),boundary,masks,
+                                    scoring.source,deadline)
+        except (geometry.CalculationLimit,geometry.CircleRetry):
+            return None
+        if repaired is None:
+            return None
+        trial=replace(layout,points=slide_on_seams(layout,labels,repaired))
+        return trial if valid_patch(trial,check_contacts=True) and not folds(trial) else None
+    def key(rank: fill_score.Rank, layout: Patch, folded: bool) -> JoinOrder:
         ratio = len(layout.faces)/len(members)
-        excess=0. if fill_refinement.first_only.get() else rank.excess
-        return excess,interval is not None and not interval[0]<=ratio<interval[1],rank.cost
+        # Finishing refuses a fold its repair cannot clear, so one that folds where the source
+        # is smooth ranks after every one that does not. A fold inside the interval would
+        # otherwise end the retry that looks for an unfolded fill there.
+        # Resolve placement ties at mesh precision before deciding whether the seam can slide.
+        return JoinOrder(folded,rank.fit.excess,interval is not None and not interval.lower<=ratio<interval.upper,
+                         float(np.float32(rank.cost)))
+    def level(rank: fill_score.Rank, order: JoinOrder) -> fill_score.LevelCost:
+        return replace(rank.level(),fit=fill_score.Fit(order.excess,order.folded))
     validation_start = monotonic()
     def valid_patch(patch: Patch, *, check_contacts: bool) -> bool:
         corners = np.asarray([patch.points[v] for f in patch.faces for v in f],dtype=np.float32)
@@ -507,47 +922,36 @@ def admitted_layout(data: MeshData, ring: tuple[int,...], members: frozenset[int
                 and (not check_contacts or triangles_clear(patch,deadline)
                      and source_repair.layout_clear(data,ring,set(members),patch,deadline)))
     partners: dict[int,tuple[tuple[int,...],...]] = {}
-    ordered: list[tuple[int,Layout]] = []
-    for i,layout in enumerate(layouts):
-        if (len(layout[1])!=len(layout[2]) or boundary>len(layout[0]) or not layout[1]
-                or any(v>=len(layout[0]) for f in layout[1] for v in f)):
-            raise ValueError('Invalid material layout')
-        matching = generated_maps(boundary,coordinates([Vector(p) for p in layout[0]]),layout[1],masks,
-                                  MIRROR_DISTANCE,lambda:check_deadline(deadline,'pairing material faces'))
-        if matching is not None:
-            partners[i] = matching
-            ordered.append((i,layout))
-    if not ordered and masks:
-        raise ReflectionMismatch('No ranked material layout matches the mirror.')
+    ranked: list[OfferedLayout] = []
     def count_error(count: int) -> float:
         return 0. if target is None else abs(log(count/target))
-    ranked: list[tuple[float,float,int,Layout]] = []
-    for i,layout in ordered:
-        error = count_error(len(layout[1]))
-        seam_cost = 0.
-        if seam_width is not None and target is not None:
-            traced = material_crossings.arcs(layout[0],layout[1],layout[2],boundary,deadline)
-            if traced is not None:
-                closed = [path for key,path in traced[0].items() if key[2]==maxsize]
-                if closed:
-                    def stray(path: list[int]) -> float:
-                        perimeter = sum(Vector(layout[0][a]).__sub__(Vector(layout[0][b])).length
-                                        for a,b in pairwise(path))
-                        return abs(log((len(path)-1)*seam_width/max(perimeter,1e-12)))
-                    seam_error = sum(map(stray,closed))/len(closed)
-                    incidence = [0]*len(layout[0])
-                    for face in layout[1]:
-                        for v in face:
-                            incidence[v] += 1
-                    turns = sum(abs(n-4) for n in incidence[boundary:])
-                    seam_cost = seam_error+turns/len(layout[1])
-        ranked.append((error,seam_cost,i,layout))
-    ranked.sort(key=lambda row:row[0])
-    best: tuple[fill_score.Rank,int,Patch,tuple[int,...]] | None = None
+    for i,layout in enumerate(layouts):
+        if (len(layout.faces)!=len(layout.labels) or boundary>len(layout.points) or not layout.faces
+                or any(v>=len(layout.points) for f in layout.faces for v in f)):
+            raise ValueError('Invalid material layout')
+        matching: tuple[tuple[int,...],...] | None
+        if mirrors is not None:
+            # The captured rim pairing of a band decides, not its coordinates.
+            try:
+                matching = layout_maps(mirrors,Patch(boundary,layout.points,layout.faces),deadline)
+            except geometry.CircleRetry:
+                matching = None
+        else:
+            matching = generated_maps(boundary,coordinates([Vector(p) for p in layout.points]),layout.faces,masks,
+                                      MIRROR_DISTANCE,lambda:check_deadline(deadline,'pairing material faces'))
+        if matching is not None:
+            partners[i] = matching
+            ranked.append(OfferedLayout(count_error(len(layout.faces)),i,layout))
+    if not ranked and masks:
+        raise ReflectionMismatch('No ranked material layout matches the mirror.')
+    ranked.sort(key=lambda offer:offer.count_error)
+    best: JoinedLayout | None = None
+    best_order: JoinOrder | None = None
     longest_trial = 0.
     ranking_limited = False
     crossed_join = False
-    for position,(_,seam_cost,i,layout) in enumerate(ranked):
+    for position,offer in enumerate(ranked):
+        i,layout = offer.index,offer.layout
         started = monotonic()
         # Leave time for another validation and the final mirror check.
         if best is not None and deadline is not None and deadline-started<3*longest_trial:
@@ -556,28 +960,25 @@ def admitted_layout(data: MeshData, ring: tuple[int,...], members: frozenset[int
         try:
             # A failed join can take many rechecks of the entire mesh. Leave
             # other layouts and density refinement a share of the budget.
-            stop = fraction(deadline,.5/(len(ranked)-position)) if target is not None else deadline
+            stop = fill_refinement.fraction(deadline,.5/(len(ranked)-position)) if target is not None else deadline
             joined = source_repair.join_material(data,ring,set(members),
-                Patch(boundary,layout[0],layout[1]),layout[2],masks,partners[i],stop)
+                Patch(boundary,layout.points,layout.faces),layout.labels,masks,partners[i],stop)
             if joined is None:
                 crossed_join = True
             elif valid_patch(joined,check_contacts=False):
-                joined,rank = cost(joined,layout[2],"material join",parents[i] if parents else ())
-                if guide is not None:
-                    try:
-                        joined,rank = improve(joined,layout[2],rank)
-                    except geometry.CalculationLimit:
-                        ranking_limited = True
-                if seam_cost:
-                    rank=rank.adjusted(seam_cost)
-                    joined=rated(joined,layout[2],"seam spacing",(joined.evidence,),rank)
-                order=key(rank,joined)
+                assessed = cost(joined,layout.labels,"material join",parents[i] if parents else ())
+                joined,rank = assessed.patch,assessed.rank
+                folded=folds(joined)
+                if folded and (repaired:=unfold(joined,layout.labels)) is not None:
+                    assessed=cost(repaired,layout.labels,"fold repaired",(joined.evidence,))
+                    joined,rank,folded = assessed.patch,assessed.rank,False
+                order=key(rank,joined,folded)
                 score=rank.score()
                 joined=joined.assessed(candidate_audit.assess("material comparison",boundary,joined.points,
-                    joined.faces,score.parameters,score.terms,(order[0],float(order[1]),order[2]),
-                    (joined.evidence,),layout[2]))
-                if best is None or order<key(best[0],best[2]):
-                    best = rank,i,joined,layout[2]
+                    joined.faces,score.parameters,score.terms,order.key(),
+                    (joined.evidence,),layout.labels))
+                if best_order is None or order<best_order:
+                    best,best_order = JoinedLayout(rank,i,joined,layout.labels),order
                     if fill_refinement.first_only.get() and target is None:
                         break
         except geometry.CalculationLimit:
@@ -591,18 +992,18 @@ def admitted_layout(data: MeshData, ring: tuple[int,...], members: frozenset[int
         except geometry.CircleRetry:
             pass  # One alternative that cannot be scored leaves the others competing.
         longest_trial = max(longest_trial,monotonic()-started)
-    if best is None:
+    if best is None or best_order is None:
         # A fill that follows intersecting source faces inherits the intersections.
         source_repair.report_crossings(data,members,'',deadline)
         raise geometry.CircleRetry(
             'No joined material fill passed the geometry checks. An attempted fill crossed itself '
             + 'or intersected faces outside the patch.' if crossed_join else
             'The tested fills could not be joined along the material boundaries.')
-    best_cost,index,base,materials = best
+    best_cost,index,base,materials = best.rank,best.index,best.patch,best.labels
     if ranking_limited:
-        return index,base,True,best_cost
+        return Admitted(index,base,True,best_order,level(best_cost,best_order))
     if index in fitted or target is not None:
-        return index,base,False,best_cost
+        return Admitted(index,base,False,best_order,level(best_cost,best_order))
     if deadline is not None:
         now = monotonic()
         deadline -= min(2*(now-validation_start),max(0.,deadline-now)*.5)
@@ -623,7 +1024,7 @@ def admitted_layout(data: MeshData, ring: tuple[int,...], members: frozenset[int
                 seam[a].append(b)
                 seam[b].append(a)
     except geometry.CalculationLimit:
-        return index,base,True,best_cost
+        return Admitted(index,base,True,best_order,level(best_cost,best_order))
     def span(a: int,b: int) -> float:
         return (Vector(points[a])-Vector(points[b])).length
     def turn(coords: Sequence[Point],face: tuple[int,...],k: int) -> Vector:
@@ -635,7 +1036,7 @@ def admitted_layout(data: MeshData, ring: tuple[int,...], members: frozenset[int
     best_value = best_cost
     result = base
     try:
-        arcs: list[tuple[float,Point,int,list[int]]] = []
+        arcs: list[SeamArc] = []
         for v,neighbors in sorted(seam.items()):
             check_deadline(deadline,'comparing material seam spacing')
             if (v<boundary or len(neighbors)!=2 or len(incident[v])!=4
@@ -643,18 +1044,19 @@ def admitted_layout(data: MeshData, ring: tuple[int,...], members: frozenset[int
                 continue
             ends = sorted(neighbors,key=lambda k:(points[k],k))
             left,right = (span(v,k) for k in ends)
-            arcs.append((-abs(left-right)/max(left+right,1e-15),points[v],v,ends))
+            arcs.append(SeamArc(-abs(left-right)/max(left+right,1e-15),points[v],v,ends))
         arcs.sort()
         # Seam moves in both orders of imbalance, keeping two partial placements,
         # with at most 48 trials per order.
         for backward in (False,True) if arcs else ():
-            beam: list[tuple[fill_score.Rank,list[Point],Patch]] = [(best_cost,list(points),base)]
+            beam = [Placement(best_cost,list(points),base)]
             attempts = 0
             for step in range(len(arcs)):
                 check_deadline(deadline,'comparing material seam spacing')
-                _,_,v,ends = arcs[-1-step if backward else step]
+                arc = arcs[-1-step if backward else step]
+                v,ends = arc.vertex,arc.ends
                 choices = list(beam)
-                for _,current,parent in beam:
+                for current,parent in ((placement.points,placement.patch) for placement in beam):
                     for toward in ends:
                         if attempts>=48:
                             break
@@ -688,51 +1090,93 @@ def admitted_layout(data: MeshData, ring: tuple[int,...], members: frozenset[int
                             attempts += 1
                             if not all(corners_kept(polygons[f],trial) for i in orbit for f in incident[i]):
                                 continue
-                            trial_patch,value=cost(Patch(boundary,tuple(trial),polygons),materials,
-                                                   "seam movement",(parent.evidence,))
-                            if sum(rank<=value for rank,_,_ in choices)>=2:
+                            moved=cost(Patch(boundary,tuple(trial),polygons),materials,
+                                       "seam movement",(parent.evidence,))
+                            trial_patch,value = moved.patch,moved.rank
+                            if sum(choice.rank<=value for choice in choices)>=2:
                                 continue
                             if not valid_patch(trial_patch,check_contacts=True):
                                 continue
                             if value<best_value:
                                 best_value,result = value,trial_patch
-                            choices.append((value,trial,trial_patch))
-                choices.sort(key=lambda choice:choice[0])
+                            choices.append(Placement(value,trial,trial_patch))
+                choices.sort(key=lambda choice:choice.rank)
                 beam = choices[:2]
                 if attempts>=48:
                     break
 
     except geometry.CalculationLimit:
-        return index,result,True,best_value
-    return index,result,False,best_value
+        ranking_limited = True
+    order = replace(best_order,total=float(np.float32(best_value.cost)))
+    return Admitted(index,result,ranking_limited,order,level(best_value,order))
 
+
+
+# Every inset built kept different vertex counts on a nested region's borders.
+UNEVEN_INSET = ('No inset fit with the same number of vertices on every material border. '
+                + 'Try Adaptive Fill, which can change the count between borders.')
+
+
+def uneven_inset(layout: Layout, rim: int, most: int, deadline: float | None) -> bool:
+    """Whether an inset has more than `most` nested regions with unequal border counts. Such a
+    layout is never ranked, so the audit records why it was dropped."""
+    found = material_flow.mismatches(layout,rim,deadline)
+    if found>most:
+        candidate_audit.refusal('uneven inset',{},faces=len(layout.faces),mismatches=found,unavoidable=most)
+    return found>most
+
+
+@dataclass(frozen=True, slots=True)
+class BandWinner:
+    """The best band layout so far, as admitted and as a fill with its materials."""
+    admitted: Admitted
+    fill: SlottedLayout
 
 
 def fit_band_materials(data: MeshData, rings: Sequence[Sequence[int]], faces: Sequence[int],
-                       slots: Sequence[int], fit: Fit, mode: str, loops: int | None, density: float,
-                       allow_tris: bool, adaptive_density: bool, masks: tuple[int,...],
-                       axes: tuple[int,...], maps: Maps, deadline: float | None
-                       ) -> tuple[Patch,tuple[int,...],bool]:
+                       slots: Sequence[int], fit: Fit, mode: str, loops: Loops, density: FaceTarget,
+                       spacing: int, count_rows: bool, allow_tris: bool, adaptive_density: bool, inset: bool,
+                       masks: tuple[int,...], axes: tuple[int,...], mirrors: RimMaps, maps: Maps,
+                       deadline: float | None) -> MaterialBandFill:
     """Join a mixed-material band's refilled domains (native `fit_band_materials`).
 
-    The nominal rows and the one- and two-row bands are prepared in turn. A loop count
-    uses only the nominal rows; Adaptive Density keeps them when they yield a candidate.
-    The row count shapes only domains bounded by exactly two loops: without one, the
-    other counts would rebuild the nominal layout. The best-ranked joined layout wins.
+    `count_rows` fills each Adaptive domain with surface rows aimed at its share of the
+    `density` count rather than at the Surface Fit Target. Otherwise `spacing` is the coarseness
+    every domain is filled at. `inset` is set when the user chose an inset, which must keep one
+    vertex count across nested material borders; the sector fitter uses inset grids for other
+    interiors, which need not.
+
+    The nominal rows compete with the one- and two-row bands, prepared in turn. A loop count
+    uses only the nominal rows, and so does a band where no domain can follow the other
+    counts. The best-ranked joined layout wins.
     """
-    if (len(rings)<2 or any(len(r)<3 for r in rings) or len(faces)!=len(slots) or not faces
-            or any(a>=b for a,b in pairwise(faces)) or not isfinite(density) or density<=0):
+    if (not rings or any(len(r)<3 for r in rings) or len(faces)!=len(slots) or not faces
+            or any(a>=b for a,b in pairwise(faces)) or not isfinite(density.factor) or density.factor<=0):
         raise ValueError('Invalid material band input')
     rim = tuple(v for r in rings for v in r)
     selected = frozenset(faces)
-    options = Options(mode=mode,loops=loops,goal='ORIGINAL',density=None,trial_factor=density,
-                      allow_tris=allow_tris,axes=axes,relax=False,spacing=1,automatic=False,
-                      inset=adaptive_density,joint_relax=False)
-    target = density*len(selected)
+    wanted = surface.target_count(density,data,selected)
+    count_rows = count_rows and density.reference is Reference.SOURCE
+    if count_rows:
+        # Domains aimed at a count each take their share of the whole one.
+        density = FaceTarget(wanted/len(selected),Reference.SOURCE)
+    options = Options(mode=mode,loops=loops,
+                      density=density_policy.DensityRequest(density.factor,Scan.EXACT) if count_rows else None,
+                      trial_factor=density.factor,reference=density.reference,
+                      allow_tris=allow_tris,axes=axes,coarseness=spacing,
+                      inset=adaptive_density)
+    target = wanted/spacing
+    # Only Density asks for a face count. Otherwise it only sizes the seams.
+    requested = target if count_rows else None
     rows = [integer_list(data.corners(f)) for f in faces]
-    banded = any(len(found)==2 for _,found in domain_loops(rows,slots,deadline))
-    counts: tuple[int | None,...] = (None,) if loops is not None or not banded else (None,1,2)
-    winner: tuple[fill_score.Rank,Patch,tuple[int,...]] | None = None
+    counts: list[int | None] = [None]
+    if loops is AUTOMATIC:
+        bands = [found for found in domain_loops(rows,slots,deadline) if len(found.loops)==2]
+        # A mirror can still refuse the rows found here.
+        counts += [count for count in (1,2) if any(
+            contour_band(data,band.loops,[faces[i] for i in band.members],count,mode=='CONCENTRIC',deadline)
+            is not None for band in bands)]
+    winner: BandWinner | None = None
     region_failure: geometry.CircleRetry | None = None
     admission_failure: geometry.CircleRetry | None = None
     missing_rim: DomainRefusal | None = None
@@ -749,26 +1193,62 @@ def fit_band_materials(data: MeshData, rings: Sequence[Sequence[int]], faces: Se
         limited |= parts.limited
         candidates: list[Layout] = []
         inputs: list[tuple[candidate_audit.Candidate,...]]=[]
-        for layout,choice in zip(parts.layouts,parts.choices,strict=True):
-            if choice and layout not in candidates:
-                candidates.append(layout)
-                inputs.append(parts.parents(choice))
+        for offered in parts.generated():
+            if offered.layout not in candidates:
+                candidates.append(offered.layout)
+                inputs.append(offered.parents)
+        original = parts.layouts[0]
+        most: int | None = None
+        try:
+            planned = (material_flow.plans(original,len(rim),target_width(original,target),False,deadline)
+                       if inset or count is None else [])
+            # An inset carries every ring's vertices across the material borders it crosses.
+            if inset and planned:
+                most = material_flow.unavoidable(planned)
+        except geometry.CalculationLimit:
+            limited = True
+            planned = []
+            if inset:
+                candidates,inputs = [],[]  # Their borders could not be compared.
+        if count is None:
+            for plan in planned:
+                try:
+                    joined = resampled_domains(data,fit,len(rim),original,options,masks,plan,deadline)
+                except geometry.CalculationLimit:
+                    limited = True
+                    continue
+                limited |= joined.limited
+                for offered in joined.inputs:
+                    if offered.layout not in candidates:
+                        candidates.append(offered.layout)
+                        inputs.append(offered.parents)
+        if most is not None:
+            try:
+                kept = [i for i,layout in enumerate(candidates) if not uneven_inset(layout,len(rim),most,deadline)]
+            except geometry.CalculationLimit:
+                limited = True
+                kept = []  # Their borders could not be compared.
+            uneven = len(kept)<len(candidates)
+            candidates,inputs = [candidates[i] for i in kept],[inputs[i] for i in kept]
+            if uneven and not candidates and count is None and not limited:
+                admission_failure = admission_failure or geometry.CircleRetry(UNEVEN_INSET)
         if candidates:
             try:
-                index,patch,stopped,rank = admitted_layout(data,rim,selected,candidates,deadline,masks,
-                    target,None,list(range(len(candidates))),None,rings=rings,parents=tuple(inputs))
+                admitted = admitted_layout(data,rim,selected,candidates,deadline,masks,
+                    requested,list(range(len(candidates))),rings=rings,parents=tuple(inputs),mirrors=mirrors,spacing=spacing)
             except geometry.CalculationLimit:
                 limited = True
             except geometry.CircleRetry as error:
                 admission_failure = admission_failure or error
             else:
-                limited |= stopped
-                if winner is None or rank<winner[0]:
-                    winner = rank,patch,candidates[index][2]
-        if winner is not None and (adaptive_density or fill_refinement.finished()):
+                limited |= admitted.limited
+                if winner is None or admitted.order<winner.admitted.order:
+                    winner = BandWinner(admitted,SlottedLayout(admitted.patch,candidates[admitted.index].labels))
+        # Finishing refuses a fold its repair cannot clear, so a folded band keeps the others going.
+        if winner is not None and not winner.admitted.order.folded and fill_refinement.finished():
             break
     if winner is not None:
-        return winner[1],winner[2],limited
+        return MaterialBandFill(winner.fill,limited,winner.admitted.cost)
     if admission_failure is not None and not limited:
         raise admission_failure
     if missing_rim is not None:
@@ -796,13 +1276,12 @@ class MaterialDisk:
 
     def prepare(self, slots: Sequence[int], masks: tuple[int,...], maps: Maps,
                 selected: set[int] | None, options: Options, deadline: float | None, *,
-                regular_islands: bool = False, band_rows: int | None = None,
                 source_only: bool = False) -> Prepared:
         return prepare_materials(self.data,self.ring,self.faces,self.fit,slots,masks,maps,
-                                 selected,options,deadline,regular_islands,band_rows,source_only)
+                                 selected,options,deadline,False,None,source_only)
 
     def whole(self, masks: tuple[int,...], selected: set[int] | None, options: Options,
-              deadline: float | None) -> tuple[Patch,int | None,bool]:
+              deadline: float | None) -> DiskFit:
         """The whole disk fitted as one domain (native `material_fit` on the ring)."""
         return self.fit.domain(self.data,self.ring,set(self.faces),masks,selected,options,deadline)
 
@@ -817,7 +1296,7 @@ class MaterialDisk:
         allow_tris = allow_tris or mode=='CONCENTRIC'
         density = options.density
         publish_fill = mode=='ADAPTIVE' and density is None
-        target = None if density is None else density[0]*len(self.faces)
+        target = None if density is None else density.factor*len(self.faces)
         members = set(self.faces)
         source = (self.prepare(slots,masks,maps,selected,options,deadline,source_only=True)
                   if density is not None else None)
@@ -827,95 +1306,92 @@ class MaterialDisk:
         limited = prepared.limited
         odd_border = prepared.odd
         built = prepared.built
-        levels = prepared.levels
         original = prepared.layouts[0]
-        layouts: list[Layout] = []
-        # The pieces each layout replaced, or `WHOLE`.
-        provenance: list[list[int]] = []
-        for layout,choice in zip(prepared.layouts,prepared.choices,strict=True):
-            if choice or not layouts:
-                layouts.append(layout)
-                provenance.append(choice)
+        # The unchanged source, then each assembled fill.
+        layouts = [JoinedInput(original),*prepared.generated()]
         def permitted(layout: Layout) -> bool:
-            return (all(len(f)==4 or allow_tris and len(f)==3 for f in layout[1])
-                    and preserves_seam(Patch(rim,layout[0],layout[1]),options.axes))
+            return (all(len(f)==4 or allow_tris and len(f)==3 for f in layout.faces)
+                    and preserves_seam(Patch(rim,layout.points,layout.faces),options.axes))
         fitted: list[int] = []
-        parents=[prepared.parents(choice) for choice in provenance]
-        jobs: list[Callable[[],Produced]] = []
+        jobs: list[Callable[[],Joined]] = []
+        # When the jobs must stop, which comes sooner once there is a fill to finish.
+        until = deadline
         # Crossing rows, admitted strips and the whole-disk challenger are independent
         # candidates offered in this order.
         alternate=options
         if (target is not None and options.interval is None and mode=='ADAPTIVE' and not independent_parity
-                and any(len(g[1])>target*fill_score.DENSITY_BAND for g in layouts[1:])):
+                and any(len(g.layout.faces)>target*fill_score.DENSITY_BAND for g in layouts[1:])):
             ratio=target/len(self.faces)
-            alternate=replace(options,interval=(ratio/fill_score.DENSITY_BAND,ratio*fill_score.DENSITY_BAND))
+            alternate=replace(options,interval=density_policy.DensityBounds(
+                ratio/fill_score.DENSITY_BAND,ratio*fill_score.DENSITY_BAND))
         if independent_parity and allow_tris or alternate is not options:
-            def refill() -> Produced:
-                parts = self.prepare(slots,masks,maps,selected,alternate,deadline)
-                return parts.generated(),parts.limited,None
+            def refill() -> Joined:
+                parts = self.prepare(slots,masks,maps,selected,alternate,until)
+                return Joined(parts.generated(),parts.limited)
             jobs.append(refill)
         for fixed_grid in (False,True) if prepared.odd is not None else ():
             if fixed_grid and density is None:
                 continue
-            def even(fixed_grid: bool = fixed_grid) -> Produced:
-                return even_material_domains(self,original,masks,options,fixed_grid,deadline),False,None
+            def even(fixed_grid: bool = fixed_grid) -> Joined:
+                return even_material_domains(self,original,masks,options,fixed_grid,until)
             if fixed_grid and independent_parity:
                 jobs.insert(0,even)
             else:
                 jobs.append(even)
-        for share in (1.,1.2,.85) if options.goal=='ORIGINAL' and mode!='CONCENTRIC' else ():
-            def resampled(share: float = share) -> Produced:
-                return resampled_domains(self,original,options,share,deadline),False,None
+        width = target_width(original,surface.target_count(options.target,self.data,self.faces))
+        # Spaced by length, a curve's count need not match an inset's rings.
+        planned = material_flow.plans(original,rim,width,not require_all,deadline)
+        for plan in planned:
+            def resampled(plan: material_flow.Plan = plan) -> Joined:
+                return resampled_domains(self.data,self.fit,rim,original,options,masks,plan,until)
             jobs.append(resampled)
         if publish_fill and rim>=4 and rim%2==0:
-            border = [Vector(p) for p in original[0][:rim]]
-            corner,width,bends = grid_corners(border)
+            border = [Vector(p) for p in original.points[:rim]]
+            rim_corners = grid_corners(border,masks)
+            corner,width,bends = rim_corners.start,rim_corners.width,rim_corners.bends
             reach = max((p-self.center).length for p in border)
             if (width*(rim//2-width)<=65536 and bends[corner]>1.9
                     and bends[(corner+width)%(rim//2)]>1.9
                     and all(abs((Vector(p)-self.center).dot(self.normal))<=reach*4e-6
-                            for p in original[0])):
+                            for p in original.points)):
                 def flat_cap(corner: int = corner, width: int = width
-                             ) -> Produced:
+                             ) -> Joined:
                     points = list(border)
                     cells: list[tuple[int,...]] = []
                     _ = cap([(corner+i)%rim for i in range(rim)],points,cells,width,
-                            check=lambda _:check_deadline(deadline,'fitting a flat material cap'))
+                            check=lambda _:check_deadline(until,'fitting a flat material cap'))
                     trial = Patch(rim,tuple((p.x,p.y,p.z) for p in points),tuple(cells))
-                    fitted_cap = material_crossings.candidate(original,trial,deadline)
-                    return ([] if fitted_cap is None else [(fitted_cap,())]),False,None
+                    fitted_cap = material_crossings.candidate(original,trial,until)
+                    return Joined([] if fitted_cap is None else [JoinedInput(fitted_cap)],False)
                 jobs.append(flat_cap)
         if target is not None and target<=6*rim:
-            def strips() -> Produced:
-                found,stopped = material_strips.candidates(original,rim,masks,target,deadline,
+            def strips() -> Joined:
+                found = material_strips.candidates(original,rim,masks,target,until,
                     join_boundary=lambda layout,labels,mirrors,until: source_repair.join_material(
                         self.data,self.ring,members,layout,labels,masks,mirrors,until))
-                return [(g,()) for g in sorted(found)],stopped,None
+                return Joined([JoinedInput(g) for g in sorted(found.layouts)],found.limited)
             jobs.append(strips)
-        reference = (replace(options,trial_factor=1.,density=(1.,0))
-                     if prepared.missing_rim is not None and density is not None
-                     and options.trial_factor!=1. else None)
-        for challenger_options in (options,*(() if reference is None else (reference,))):
-            if require_all:
-                break
-            def challenger(challenger_options: Options = challenger_options
-                           ) -> Produced:
-                patch,level,cut = self.whole(masks,selected,challenger_options,deadline)
-                layout = material_crossings.candidate(original,patch,deadline)
+        if not require_all:
+            def challenger() -> Joined:
+                whole = self.whole(masks,selected,options,until)
+                patch = whole.layout
+                layout = material_crossings.candidate(original,patch,until)
                 links=() if patch.evidence is None else (patch.evidence,)
-                return ([] if layout is None else [(layout,links)]),cut,(level,)
-            jobs.append(challenger)
-        original = layouts[0]
-        # Relax Interior smooths the joined fill against the faces it replaces.
-        guide = (original[0],original[1]) if options.joint_relax else None
-        retained = outside(self.data,self.ring,self.faces)
-        def rank() -> tuple[Patch,tuple[int,...],bool,int]:
-            if len(layouts)==1 and not fitted and layouts[0]==original and not built:
+                levels = () if whole.level is None else (whole.level,)
+                return Joined([] if layout is None else [JoinedInput(layout,links,levels)],whole.limited)
+            # The Rust helper fits it beside the others. This fallback runs one job at a time, so a
+            # Density request compares the whole-disk fill before its window can close.
+            jobs.insert(0 if density is not None else len(jobs),challenger)
+        retained = source_repair.outside(self.data,self.ring,self.faces,deadline)
+        # An inset carries every ring's vertices across the material borders it crosses.
+        most = material_flow.unavoidable(planned) if require_all and planned else None
+        def rank() -> RankedJoin:
+            if len(layouts)==1 and not fitted and not built:
                 if not allow_tris and odd_border is not None:
                     raise odd_material_border(odd_border)
                 if prepared.missing_rim is not None:
                     raise missing_rim_refusal(prepared.missing_rim)
-                if prepared.limited:
+                if limited:
                     raise geometry.CalculationLimit('filling the material regions')
                 if prepared.region_failure is not None:
                     raise prepared.region_failure
@@ -925,13 +1401,19 @@ class MaterialDisk:
             sources: list[int] = []
             fitting: list[int] = []
             # An odd-domain seed still has to grow or shed rows before the walk.
-            direction = None if independent_parity else options.walk or density
-            for i,layout in enumerate(layouts):
+            direction = (None if independent_parity else options.walk if options.walk is not None
+                         else None if density is None or density.scan is Scan.EXACT
+                         else density_policy.WalkOrigin(density.factor,density.scan))
+            uneven = False
+            for i,offered in enumerate(layouts):
+                layout = offered.layout
                 if i==0 and 0 not in fitted:
                     continue
-                if permitted(layout) and (direction is None or direction[1]==0
-                                          or density_policy.distance(len(layout[1])/len(self.faces),
-                                                                     direction[0],direction[1]) is not None):
+                if most is not None and uneven_inset(layout,rim,most,deadline):
+                    uneven = True
+                    continue
+                if permitted(layout) and (direction is None or density_policy.distance(
+                        len(layout.faces)/len(self.faces),direction.station,direction.direction) is not None):
                     if i in fitted:
                         fitting.append(len(valid))
                     valid.append(layout)
@@ -939,99 +1421,119 @@ class MaterialDisk:
             if not valid:
                 if not allow_tris and odd_border is not None:
                     raise odd_material_border(odd_border)
-                if prepared.limited:
+                if limited:
                     raise geometry.CalculationLimit('filling the material regions')
                 if prepared.region_failure is not None:
                     raise prepared.region_failure
-                if (density is None or density[1]==0) and prepared.missing_rim is not None:
+                if uneven:
+                    raise geometry.CircleRetry(UNEVEN_INSET)
+                if (density is None or density.scan is Scan.EXACT) and prepared.missing_rim is not None:
                     raise missing_rim_refusal(prepared.missing_rim)
                 raise geometry.CircleRetry(
                     'No tested material-preserving fill had the permitted face types and a face count '
-                    + 'in the requested density direction.' if density is not None and density[1]!=0 else
+                    + 'in the requested density direction.' if density is not None and density.scan is not Scan.EXACT else
                     'No fill preserved the material curves with the permitted face types.')
             try:
-                i,patch,stopped,_ = admitted_layout(self.data,self.ring,self.faces,valid,deadline,masks,
-                    target,guide,fitting,None if density is None else target_width(
-                        original,options.trial_factor*len(self.faces)),interval=options.interval,retained=retained,
-                    parents=tuple(parents[j] for j in sources))
+                admitted = admitted_layout(self.data,self.ring,self.faces,valid,deadline,masks,
+                    target,fitting,interval=options.interval,retained=retained,
+                    parents=tuple(layouts[j].parents for j in sources))
             except ReflectionMismatch:
-                if not invariant(Patch(rim,original[0],original[1]),masks,MIRROR_DISTANCE,deadline):
-                    raise source_symmetry_refusal() from None
                 raise geometry.CircleRetry(
                     'No fill found so far both preserves the material boundaries and matches the mirror. '
                     + 'Enable Ignore Symmetry to fill the selected side independently.') from None
             except geometry.CalculationLimit:
                 raise
             except geometry.CircleRetry:
-                if prepared.limited:
+                if limited:
                     raise geometry.CalculationLimit('filling the material regions') from None
                 raise
-            winner = sources[i]
-            return patch,layouts[winner][2],stopped,winner
-        if require_all and built and fill_refinement.first_only.get() and any(provenance):
+            winner = sources[admitted.index]
+            return RankedJoin(SlottedLayout(admitted.patch,layouts[winner].layout.labels),admitted.order,
+                              admitted.limited,winner)
+        if require_all and built and fill_refinement.first_only.get() and len(layouts)>1:
             try:
-                patch,labels,stopped,chosen = rank()
+                first = rank()
             except geometry.CircleRetry:
                 pass
             else:
-                used = tuple(level for part in provenance[chosen] if (level:=levels[part]) is not None)
-                return patch,labels,limited or stopped,used
+                return Chosen(first.fill,limited or first.limited,layouts[first.source].levels)
         # Stop optional comparisons only after the joined layout has passed
         # the same checks as a winner of the full contest.
-        whole_level: int | None = None
         remaining = deque(jobs)
         refusal: geometry.CircleRetry | None = None
-        ready = any(provenance) and alternate is options
-        pending = {i for i,choice in enumerate(provenance) if choice}
+        ready = len(layouts)>1 and alternate is options
+        pending = set(range(1,len(layouts)))
+        # Finishing refuses a fold its repair cannot clear, so a folded join keeps the
+        # remaining jobs going until `unfolded_end`.
+        kept: RankedJoin | None = None
+        unfolded_end: float | None = None
+        # The first join that passed, for when time runs out before the full comparison.
+        first_join: RankedJoin | None = None
         while True:
             while remaining:
-                if ready and (fill_refinement.first_only.get() or density is not None and fill_refinement.finished()):
+                if unfolded_end is not None and monotonic()>=unfolded_end:
                     break
+                if ready and (fill_refinement.first_only.get() or density is not None
+                              and len(remaining)<len(jobs) and fill_refinement.finished()):
+                    break
+                if ready and first_join is None and until is deadline and deadline is not None:
+                    try:
+                        first_join = rank()
+                    except (geometry.CircleRetry,geometry.CalculationLimit):
+                        pass
+                    until = fill_refinement.fraction(deadline,fill_refinement.SEARCH_SHARE)
                 job = remaining.popleft()
                 try:
-                    candidates,cut,level = job()
+                    produced = job()
                 except geometry.CalculationLimit:
                     limited = True
                     continue
                 except geometry.CircleRetry:
                     continue
-                limited |= cut
-                if level is not None:
-                    whole_level = level[0]
-                for candidate,links in candidates:
-                    index=offer(layouts,fitted,candidate)
-                    if index==len(parents):
-                        parents.append(links)
-                    else:
-                        parents[index]+=links
-                    pending.add(index)
+                limited |= produced.limited
+                for candidate in produced.inputs:
+                    pending.add(offer(layouts,fitted,candidate))
                     ready = True
             # No new candidate reached validation. Keep the specific failure
             # of the last completed comparison instead of repeating it.
-            if refusal is not None and not pending:
+            # A search cut short ranks again, which reports the time limit instead.
+            if refusal is not None and kept is None and not pending and not limited:
                 raise refusal
             if density is not None:
                 goal = options.trial_factor*len(self.faces)
-                stop = fraction(deadline,.25)
+                stop = fill_refinement.fraction(deadline,.25)
                 width = target_width(original,goal)
                 alternatives: list[JoinedInput] = []
                 try:
                     for i in sorted(pending):
-                        layout = layouts[i]
-                        if independent_parity and goal>=len(layout[1]):
+                        layout = layouts[i].layout
+                        if independent_parity and goal>=len(layout.faces):
                             continue
                         result = (material_contours.coarsen_interfaces(layout,rim,goal,stop)
-                                  if goal<len(layout[1]) else
+                                  if goal<len(layout.faces) else
                                   material_contours.refine_interfaces(layout,goal,width,stop))
                         if result is not None:
-                            alternatives.append((result,parents[i]))
+                            alternatives.append(replace(layouts[i],layout=result))
                 except geometry.CalculationLimit:
                     limited = True
-                for layout,links in alternatives:
-                    if offer(layouts,fitted,layout)==len(parents):
-                        parents.append(links)
+                for alternative in alternatives:
+                    _ = offer(layouts,fitted,alternative)
             try:
-                g,labels,stopped,chosen = rank()
+                ranked = kept if kept is not None and not pending else rank()
+                if ranked.order.folded and remaining and (unfolded_end is None or monotonic()<unfolded_end):
+                    if kept is None:
+                        unfolded_end = fill_refinement.fraction(deadline,fill_refinement.SEARCH_SHARE)
+                    kept = ranked
+                    ready = False
+                    pending.clear()
+                    continue
+                break
+            except geometry.CalculationLimit:
+                joins = [join for join in (kept,first_join) if join is not None]
+                if not joins:
+                    raise
+                found = min(joins,key=lambda join:join.order)
+                ranked,limited = found,True
                 break
             except geometry.CircleRetry as failure:
                 if not remaining:
@@ -1039,101 +1541,75 @@ class MaterialDisk:
                 refusal = failure
                 ready = False
                 pending.clear()
-        # A whole-disk or strip layout replaces the domain combination it equals.
-        provenance.extend([[WHOLE]]*(len(layouts)-len(provenance)))
-        for i in fitted:
-            provenance[i] = [WHOLE]
-        choice = provenance[chosen] if chosen<len(provenance) else []
-        def verify(layout: Layout, stop: float | None) -> tuple[Patch,tuple[int,...]] | None:
-            checked = batch_patch.checked(Patch(rim,layout[0],layout[1]),None,stop)
+        fill,stopped,chosen = ranked.fill,ranked.limited,ranked.source
+        def rows() -> Layout:
+            return Layout(fill.layout.points,fill.layout.faces,fill.slots)
+        def verify(layout: Layout, stop: float | None) -> SlottedLayout | None:
+            checked = batch_patch.checked(Patch(rim,layout.points,layout.faces),None,stop)
             if (checked is not None and reflection_maps(checked,masks,MIRROR_DISTANCE,stop) is not None
                     and triangles_clear(checked,stop)
                     and source_repair.layout_clear(self.data,self.ring,members,checked,stop)):
-                return checked,layout[2]
+                return SlottedLayout(checked,layout.labels)
             return None
-        if density is not None and density[1]==0 and choice:
-            stop = fraction(deadline,.5)
+        if density is not None and density.scan is Scan.EXACT:
+            stop = fill_refinement.fraction(deadline,.5)
             try:
                 width = target_width(original,options.trial_factor*len(self.faces))
-                candidate = material_contours.split_crossing_rows((g.points,g.faces,labels),width,stop)
+                candidate = material_contours.split_crossing_rows(rows(),width,stop)
                 if candidate is not None and (result:=verify(candidate,stop)) is not None:
-                    g,labels = (result[0].assessed(g.evidence) if g.evidence else result[0]),result[1]
+                    fill = self.cheaper(fill,result,options,'material rows split',stop)
             except geometry.CalculationLimit:
                 limited = True
-        used_levels: tuple[int,...] = ((() if whole_level is None else (whole_level,)) if choice==[WHOLE] else
-                       tuple(level for piece in choice
-                             if 0<=piece<len(levels) and (level:=levels[piece]) is not None))
-        if odd_border is not None and target is not None and target+.5<len(g.faces):
-            stop = fraction(deadline,.65)
+        if odd_border is not None and target is not None and target+.5<len(fill.layout.faces):
+            stop = fill_refinement.fraction(deadline,.65)
             try:
-                reduced = coarsen_material(self.data,sorted(self.faces),g,labels,target,stop,
+                reduced = coarsen_material(self.data,sorted(self.faces),fill.layout,fill.slots,target,stop,
                                            masks,options.axes)
                 if reduced is not None and source_repair.layout_clear(
-                        self.data,self.ring,members,reduced[0],stop):
-                    g,labels = (reduced[0].assessed(g.evidence) if g.evidence else reduced[0]),reduced[1]
+                        self.data,self.ring,members,reduced.layout,stop):
+                    fill = self.cheaper(fill,reduced,options,'material rows removed',stop)
             except (geometry.CircleRetry,geometry.CalculationLimit):
                 pass
-        if odd_border is not None and target is not None and target>len(g.faces):
-            densified = self.densify_parity_seed(g,labels,masks,options,target,deadline)
-            if densified is not None:
-                g,labels = (densified[0].assessed(g.evidence) if g.evidence else densified[0]),densified[1]
-        return g,labels,limited or stopped,used_levels
-
-    def admit(self, layout: Layout, masks: tuple[int,...], axes: tuple[int,...],
-              deadline: float | None, *, mirrored: bool) -> Patch | None:
-        """The layout's faces when they pass the checks a densified fill needs."""
-        patch = batch_patch.checked(Patch(len(self.ring),layout[0],layout[1]),None,deadline)
-        if (patch is None or not preserves_seam(patch,axes) or not triangles_clear(patch,deadline)
-                or not source_repair.layout_clear(self.data,self.ring,set(self.faces),patch,deadline)):
-            return None
-        if mirrored and reflection_maps(patch,masks,MIRROR_DISTANCE,deadline) is None:
-            return None
-        return patch
-
-    def densify_parity_seed(self, g: Patch, labels: tuple[int,...],
-                            masks: tuple[int,...], options: Options, target: float,
-                            deadline: float | None) -> tuple[Patch,tuple[int,...]] | None:
-        """Raise a parity-repaired fill toward `target` without moving the material curves."""
-        refinement = fraction(deadline,.65)
-        def conflicts(layout: Layout, stop: float | None) -> set[int]:
-            points = np.asarray(layout[0],dtype=np.float32)
-            corners = np.asarray([points[v] for f in layout[1] for v in f],dtype=np.float32)
-            offsets = np.cumsum([0,*(len(f) for f in layout[1])],dtype=np.int32)
-            patch = Patch(len(self.ring),layout[0],layout[1])
-            if not preserves_seam(patch,options.axes):
-                return set(range(len(layout[1])))
-            blocked=set(batch_face_checks.failures(corners,offsets,stop))
-            if not blocked:
-                def record(a: int,b: int) -> None:
-                    blocked.update((a,b))
-                _=triangles_clear(patch,stop,record)
-                blocked.update(source_repair.layout_crossings(self.data,self.ring,set(self.faces),patch,stop))
-            return blocked
-        def admit(layout: Layout, stop: float | None) -> bool:
-            return not conflicts(layout,stop)
-        current: Layout = (g.points,g.faces,labels)
-        before = len(current[1])
-        try:
-            candidate = material_contours.densify_closed_rows(current,len(self.ring),target,masks,
-                                                              admit,refinement)
-            if candidate is not None:
-                current = candidate
-        except geometry.CalculationLimit:
-            pass
-        if not masks and len(current[1])<rounded(target):
+        if odd_border is not None and target is not None and target>len(fill.layout.faces):
+            stop = fill_refinement.fraction(deadline,.65)
+            def admit(layout: Layout, stop: float | None) -> bool:
+                return self.admits(layout,masks,options.axes,stop,mirrored=False)
             try:
-                current = material_contours.densify_quad_pairs(current,target,conflicts,refinement)
+                added = material_contours.densify_closed_rows(rows(),rim,target,masks,admit,stop)
+                if added is not None:
+                    changed = SlottedLayout(Patch(rim,added.points,added.faces),added.labels)
+                    fill = self.cheaper(fill,changed,options,'material rows added',stop)
             except geometry.CalculationLimit:
                 pass
-        if before<len(current[1]):
-            return Patch(len(self.ring),current[0],current[1]),current[2]
-        return None
+        return Chosen(fill,limited or stopped,layouts[chosen].levels)
+
+    def admits(self, layout: Layout, masks: tuple[int,...], axes: tuple[int,...],
+               deadline: float | None, *, mirrored: bool) -> bool:
+        """Whether the layout's faces pass the checks a densified fill needs."""
+        patch = batch_patch.checked(Patch(len(self.ring),layout.points,layout.faces),None,deadline)
+        if (patch is None or not preserves_seam(patch,axes) or not triangles_clear(patch,deadline)
+                or not source_repair.layout_clear(self.data,self.ring,set(self.faces),patch,deadline)):
+            return False
+        return not mirrored or reflection_maps(patch,masks,MIRROR_DISTANCE,deadline) is not None
+
+    def cheaper(self, current: SlottedLayout, changed: SlottedLayout, options: Options,
+                stage: str, deadline: float | None) -> SlottedLayout:
+        """`changed`, or the `current` fill it was made from when the request rates that no worse
+        (native `Compared::cheaper`)."""
+        source = surface.FitSurface.capture(self.data,self.faces).source
+        outside = source_repair.outside(self.data,self.ring,self.faces,deadline)
+        count,density,interval = len(self.faces),options.density,options.interval
+        request = replace(fill_score.Request.density(None if density is None else density.factor*count),
+                          range=None if interval is None else interval.counts(count))
+        old = fill_rating.rated(source,current.layout,outside,request,deadline,labels=current.slots)
+        new = fill_rating.rated(source,changed.layout,outside,request,deadline,labels=changed.slots)
+        layout = new.assessed(changed.layout,stage,(current.layout.evidence,),changed.slots)
+        return SlottedLayout(layout,changed.slots) if new.rank<old.rank else current
 
     def refine_open_material_rows(self, chosen: Chosen, slots: Sequence[int], masks: tuple[int,...],
-                                  factor: float, stop: float | None
-                                  ) -> tuple[Patch,tuple[int,...]] | None:
-        g = chosen[0]
-        base: Layout = (g.points,g.faces,chosen[1])
+                                  factor: float, stop: float | None) -> SlottedLayout | None:
+        g = chosen.fill.layout
+        base = Layout(g.points,g.faces,chosen.fill.slots)
         source_edges: dict[tuple[int,int],int] = {}
         source_interfaces = 0
         total = 0.
@@ -1146,15 +1622,15 @@ class MaterialDisk:
                 source_edges[min(a,b),max(a,b)] = label
                 if previous is not None:
                     source_interfaces += int(previous!=label)
-        if material_contours.interface_count(base,stop)>source_interfaces:
+        if material_strips.interface_count(base,stop)>source_interfaces:
             return None
         width = sqrt(total/(factor*len(self.faces)))
-        def admit(layout: Layout, deadline: float | None) -> tuple[Patch,tuple[int,...]] | None:
-            patch = batch_patch.checked(Patch(len(self.ring),layout[0],layout[1]),None,deadline)
+        def admit(layout: Layout, deadline: float | None) -> SlottedLayout | None:
+            patch = batch_patch.checked(Patch(len(self.ring),layout.points,layout.faces),None,deadline)
             if (patch is None or not triangles_clear(patch,deadline)
                     or not source_repair.layout_clear(self.data,self.ring,set(self.faces),patch,deadline)):
                 return None
-            return patch,layout[2]
+            return SlottedLayout(patch,layout.labels)
         return material_contours.refine_open_interfaces(base,len(self.ring),width,masks,admit,stop)
 
     def densify_material_rows(self, slots: Sequence[int], masks: tuple[int,...], maps: Maps,
@@ -1162,55 +1638,54 @@ class MaterialDisk:
                               allow_tris: bool, target: float, current: Chosen) -> Chosen | None:
         """Plan a coarser seed and split its closed rows up to a dense Density request."""
         rim = len(self.ring)
-        fan = outside(self.data,self.ring,self.faces)
-        donors = tuple(sorted(self.faces))
-        scoring = surface.FitSurface.capture(self.data,self.faces)
-        def rating(patch: Patch, labels: tuple[int,...], parent: Patch
-                   ) -> tuple[tuple[fill_score.Rank,int],candidate_audit.Candidate]:
-            check_deadline(deadline,'ranking densified material rows')
-            # Preview the placement that Relax Interior will apply after joining.
-            fixed = material_seam_vertices(patch,labels)
-            try:
-                measured = physical_relax.on_source(patch,self.data,donors,deadline,masks,fixed)
-            except geometry.CircleRetry:
-                measured = patch
-            flow = evaluate(measured,fan)
-            rank=scoring.rank(measured,target,flow.cost(),deadline)
-            score=rank.score()
-            item=candidate_audit.assess("material densification",rim,measured.points,measured.faces,
-                score.parameters,score.terms+flow.terms(),(*score.key,flow.poles),(parent.evidence,),labels)
-            return (rank,flow.poles),item
         try:
-            initial,_ = rating(current[0],current[1],current[0])
+            fan = source_repair.outside(self.data,self.ring,self.faces,deadline)
+        except geometry.CalculationLimit:
+            return None
+        scoring = surface.FitSurface.capture(self.data,self.faces)
+        def rating(patch: Patch, labels: tuple[int,...], parent: Patch) -> DensityRating:
+            check_deadline(deadline,'ranking densified material rows')
+            rated = fill_rating.rated(scoring.source,patch,fan,fill_score.Request.density(target),deadline,labels=labels)
+            item = rated.assessed(patch,"material densification",(parent.evidence,),labels,
+                                  key=rated.rank.key().with_part('poles',rated.flow.poles)).evidence
+            assert item is not None
+            return DensityRating(DensityRank(rated.rank,rated.flow.poles),item)
+        try:
+            initial = rating(current.fill.layout,current.fill.slots,current.fill.layout).rank
         except geometry.CalculationLimit:
             return None
         # Already coherent dense fills do not need another planning pass.
-        if initial[0].excess==initial[0].density==0. and initial[1]<=8:
+        if initial.rating.clean and initial.rating.density==0. and initial.poles<=8:
             return None
-        best: tuple[tuple[fill_score.Rank,int],Chosen] | None = None
+        best: Chosen | None = None
+        lowest = initial
         factors = dict.fromkeys(rounded(target*share/len(self.faces)*10)/10
                                 for share in (.74,.68,.82,5/6))
         for factor in factors:
             try:
-                plan = replace(options,density=(factor,0),trial_factor=factor)
-                seed,labels,limited,provenance = self.contest_at(slots,masks,maps,selected,plan,
-                                                                 deadline,allow_tris)
+                # A walk accepts only counts on its own side of the origin, which a coarser seed
+                # need not be on.
+                plan = replace(options,density=density_policy.DensityRequest(factor,Scan.EXACT),trial_factor=factor,
+                               reference=Reference.SOURCE,walk=None,interval=None)
+                seeded = self.contest_at(slots,masks,maps,selected,plan,deadline,allow_tris)
+                seed = seeded.fill.layout
                 def admit(layout: Layout, stop: float | None) -> bool:
-                    return self.admit(layout,masks,options.axes,stop,mirrored=True) is not None
+                    return self.admits(layout,masks,options.axes,stop,mirrored=True)
                 densified = material_contours.densify_closed_rows(
-                    (seed.points,seed.faces,labels),rim,target,masks,admit,deadline)
+                    Layout(seed.points,seed.faces,seeded.fill.slots),rim,target,masks,admit,deadline)
                 if densified is None:
                     continue
-                fill = batch_patch.checked(Patch(rim,densified[0],densified[1]),None,deadline)
+                fill = batch_patch.checked(Patch(rim,densified.points,densified.faces),None,deadline)
                 if fill is None:
                     continue
-                score,link = rating(fill,densified[2],seed)
-                fill=fill.assessed(link)
+                rated = rating(fill,densified.labels,seed)
+                score = rated.rank
+                fill=fill.assessed(rated.link)
             except (geometry.CircleRetry,geometry.CalculationLimit):
                 continue
-            if score<initial and (best is None or score<best[0]):
-                best = score,(fill,densified[2],limited,provenance)
-        return None if best is None else best[1]
+            if score<lowest:
+                lowest,best = score,Chosen(SlottedLayout(fill,densified.labels),seeded.limited,seeded.used)
+        return best
 
     def contest(self, slots: Sequence[int], masks: tuple[int,...], maps: Maps,
                 selected: set[int] | None, options: Options, deadline: float | None,
@@ -1222,39 +1697,43 @@ class MaterialDisk:
         except (geometry.CircleRetry,geometry.CalculationLimit) as error:
             result = error
         density = options.density
-        if (not isinstance(result,BaseException) and density is not None and density[1]==0
-                and density[0]>=2 and not project_rows.get()):
+        if (not isinstance(result,BaseException) and density is not None and density.scan is Scan.EXACT
+                and density.factor>=2 and not project_rows.get()):
             candidate = self.densify_material_rows(slots,masks,maps,selected,options,deadline,
-                                                   allow_tris,density[0]*len(self.faces),result)
+                                                   allow_tris,density.factor*len(self.faces),result)
             if candidate is not None:
                 return candidate
-        if density is not None and density[1]==0 and options.trial_factor>1:
+        if density is not None and density.scan is Scan.EXACT and (isinstance(result,BaseException)
+                or len(result.fill.layout.faces)<options.trial_factor*len(self.faces)):
             if isinstance(result,BaseException):
                 raise result
             chosen = result
             try:
                 refined = self.refine_open_material_rows(chosen,slots,masks,options.trial_factor,
-                                                         fraction(deadline,.5))
+                                                         fill_refinement.fraction(deadline,.5))
                 if refined is not None:
-                    chosen = (refined[0],refined[1],chosen[2],chosen[3])
+                    chosen = replace(chosen,fill=self.cheaper(
+                        chosen.fill,refined,options,'material rows refined',
+                        fill_refinement.fraction(deadline,.5)))
             except geometry.CalculationLimit:
-                chosen = (chosen[0],chosen[1],True,chosen[3])
+                chosen = replace(chosen,limited=True)
             return chosen
-        if (options.mode!='ADAPTIVE' or density is not None or options.automatic
+        if (options.mode!='ADAPTIVE' or density is not None
+                or options.level_compared or isinstance(options.coarseness,Automatic)
                 or not isinstance(result,geometry.CircleRetry)):
             if isinstance(result,BaseException):
                 raise result
             return result
         # A domain fit can pass on its own and fail once joined. Denser rows can follow
         # a fold that the individual coarse fills cut across.
-        requested = options.spacing
+        requested = row_spacing(options.coarseness)
         tried = {requested}
         for spacing in (requested+1,-(-requested//2),3,2,1):
             if spacing in tried:
                 continue
             tried.add(spacing)
             try:
-                return self.contest_at(slots,masks,maps,selected,replace(options,spacing=spacing),
+                return self.contest_at(slots,masks,maps,selected,replace(options,coarseness=spacing),
                                        deadline,allow_tris)
             except (geometry.CircleRetry,geometry.CalculationLimit):
                 continue
@@ -1272,39 +1751,247 @@ def working_mesh(points: list[Point], rows: list[tuple[int,...]]) -> MeshData:
     return snapshot(graph)
 
 
+def resampled_mesh(data: MeshData, points: list[Point], rows: list[tuple[int,...]]) -> MeshData:
+    """`working_mesh` for a patch of `data` resampled, kept with what is learned about it."""
+    return data.resampled.result(Geometry(tuple(points),tuple(rows)),len(rows),lambda: working_mesh(points,rows))
+
+
 def nested(disk: MaterialDisk, data: MeshData, rim: int, faces: int) -> MaterialDisk:
     return MaterialDisk(data,tuple(range(rim)),frozenset(range(faces)),disk.fit,disk.center,disk.normal)
 
 
+def axis_maps(masks: tuple[int,...], partners: Sequence[Sequence[int]]) -> Maps:
+    """The single-axis maps among a planning surface's reflections (native `resample::axis_maps`)."""
+    return tuple(AxisMap(mask.bit_length()-1,MirrorRows.of(list(mapping)))
+                 for mask,mapping in zip(masks,partners,strict=True) if mask.bit_count()==1)
+
+
+@dataclass(frozen=True,slots=True)
+class Reflected:
+    """A protected reflection of the source: the axes it flips, one bit each, and every
+    source vertex's partner (native `resample::Reflected`)."""
+    mask: int
+    partners: Sequence[int]
+
+    def image(self, p: Point) -> Point:
+        x,y,z = (-p[k] if self.mask&(1<<k) else p[k] for k in range(3))
+        return x,y,z
+
+
+@dataclass(frozen=True,slots=True)
+class Stretch:
+    """A part of a contour, by its source vertices, and the stations that replace them
+    (native `resample::Stretch`)."""
+    path: list[int]
+    stations: list[int]
+
+
+class Contours:
+    """Contours being resampled (native `resample::Contours`). Each mirrored contour is cut
+    where the mirror fixes it, and only one stretch of every mirrored set is spaced. The others
+    are its exact images."""
+    def __init__(self, source: Sequence[Point], mirrors: list[Reflected], width: float) -> None:
+        self.source: Sequence[Point] = source
+        self.mirrors: list[Reflected] = mirrors
+        # Straighter bends than this times the target width are not kept.
+        self.width: float = width
+        self.points: list[Point] = list(source)
+        # The station each replaced source vertex became.
+        self.merge: dict[int,int] = {}
+        # Stations added inside a source edge, from its lower vertex to its higher one.
+        self.insert: dict[tuple[int,int],list[int]] = {}
+        self.drawn: dict[frozenset[int],Stretch] = {}
+
+    def stretches(self, path: list[int], closed: bool) -> list[list[int]]:
+        """Cut a contour at the vertices of the mirrors that reverse it."""
+        if closed:
+            path = path[:-1]
+        members = set(path)
+        fixed: set[int] = set()
+        for mirror in self.mirrors:
+            held = {v for v in path if mirror.partners[v]==v}
+            if len(held)<len(path) and all(mirror.partners[v] in members for v in path):
+                fixed |= held
+        if closed:
+            start = min((i for i,v in enumerate(path) if not fixed or v in fixed),
+                        key=lambda i:self.source[path[i]])
+            path = [*path[start:],*path[:start+1]]
+        last = len(path)-1
+        cuts = [0,*(i for i in range(1,last) if path[i] in fixed),last]
+        return [path[i:j+1] for i,j in pairwise(cuts)]
+
+    def resample(self, path: list[int], count: int, closed: bool, flexible: bool,
+                 deadline: float | None) -> list[int] | None:
+        """Resample a contour with `count` stations, or with more where its shape needs them and
+        `flexible` allows it. Returns its stations in order, its first one again at the end when
+        it is closed."""
+        stretches = self.stretches(path,closed)
+        parts = len(stretches)
+        if not flexible and count%parts:
+            return None
+        result: list[int] = []
+        for part in stretches:
+            key = frozenset(part)
+            stations = self.copy(key)
+            if stations is None:
+                stations = self.space(part,count,parts,closed,flexible,deadline)
+            if stations is None:
+                return None
+            self.drawn[key] = Stretch(part,stations)
+            if stations[0]!=part[0]:
+                stations = stations[::-1]
+            result.extend(stations[1:] if result else stations)
+        return result
+
+    def copy(self, wanted: frozenset[int]) -> list[int] | None:
+        """Reflect a stretch that is already spaced onto the one with these source vertices."""
+        found = next(((mirror,drawn) for mirror in self.mirrors
+                      if (drawn := self.drawn.get(frozenset(mirror.partners[v] for v in wanted))) is not None),None)
+        if found is None:
+            return None
+        mirror,drawn = found
+        partners,path = mirror.partners,drawn.path
+        images: dict[int,int] = {}
+        for v in drawn.stations:
+            if v<len(partners):
+                w = partners[v]
+            elif v in images:
+                continue
+            else:
+                w = len(self.points)
+                self.points.append((0.,0.,0.))
+            # Spacing leaves only the first and last stations on their source positions.
+            if v not in (drawn.stations[0],drawn.stations[-1]):
+                self.points[w] = mirror.image(self.points[v])
+            images[v] = w
+        for a,b in pairwise(path):
+            x,y = partners[a],partners[b]
+            self.merge[x] = images[self.merge[a]]
+            between = self.insert.get((min(a,b),max(a,b)))
+            if between is not None:
+                between = [images[v] for v in between]
+                if (a>b)!=(x>y):
+                    between.reverse()
+                self.insert[min(x,y),max(x,y)] = between
+        return [images[v] for v in drawn.stations]
+
+    def space(self, path: list[int], count: int, parts: int, closed: bool, flexible: bool,
+              deadline: float | None) -> list[int] | None:
+        """Space one of a contour's `parts` equal stretches, keeping its shape-defining turns and
+        distributing the other stations by length."""
+        points,placed = self.source,self.points
+        n = len(path)-1
+        arc = [0.]
+        for u,v in pairwise(path):
+            arc.append(arc[-1]+dist(points[u],points[v]))
+        if arc[n]<=1e-12:
+            return None
+        # Bends a regular polygon with this many sides also cuts off do not shape a loop.
+        rounding = arc[n]*parts/max(count,1)*tan(pi/2/max(count,3))*.5 if closed else 0.
+        limit = max(self.width*.08,rounding*1.01)
+        spans: list[Span] = []
+        pending = [Span(0,n)]
+        while pending:
+            check_deadline(deadline,'simplifying a material seam')
+            span = pending.pop()
+            lo,hi = span.first,span.last
+            p = points[path[lo]]
+            d = sub(points[path[hi]],p)
+            den = max(dot(d,d),1e-30)
+            bend,widest = None,0.
+            for i in range(lo+1,hi):
+                c = points[path[i]]
+                t = min(max(dot(sub(c,p),d)/den,0.),1.)
+                gap = dist(c,(p[0]+t*d[0],p[1]+t*d[1],p[2]+t*d[2]))
+                if gap>=widest:
+                    bend,widest = i,gap
+            if bend is not None and widest>limit:
+                pending.append(Span(bend,hi))
+                pending.append(Span(lo,bend))
+            else:
+                spans.append(span)
+        if flexible:
+            desired = max(-(-count//parts),len(spans),-(-4//parts))
+            # The whole contour needs an even count.
+            desired += desired*parts%2
+        else:
+            desired = count//parts
+        if desired*parts>65536 or desired<len(spans):
+            return None
+        pieces = [1]*len(spans)
+        for _ in range(len(spans),desired):
+            check_deadline(deadline,'simplifying a material seam')
+            i = max(range(len(spans)),key=lambda k:((arc[spans[k].last]-arc[spans[k].first])/pieces[k],k))
+            pieces[i] += 1
+        stations = [path[0]]
+        for span,segments in zip(spans,pieces,strict=True):
+            lo,hi = span.first,span.last
+            length = arc[hi]-arc[lo]
+            if length<=1e-15:
+                return None
+            def station(i: int, lo: int = lo, length: float = length, segments: int = segments) -> int:
+                return min(rounded((arc[i]-arc[lo])/length*segments),segments)
+            reps: list[int | None] = [None]*(segments+1)
+            errors = [float('inf')]*(segments+1)
+            for i in range(lo,hi+1):
+                j = station(i)
+                err = abs(arc[i]-arc[lo]-length*j/segments)
+                if err<errors[j]:
+                    reps[j],errors[j] = path[i],err
+            reps[0],reps[segments] = path[lo],path[hi]
+            vertices: list[int] = []
+            for j,rep in enumerate(reps):
+                at = arc[lo]+length*j/segments
+                i = min(max(sum(1 for x in arc if x<=at)-1,lo),hi-1)
+                t = min(max((at-arc[i])/max(arc[i+1]-arc[i],1e-30),0.),1.)
+                if rep is None:
+                    placed.append((0.,0.,0.))
+                    v = len(placed)-1
+                else:
+                    v = rep
+                p,q = points[path[i]],points[path[i+1]]
+                if j!=0 and j!=segments:
+                    placed[v] = (p[0]*(1-t)+q[0]*t,p[1]*(1-t)+q[1]*t,p[2]*(1-t)+q[2]*t)
+                vertices.append(v)
+            stations.extend(vertices[1:])
+            for i in range(lo,hi):
+                u,v = path[i],path[i+1]
+                j,k = station(i),station(i+1)
+                self.merge[u] = vertices[j]
+                if k>j+1:
+                    between = vertices[j+1:k]
+                    if u>v:
+                        between.reverse()
+                    self.insert[min(u,v),max(u,v)] = between
+        return stations
+
 def even_material_domains(disk: MaterialDisk, source: Layout, masks: tuple[int,...],
                           options: Options, fixed_grid: bool,
-                          deadline: float | None) -> list[JoinedInput]:
+                          deadline: float | None) -> Joined:
     """Make odd material domains even by inserting stations on shared curves.
 
     Each action inserts the full reflection orbit of one edge.
     """
     rim = len(disk.ring)
-    points,faces,slots = source
+    points,faces,slots = source.points,source.faces,source.labels
     domains = domain_loops(faces,slots,deadline)
     domain_of = [0]*len(faces)
     odd: set[int] = set()
-    for i,(members,loops) in enumerate(domains):
-        for face in members:
+    for i,found in enumerate(domains):
+        for face in found.members:
             domain_of[face] = i
-        if sum(len(loop) for loop in loops)%2:
+        if sum(len(loop) for loop in found.loops)%2:
             odd.add(i)
     partners = generated_maps(rim,coordinates([Vector(p) for p in points]),faces,masks,MIRROR_DISTANCE,
                               lambda: check_deadline(deadline,'matching mirrored material stations'))
     if partners is None:
-        return []
-    def edge(a: int, b: int) -> tuple[int,int]:
-        return min(a,b),max(a,b)
+        return Joined([],False)
     owners: dict[tuple[int,int],list[int]] = defaultdict(list)
     for face,domain in zip(faces,domain_of,strict=True):
         check_deadline(deadline,'finding shared material edges')
         for a,b in face_edges(face):
             owners[edge(a,b)].append(domain)
-    actions: list[tuple[float,set[int],list[tuple[int,int]]]] = []
+    actions: list[StationAction] = []
     for (a,b),owned in sorted(owners.items()):
         if len(owned)!=2 or owned[0]==owned[1]:
             continue
@@ -1316,38 +2003,36 @@ def even_material_domains(disk: MaterialDisk, source: Layout, masks: tuple[int,.
             for domain in owners[e]:
                 flips ^= {domain}
         if flips:
-            actions.append((min(dist(points[u],points[v]) for u,v in orbit),flips,orbit))
-    actions.sort(key=lambda action:(-action[0],action[2]))
+            actions.append(StationAction(min(dist(points[u],points[v]) for u,v in orbit),flips,orbit))
+    actions.sort(key=lambda action:(-action.length,action.orbit))
     # Eliminate parity constraints over GF(2). A station can affect more than two
     # domains when its reflected edges lie in different regions.
-    basis: dict[int,tuple[set[int],set[int]]] = {}
-    for i,(_,action_flips,_) in enumerate(actions):
-        flips = set(action_flips)
+    basis: dict[int,ParityPivot] = {}
+    for i,action in enumerate(actions):
+        flips = set(action.flips)
         chosen = {i}
         while flips:
             check_deadline(deadline,'balancing material boundary stations')
             pivot = min(flips)
             if pivot in basis:
-                row,previous = basis[pivot]
-                flips ^= row
-                chosen ^= previous
+                flips ^= basis[pivot].row
+                chosen ^= basis[pivot].actions
             else:
-                basis[pivot] = flips,chosen
+                basis[pivot] = ParityPivot(flips,chosen)
                 break
     chosen_actions: set[int] = set()
     while odd:
         pivot = min(odd)
         if pivot not in basis:
-            return []
-        row,indices = basis[pivot]
-        odd ^= row
-        chosen_actions ^= indices
+            return Joined([],False)
+        odd ^= basis[pivot].row
+        chosen_actions ^= basis[pivot].actions
     if not chosen_actions:
-        return []
+        return Joined([],False)
     placed = list(points)
     inserted: dict[tuple[int,int],int] = {}
     for i in sorted(chosen_actions):
-        for a,b in actions[i][2]:
+        for a,b in actions[i].orbit:
             inserted[a,b] = len(placed)
             p,q = points[a],points[b]
             placed.append((.5*(p[0]+q[0]),.5*(p[1]+q[1]),.5*(p[2]+q[2])))
@@ -1372,123 +2057,38 @@ def even_material_domains(disk: MaterialDisk, source: Layout, masks: tuple[int,.
                     expanded.append(extra)
             rows.append(tuple(expanded))
             labels.append(label)
-    axes: list[tuple[int,np.ndarray[tuple[int],np.dtype[np.int32]]]] = []
     added = sorted(inserted.items(),key=lambda item:item[1])
-    for mask,mapping in zip(masks,partners,strict=True):
-        if mask.bit_count()!=1:
-            continue
-        images = [inserted[edge(mapping[a],mapping[b])] for (a,b),_ in added]
-        axes.append((mask.bit_length()-1,np.asarray([*mapping,*images],dtype=np.int32)))
-    working = nested(disk,working_mesh(placed,rows),rim,len(labels))
-    factor = options.trial_factor*len(slots)/len(labels)
-    adjusted = replace(options,trial_factor=factor,allow_tris=False)
+    axes = axis_maps(masks,[(*mapping,*(inserted[edge(mapping[a],mapping[b])] for (a,b),_ in added))
+                            for mapping in partners])
+    working = nested(disk,resampled_mesh(disk.data,placed,rows),rim,len(labels))
+    adjusted = replace(options.resampled(len(slots),len(labels)),allow_tris=False)
     if fixed_grid:
         adjusted = replace(adjusted,mode='CONCENTRIC_GRID',loops=0)
-    parts = working.prepare(labels,masks,tuple(axes),None,adjusted,deadline)
-    return parts.generated()
+    parts = working.prepare(labels,masks,axes,None,adjusted,deadline)
+    return Joined(parts.generated(),parts.limited)
 
 
-def resampled_domains(disk: MaterialDisk, source: Layout, options: Options, share: float,
-                      deadline: float | None) -> list[JoinedInput]:
-    """Refit both domains against a common simplified closed seam.
-
-    The temporary mesh supplies a surface to the usual band and disk generators; only
-    their independently built faces can enter the contest on the original mesh.
-    """
-    rim = len(disk.ring)
-    points,faces,slots = source
-    traced = material_crossings.arcs(points,faces,slots,rim,deadline)
-    if traced is None:
-        return []
-    width = target_width(source,options.trial_factor*len(faces))
-    merge: dict[int,int] = {}
-    placed: list[Point] = list(points)
-    insert: dict[tuple[int,int],list[int]] = {}
-    closed = False
-    for (_,_,a,b,_),found in sorted(traced[0].items()):
-        path = list(found)
-        if a!=maxsize or b!=maxsize or len(path)<4:
-            continue
-        closed = True
-        _ = path.pop()
-        # Choose a geometric origin so sorting vertex IDs or subdividing a straight
-        # segment cannot rotate the whole layout.
-        start = min(range(len(path)),key=lambda i:points[path[i]])
-        path = path[start:]+path[:start]
-        path.append(path[0])
-        n = len(path)-1
-        arc = [0.]
-        for u,v in pairwise(path):
-            arc.append(arc[-1]+dist(points[u],points[v]))
-        if arc[n]<=1e-12:
-            return []
-        # Preserve shape-defining turns, then distribute samples by physical length.
-        spans: list[tuple[int,int]] = []
-        pending = [(0,n)]
-        while pending:
-            check_deadline(deadline,'simplifying a material seam')
-            lo,hi = pending.pop()
-            p,q = Vector(points[path[lo]]),Vector(points[path[hi]])
-            d = q-p
-            den = max(d.dot(d),1e-30)
-            worst: tuple[float,int] | None = None
-            for i in range(lo+1,hi):
-                c = Vector(points[path[i]])
-                t = min(max((c-p).dot(d)/den,0.),1.)
-                gap = (c-(p+d*t)).length
-                if worst is None or gap>=worst[0]:
-                    worst = gap,i
-            if worst is not None and worst[0]>width*.08:
-                pending.append((worst[1],hi))
-                pending.append((lo,worst[1]))
-            else:
-                spans.append((lo,hi))
-        desired = max(rounded(arc[n]/(width*share)),len(spans),4)
-        desired += desired%2
-        if desired>65536:
-            return []
-        pieces = [1]*len(spans)
-        for _ in range(len(spans),desired):
-            check_deadline(deadline,'simplifying a material seam')
-            i = max(range(len(spans)),key=lambda k:((arc[spans[k][1]]-arc[spans[k][0]])/pieces[k],k))
-            pieces[i] += 1
-        for (lo,hi),segments in zip(spans,pieces,strict=True):
-            length = arc[hi]-arc[lo]
-            if length<=1e-15:
-                return []
-            def station(i: int, lo: int = lo, length: float = length, segments: int = segments) -> int:
-                return min(rounded((arc[i]-arc[lo])/length*segments),segments)
-            reps: list[tuple[float,int] | None] = [None]*(segments+1)
-            for i in range(lo,hi+1):
-                j = station(i)
-                err = abs(arc[i]-arc[lo]-length*j/segments)
-                current = reps[j]
-                if current is None or err<current[0]:
-                    reps[j] = err,path[i]
-            vertices: list[int] = []
-            for j,rep in enumerate(reps):
-                at = arc[lo]+length*j/segments
-                i = min(max(sum(1 for x in arc if x<=at)-1,lo),hi-1)
-                t = min(max((at-arc[i])/max(arc[i+1]-arc[i],1e-30),0.),1.)
-                if rep is None:
-                    placed.append((0.,0.,0.))
-                    v = len(placed)-1
-                else:
-                    v = rep[1]
-                p,q = points[path[i]],points[path[i+1]]
-                placed[v] = (p[0]*(1-t)+q[0]*t,p[1]*(1-t)+q[1]*t,p[2]*(1-t)+q[2]*t)
-                vertices.append(v)
-            for i in range(lo,hi):
-                u,v = path[i],path[i+1]
-                j,k = station(i),station(i+1)
-                merge[u] = vertices[j]
-                if k>j+1:
-                    between = vertices[j+1:k]
-                    if u>v:
-                        between.reverse()
-                    insert[min(u,v),max(u,v)] = between
-    if not closed:
-        return []
+def resampled_domains(data: MeshData, fit: Fit, rim: int, source: Layout, options: Options, masks: tuple[int,...],
+                      plan: material_flow.Plan, deadline: float | None) -> Joined:
+    """Generate adjacent fills with shared stations on the same temporary 3D surface, which `data`
+    keeps for later plans that resample it alike."""
+    points,faces,slots = source.points,source.faces,source.labels
+    def check() -> None:
+        check_deadline(deadline,'matching mirrored material stations')
+    partners = generated_maps(rim,coordinates([Vector(p) for p in points]),faces,masks,MIRROR_DISTANCE,check)
+    if partners is None:
+        return Joined([],False)
+    contours = Contours(points,[Reflected(*pair) for pair in zip(masks,partners,strict=True)],plan.width)
+    crossings: material_flow.Crossings = {}
+    expected: set[tuple[int,int]] = set()
+    for planned in plan.paths:
+        sampled = contours.resample(planned.vertices,planned.stations,planned.closed,not plan.coordinated,deadline)
+        if sampled is None:
+            return Joined([],False)
+        if plan.coordinated:
+            expected.update(edge(a,b) for a,b in pairwise(sampled))
+            material_flow.schedule(crossings,sampled,contours.points)
+    placed,merge,insert = contours.points,contours.merge,contours.insert
     rows: list[tuple[int,...]] = []
     labels: list[int] = []
     for face,slot in zip(faces,slots,strict=True):
@@ -1505,23 +2105,73 @@ def resampled_domains(disk: MaterialDisk, source: Layout, options: Options, shar
         if len(deduped)<3:
             continue
         if len(set(deduped))!=len(deduped):
-            return []
+            return Joined([],False)
         rows.append(tuple(deduped))
         labels.append(slot)
-    working = nested(disk,working_mesh(placed,rows),rim,len(labels))
-    adjusted = replace(options,trial_factor=options.trial_factor*len(faces)/len(labels))
+    if not labels:
+        return Joined([],False)
+    if plan.coordinated:
+        traced = material_crossings.arcs(tuple(placed),tuple(rows),tuple(labels),rim,deadline,single_rim=False)
+        if traced is None or expected!={edge(a,b) for path in traced.paths.values()
+                                      for a,b in pairwise(path)}:
+            return Joined([],False)
+    # A contour that crosses the mirror between two vertices has no mirrored stations.
+    partners = generated_maps(rim,coordinates([Vector(p) for p in placed]),rows,masks,MIRROR_DISTANCE,check)
+    if partners is None:
+        return Joined([],False)
+    working = resampled_mesh(data,placed,rows)
+    adjusted = options.resampled(len(faces),len(labels))
     layouts: list[JoinedInput] = []
+    limited = False
+    inset = options.mode in ('CONCENTRIC','CONCENTRIC_GRID')
+    grid = plan.island and not inset
     for regular,compact in ((True,1),(True,2),(True,3),(True,None),(False,None)):
+        if ((plan.coordinated or inset) and compact is not None
+                or regular and not grid and compact is None):
+            continue
         try:
-            parts = working.prepare(labels,(),(),None,adjusted,deadline,regular_islands=regular,
-                band_rows=None if options.mode in ('CONCENTRIC','CONCENTRIC_GRID') else compact)
+            parts = prepare_materials(working,tuple(range(rim)),frozenset(range(len(labels))),fit,
+                labels,masks,axis_maps(masks,partners),None,adjusted,deadline,regular and grid,compact,False)
         except geometry.CalculationLimit:
             if layouts:
+                limited = True
                 break
             raise
         except geometry.CircleRetry:
             continue
+        limited |= parts.limited
         layouts.extend(parts.generated())
         if layouts and fill_refinement.finished():
             break
-    return layouts
+    # An empty result says nothing fits, which a search cut short has not shown.
+    if limited and not layouts:
+        raise geometry.CalculationLimit('filling the material regions')
+    if plan.coordinated:
+        for offered in tuple(layouts):
+            try:
+                variant = material_flow.align(crossings,offered.layout,rim,deadline)
+            except geometry.CalculationLimit:
+                limited = True
+                break
+            if variant is not None:
+                layouts.append(replace(offered,layout=variant))
+    return Joined(layouts,limited)
+
+
+def snapshot(graph: Graph) -> MeshData:
+    offsets = np.zeros(len(graph.faces)+1, dtype=np.int32)
+    offsets[1:] = np.cumsum([len(f) for f in graph.faces], dtype=np.int32)
+    edges = {frozenset(edge): i for i, edge in enumerate(graph.edges)}
+    corners = np.array([v for face in graph.faces for v in face], dtype=np.int32)
+    corner_edges = np.array(
+        [edges[frozenset((a, b))] for face in graph.faces for a, b in zip(face, face[1:]+face[:1])],
+        dtype=np.int32)
+    flags = {prefix+name: frozen(np.zeros(size, dtype=np.bool_))
+             for prefix in ('.hide_', '.select_')
+             for name, size in (('vert', len(graph.points)), ('edge', len(graph.edges)),
+                                ('poly', len(graph.faces)))}
+    flags['.hide_poly'] = frozen(np.array(graph.hidden, dtype=np.bool_))
+    return MeshData(mesh_snapshot.Snapshot(
+        0, frozen(np.array(graph.points, dtype=np.float32).reshape(-1, 3)),
+        frozen(np.array(graph.edges, dtype=np.int32).reshape(-1, 2)), frozen(offsets),
+        frozen(corners), MappingProxyType(flags), frozen(corner_edges)))

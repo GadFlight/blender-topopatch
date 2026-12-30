@@ -1,24 +1,25 @@
 # SPDX-License-Identifier: CC0-1.0
 """Owned protected-band candidates; native geometry is created only after a trial succeeds."""
+from .band_cuts import plain_sum
+from .surface_folds import GuidedFaces, fold_corners, unfold
 from .surface_nearest import nearest_point, polygon_tree
 from .patch_intersections import triangles_clear
-from .geometry_core import triangles_forward
+from .geometry_core import triangles_forward, settled, SourceSymmetryError
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cache
 from itertools import chain
 from time import monotonic
 import numpy as np
-from math import exp, log
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import normal as polygon_normal
-from .geometry_core import area
-from .adaptive_topology import Outside, Patch, Point, Transition, evaluate, template
-from .batch_data import MeshData, integer_list, placed
-from .batch_arrays import Floats, FloatVector
-from .batch_regions import Band as SourceBand
+from . import disk_partners
+from .adaptive_topology import Outside, Patch, Point, Transition, template
+from .batch_data import MeshData, Surface, integer_list, placed
+from .batch_arrays import Maps, axis_maps, Floats, FloatVector
+from .batch_regions import Band as SourceBand, Region as SourceRegion
 from .batch_constraints import Constraints
 from .attributes import Donor
 from .patch_application import Region
@@ -26,18 +27,18 @@ from . import batch_region_input as region_input
 from . import batch_boundary as boundary
 from . import density_policy, fill_refinement, geometry
 from . import batch_band_surface as band_surface
-from .surface_field import SurfaceField
 from . import batch_trials as trials
 from . import batch_diffusion as diffusion
 from . import symmetric_regions as symmetry
-from . import batch_face_checks, candidate_symmetry, batch_patch, source_repair
-from . import batch_band_goal, batch_band_pave, physical_relax
+from . import batch_face_checks, batch_patch, candidate_audit, candidate_symmetry, source_repair
+from . import physical_relax
 from .symmetry import MIRROR_DISTANCE
-from .surface import FitSurface, ProjectionStatus, GoalShape, weighted
-from .result_quality import band_exterior
+from .surface import FitSurface, ProjectionStatus, target_count, triangle_source
 from .development import event
-from .analysis_engine import Moved, failure_details, NativeBandStep, NativeBandRelaxation, current_engine
-from .fill_score import density_miss
+from .analysis_engine import (Moved, position_map, failure_details, NativeBandRelaxed, NativeBandStep, NativeRelaxation,
+                              ProjectionFailure, current_engine)
+from .fill_settings import Coarseness, FaceTarget, Reference, Scan, alternatives, row_spacing
+from . import fill_rating, fill_score
 
 
 @dataclass
@@ -83,16 +84,18 @@ class ReflectedSides:
 
 
 def reflected_sides(boundary: list[Vector], first: list[int], second: list[int],
-                    mask: int) -> ReflectedSides:
+                    mask: int, partners: tuple[int,...]) -> ReflectedSides:
     if mask not in (1, 2, 4):
         raise geometry.CircleRetry('The band needs a single reflection plane for its seam.')
     axis = mask.bit_length()-1
     def arc(ring: list[int]) -> list[int]:
-        fixed = [i for i, v in enumerate(ring) if abs(boundary[v][axis]) <= MIRROR_DISTANCE]
+        fixed = [i for i, v in enumerate(ring) if partners[v] == v]
         if len(fixed) != 2:
             raise geometry.CircleRetry('A mirrored band needs two existing vertices on '
                 + 'the symmetry plane on each border. Existing border edges are not split.')
         a, b = fixed
+        if 2*(b-a) != len(ring):
+            raise geometry.CircleRetry('A mirrored band needs equal edge counts on both sides of each fixed border.')
         for indices in (ring[a:b+1], ring[b:]+ring[:a+1]):
             if len(indices) > 2 and all(boundary[v][axis] >= -MIRROR_DISTANCE for v in indices):
                 return indices
@@ -107,12 +110,30 @@ def reflected_sides(boundary: list[Vector], first: list[int], second: list[int],
     return ReflectedSides(axis, lower, upper)
 
 
+@dataclass(frozen=True, slots=True)
+class SectorPoint:
+    """A template point: its fractions along the first and second rims and across the band
+    (native `SectorPoint`)."""
+    first: float
+    second: float
+    across: float
+
+
+@dataclass(frozen=True, slots=True)
+class SectorLayout:
+    """A band template between two rims: its points, quads and the row count it used
+    (native `SectorLayout`)."""
+    points: list[SectorPoint]
+    faces: list[tuple[int,...]]
+    height: int
+
+
 def sector_template(a: int,b: int,rows: int,phase: int,closed: bool,deadline: float | None, span_extra: int | None = None
-                    ) -> tuple[list[tuple[float,float,float]],list[tuple[int,...]],int]:
+                    ) -> SectorLayout:
     changes = abs(a-b)//2
     sectors = min(max(1,changes),min(a,b) if span_extra is not None else max(1,min(a,b)//3))
     height = max(rows,(changes+sectors-1)//sectors,1)
-    uv: list[tuple[float,float,float]] = []
+    uv: list[SectorPoint] = []
     faces: list[tuple[int,...]] = []
     seams: dict[tuple[int,int],int] = {}
     def station(sector: int) -> tuple[int,int]:
@@ -145,12 +166,184 @@ def sector_template(a: int,b: int,rows: int,phase: int,closed: bool,deadline: fl
                 idx = seams[join]
             else:
                 idx = len(uv)
-                uv.append((lo,hi,v))
+                uv.append(SectorPoint(lo,hi,v))
                 if u in (0.,1.):
                     seams[join] = idx
             ids.append(idx)
         faces.extend(tuple(ids[v] for v in f) for f in layout.faces)
-    return uv,faces,height
+    return SectorLayout(uv,faces,height)
+
+
+@dataclass(frozen=True, slots=True)
+class PlaneRows:
+    """A mirror mask and the rows that lie on its planes."""
+    mask: int
+    rows: frozenset[int]
+
+
+@dataclass(frozen=True, slots=True)
+class RimMirror:
+    """A mirror mask and the rim row each rim row reflects onto."""
+    mask: int
+    partners: tuple[int, ...]
+
+    def plane(self) -> PlaneRows:
+        return PlaneRows(self.mask, frozenset(i for i, j in enumerate(self.partners) if i == j))
+
+
+type RimMaps = tuple[RimMirror, ...]
+
+
+def rim_maps(rings: tuple[tuple[int,...],...], reflected: dict[int,dict[int,int]]) -> RimMaps:
+    """Restrict captured source pairings to the fixed borders before layout trials."""
+    if not reflected:
+        return ()
+    rim = tuple(v for ring in rings for v in ring)
+    rows = {v:i for i,v in enumerate(rim)}
+    edges = {(min(a,b),max(a,b)) for ring in rings for a,b in zip(ring,ring[1:]+ring[:1])}
+    result: list[RimMirror] = []
+    for mask,mapping in reflected.items():
+        for a,b in sorted(edges):
+            x,y = mapping[a],mapping[b]
+            if (min(x,y),max(x,y)) not in edges:
+                raise SourceSymmetryError(
+                    f'Fixed border edge {a}–{b} has no matching mirror edge between vertices {x} and {y}.',
+                    (a,b,x,y))
+        result.append(RimMirror(mask,tuple(rows[mapping[v]] for v in rim)))
+    return tuple(result)
+
+
+def seated(points: Sequence[Point], planes: Iterable[PlaneRows]) -> tuple[Point,...]:
+    """Points with the captured on-plane rows placed exactly on their mirror planes.
+
+    The captured pairs decide which side of a plane a vertex is on, even where its
+    coordinate is slightly off. These positions are never published.
+    """
+    placed = list(points)
+    for plane in planes:
+        mask = plane.mask
+        for i in sorted(plane.rows):
+            x,y,z = placed[i]
+            placed[i] = 0. if mask&1 else x,0. if mask&2 else y,0. if mask&4 else z
+    return tuple(placed)
+
+
+def preserves_seam(layout: Patch, axes: tuple[int,...], mirrors: RimMaps) -> bool:
+    """Whether a band's faces stay on one side of each plane, by the captured rim pairs."""
+    return candidate_symmetry.preserves_seam(
+        Patch(layout.boundary,seated(layout.points,(m.plane() for m in mirrors)),layout.faces),axes)
+
+
+def layout_maps(mirrors: RimMaps, layout: Patch, deadline: float | None) -> disk_partners.Maps:
+    def check() -> None:
+        geometry.check_deadline(deadline,'following mirrored band faces')
+    result: list[tuple[int,...]] = []
+    for mirror in mirrors:
+        try:
+            partners = disk_partners.extend_map(mirror.partners,len(layout.points),layout.faces,check,
+                                                band_mask=mirror.mask)
+        except disk_partners.Incompatible:
+            partners = None
+        if partners is None:
+            raise geometry.CircleRetry('The band layout does not preserve mirrored face connectivity.')
+        result.append(partners)
+    return tuple(result)
+
+
+@dataclass(frozen=True, slots=True)
+class Fitted:
+    """A built band and how it compares with others of its band: by its score, which reads
+    folds too, or without one by whether it folds (native `band_build::Fitted`). It has no
+    rating when nothing compared it or time ran out first."""
+    layout: Patch
+    folded: bool
+    rating: fill_rating.Rated | None
+
+    @property
+    def rank(self) -> fill_score.Rank | None:
+        return None if self.rating is None else self.rating.rank
+
+    @property
+    def clean(self) -> bool:
+        return not self.folded and (self.rank is None or self.rank.fit.clean)
+
+    def beats(self, other: 'Fitted') -> bool:
+        if self.rank is None or other.rank is None:
+            return self.folded<other.folded
+        return (self.rank,self.folded)<(other.rank,other.folded)
+
+
+# The most bad corners a placement may have and still be repaired (native `REPAIRABLE_CORNERS`).
+REPAIRABLE_CORNERS = 128
+
+
+@dataclass(frozen=True, slots=True)
+class Unfolded:
+    """A band after fold repair, and whether it still folds (native `band_build::Unfolded`)."""
+    layout: Patch
+    folded: bool
+
+
+# How far around a pole a strip's count change is eased, and in how many rounds.
+SETTLED_RINGS = 1
+SETTLE_ROUNDS = 8
+
+
+def settle_transitions(points: list[Vector], faces: Sequence[tuple[int,...]], fixed: int,
+                       masks: tuple[int,...], partners: disk_partners.Maps, tree: BVHTree,
+                       deadline: float | None) -> None:
+    """Ease the vertices around each pole of a strip over the surface (native
+    `band_build::settle_transitions`). A count change is built on straight rows, where the columns
+    that merge leave faces with nearly straight and nearly closed corners. Each group of eased
+    vertices that touch keeps its places only where they shape its faces better."""
+    neighbors = [set[int]() for _ in points]
+    touching = [list[int]() for _ in points]
+    for f,face in enumerate(faces):
+        for a,b in zip(face,face[1:]+face[:1]):
+            neighbors[a].add(b)
+            neighbors[b].add(a)
+            touching[a].append(f)
+    free = {v for v in range(fixed,len(points)) if neighbors[v] and len(neighbors[v])!=4}
+    for _ in range(SETTLED_RINGS):
+        free |= {w for v in free for w in neighbors[v] if w>=fixed}
+    def shape(cells: Iterable[int]) -> float:
+        return plain_sum([fill_score.cell(tuple((points[v].x,points[v].y,points[v].z) for v in faces[f]),
+                                          tuple(range(len(faces[f])))).worst for f in cells])
+    while free:
+        geometry.check_deadline(deadline,'easing the band transitions')
+        group = [min(free)]
+        free.remove(group[0])
+        for v in group:
+            for w in sorted(neighbors[v]&free):
+                free.remove(w)
+                group.append(w)
+        cells = sorted({f for v in group for f in touching[v]})
+        start,before = [points[v].copy() for v in group],shape(cells)
+        for _ in range(SETTLE_ROUNDS):
+            for v in group:
+                mean = sum((points[w] for w in sorted(neighbors[v])),Vector())/len(neighbors[v])
+                if (hit := nearest_point(tree,mean).location) is not None:
+                    points[v] = hit
+        if shape(cells)>=before:
+            for v,p in zip(group,start,strict=True):
+                points[v] = p
+    disk_partners.fit_partners(points,fixed,masks,partners)
+
+
+@dataclass(frozen=True, slots=True)
+class BorderMatch:
+    """An order of the second border, and its squared distance from the first."""
+    distance: float
+    order: list[int]
+
+
+@dataclass(frozen=True, slots=True)
+class BandAttempt:
+    """One way to join two borders: where the poles sit, the order of the second border, and whether
+    the rows are spaced by arc length."""
+    phase: int
+    second: list[int]
+    opened: bool
 
 
 @dataclass(frozen=True)
@@ -161,38 +354,55 @@ class Band:
     rows: int
     forward: bool
     winding: tuple[tuple[int, int], ...]
-    masks: tuple[int, ...] = ()
+    mirrors: RimMaps = ()
     tangents: tuple[Vector,...] = ()
-    fields: dict[tuple[tuple[int, ...], tuple[int, ...],bool], SurfaceField] = field(
+    # The prepared surface under the fields, by mirror axis, and the fields by their two borders.
+    domains: dict[int | None, band_surface.Domain] = field(default_factory=dict, compare=False, repr=False)
+    fields: dict[tuple[tuple[int, ...], tuple[int, ...]], band_surface.BandField] = field(
         default_factory=dict, compare=False, repr=False)
 
-    borders: tuple[tuple[Point,...],...]=()
-    collar_count: int=0
-    pave_target: float | None=None
+    # How many borders the band has. Rows join two; sector fills join more.
+    border_count: int=2
+    # `source` with its mirror seam exactly on the plane, for the half-band field.
+    seated_source: Patch | None=None
+    # The cached source finishing checks folds on.
+    fold_guide: Surface | None=None
 
     def surface_field(self, lower: list[int], upper: list[int], axis: int | None,
-                      deadline: float | None, cut: bool=False) -> SurfaceField:
-        key = tuple(lower), tuple(upper),cut
+                      deadline: float | None) -> band_surface.BandField:
+        key = tuple(lower), tuple(upper)
         if key not in self.fields:
-            self.fields[key] = band_surface.prepare(self.source, lower, upper, axis, deadline,cut=cut)
+            if axis not in self.domains:
+                self.domains[axis] = band_surface.Domain.of(self.seated_source or self.source, axis, deadline)
+            self.fields[key] = self.domains[axis].field(lower, upper, deadline)
         return self.fields[key]
 
     def plan(self, deadline: float | None, accept: Callable[[Patch],bool],
-             failures: BandRejections, *, allow_paving: bool = True) -> Patch | None:
-        trials = self.strips(deadline,accept,failures,allow_paving=allow_paving)
-        return next((patch for patch in trials if patch is not None),None)
+             failures: BandRejections, *,
+             rate: Callable[[Patch],fill_rating.Rated] | None = None) -> Fitted | None:
+        trials = self.strips(deadline,accept,failures,rate=rate)
+        return next((fitted for fitted in trials if fitted is not None),None)
 
     def strips(self, deadline: float | None, accept: Callable[[Patch],bool],
-               failures: BandRejections, *, allow_paving: bool) -> Iterator[Patch | None]:
-        """Yield control after the closest correspondence, before searching other strips."""
+               failures: BandRejections, *,
+               rate: Callable[[Patch],fill_rating.Rated] | None = None
+               ) -> Generator[Fitted | None,bool | None]:
+        """Yield control after the closest correspondence, before searching other strips. Sending
+        True then ends the search with what it found.
+
+        Rows run either straight between the rims or along the surface. Of each kind the first
+        placement that meets the Surface Fit Target without folding stands, and the better score
+        of the two is used; without any, the best one found. Without `rate` the first placement
+        that does not fold is used."""
         points = [Vector(p) for p in self.first+self.second]
+        sided = [Vector(p) for p in seated(self.first+self.second,(m.plane() for m in self.mirrors))]
         first = list(range(len(self.first)))
         second = list(range(len(self.first), len(points)))
-        candidates: list[tuple[float, list[int]]] = []
+        candidates: list[BorderMatch] = []
         upper_forward = next((b == len(first)+(a-len(first)+1)%len(second)
                               for a,b in self.winding if a>=len(first)), None)
         # Faces traverse the two borders in opposite directions.
-        for reverse in (() if self.borders else (False,True)):
+        for reverse in (False,True):
             if upper_forward is not None and reverse != (upper_forward == self.forward):
                 continue
             direction = second[::-1] if reverse else second
@@ -200,98 +410,101 @@ class Band:
                 geometry.check_deadline(deadline, 'matching protected band borders')
                 candidate = direction[offset:]+direction[:offset]
                 count = max(len(first), len(candidate))
-                distance = (sum((points[a]-points[b]).length_squared
-                                for a, b in zip(first, candidate, strict=True))
+                distance = (plain_sum([(points[a]-points[b]).length_squared
+                                       for a, b in zip(first, candidate, strict=True)])
                             if len(first) == len(candidate) else
-                            sum((point(points, first, i/count)-point(points, candidate, i/count))
-                                .length_squared for i in range(count)))
-                candidates.append((distance, candidate))
-        candidates.sort(key=lambda item: item[0])
-        tree = polygon_tree(self.source.points, self.source.faces)[0] if self.source.faces else None
-        seen: set[tuple[tuple[int,...],tuple[int,...]]] = set()
-        ranked=candidates[:8 if len(first)!=len(second) else 1]
+                            plain_sum([(point(points, first, i/count)-point(points, candidate, i/count))
+                                       .length_squared for i in range(count)]))
+                candidates.append(BorderMatch(distance, candidate))
+        candidates.sort(key=lambda match: match.distance)
+        tree = polygon_tree(self.source.points, self.source.faces).tree if self.source.faces else None
+        seen: set[tuple[bool,tuple[int,...],tuple[int,...]]] = set()
+        ranked=[match.order for match in candidates[:8 if len(first)!=len(second) else 1]]
         phases=range(4 if len(first)!=len(second) else 2 if tree else 1)
         # Compare rim correspondences before spending more time shifting poles on one strip.
-        attempts=((p,row,opened) for p in phases for _,row in ranked
-                  for opened in ((False,True) if p and tree and not self.masks else (False,)))
-        # Reserve time for a surface paving when correspondence searches are expensive.
-        def pavings(tree: BVHTree) -> Iterator[Patch]:
-            borders=self.borders or (self.first,self.second)
-            target=self.pave_target or self.rows*len(points)/2
-            proposals=(batch_band_pave.inset_candidates(borders,target,self.collar_count,self.winding,tree,
-                                                        deadline,self.source,failures.record)
-                       if self.collar_count else
-                       batch_band_pave.candidates(borders,target,self.winding,tree,deadline,
-                                                  self.source,failures.record))
-            for layout in proposals:
-                try:
-                    for axis in range(3):
-                        if 1<<axis in self.masks:
-                            layout=batch_band_pave.mirrored(layout,axis,MIRROR_DISTANCE,deadline)
-                            if layout is None:
-                                break
-                    if layout is None:
-                        failures.record('This layout could not match the enabled mirror symmetry.')
-                        continue
-                    proposal=self.project(layout,None,deadline)
-                    if not accept(proposal):
-                        raise geometry.CircleRetry('The band would worsen a crossing with an unselected face.')
-                    yield proposal
-                    return
-                except geometry.CircleRetry as error:
-                    failures.add(error)
-
-        paved = False
-        stop = None
-        if allow_paving and tree is not None and deadline is not None and len(first)!=len(second):
-            now = monotonic()
-            stop = now + .2*(deadline-now)
-        if tree is not None and not allow_paving and deadline is not None and not self.masks:
-            # Test the closest physical correspondence on both the direct bridge
-            # and the traced surface before rotating the join around the rim.
-            attempts = iter(sorted(attempts,key=lambda case: not (case[0]<=1 and case[1]==ranked[0][1])))
-        for trial,(phase,second,opened) in enumerate(attempts):
-            if trial==1:
-                yield None
-            if trial and not paved and tree is not None and stop is not None and monotonic() >= stop:
-                paved = True
-                proposal = next(pavings(tree), None)
-                if proposal is not None:
-                    yield proposal
-                    return
+        attempts=(BandAttempt(p,row,opened) for p in phases for row in ranked
+                  for opened in ((False,True) if p and tree else (False,)))
+        closest: Fitted | None = None
+        settled: set[bool] = set()
+        refused = {False: Counter[str](), True: Counter[str]()}
+        for trial,attempt in enumerate(attempts):
+            phase,second,opened = attempt.phase,attempt.second,attempt.opened
+            if trial==1 and (yield None):
+                break
+            if (phase>0) in settled:
+                continue
+            # Straight rows between the rims miss a swelling surface at every offset.
+            if phase==0 and closest is not None and not self.mirrors:
+                continue
+            if closest is not None and deadline is not None and monotonic()>=deadline:
+                break
             geometry.check_deadline(deadline, 'matching protected band borders')
             sides = None
-            if self.masks:
+            if self.mirrors:
                 try:
-                    sides = reflected_sides(points, first, second, self.masks[0])
+                    sides = reflected_sides(sided, first, second, self.mirrors[0].mask,
+                                            self.mirrors[0].partners)
                 except geometry.CircleRetry as error:
                     failures.add(error)
                     continue
-                key = (phase,*sides.lower), tuple(sides.upper)
+                key = opened,(phase,*sides.lower),tuple(sides.upper)
                 if key in seen:
                     continue
                 seen.add(key)
+            if opened:
+                solved = self.fields.get((tuple(sides.lower),tuple(sides.upper)) if sides else
+                                         (tuple(first),tuple(second)))
+                # The attempt before this one had no field, or already spaced its rows so.
+                if solved is None or solved.field.folded:
+                    continue
             blends=(False,True) if sides and (len(sides.lower)-len(sides.upper))%2 else (False,)
             for smooth in blends:
                 try:
                     if sides is not None:
-                        layout, mapping = self.construct_reflected(points,first,sides,phase,smooth,deadline)
-                        proposal = self.project(layout,tree,deadline,mapping)
+                        layout = self.construct_reflected(points,first,sides,phase,smooth,opened,deadline)
+                        proposal = self.project(layout,tree,deadline)
                     else:
-                        layout = self.construct(points,first,second,phase,deadline,
-                            self.surface_field(first,second,None,deadline,opened) if tree and phase>0 else None)
+                        layout = self.construct(points,first,second,phase,opened,deadline,
+                            self.surface_field(first,second,None,deadline) if tree and phase>0 else None)
                         proposal = self.project(layout,tree,deadline)
                     if not accept(proposal):
                         raise geometry.CircleRetry('The band would worsen a crossing with an unselected face.')
-                    yield proposal
-                    return
+                    # A placed band stands in for none when time runs out before it is compared.
+                    fitted = Fitted(proposal,True,None)
+                    try:
+                        unfolded = self.unfold(proposal,accept,deadline)
+                        fitted = Fitted(unfolded.layout,unfolded.folded,None)
+                        if rate is not None:
+                            rating = rate(unfolded.layout)
+                            # Every rated placement is recorded, so that a losing one can be examined.
+                            fitted = Fitted(rating.assessed(unfolded.layout,'band placement'),
+                                            unfolded.folded,rating)
+                    except geometry.CalculationLimit:
+                        if closest is not None:
+                            raise
+                    if fitted.clean and rate is None:
+                        yield fitted
+                        return
+                    if closest is None or fitted.beats(closest):
+                        closest = fitted
+                    if fitted.clean:
+                        settled.add(phase>0)
+                        break
                 except geometry.CircleRetry as error:
                     failures.add(error)
-        if tree is not None and allow_paving and not paved:
-            yield from pavings(tree)
+                    refused[phase>0][str(error)] += 1
+                except geometry.CalculationLimit:
+                    if closest is None:
+                        raise
+                    break
+        for traced,reasons in refused.items():
+            if reasons:
+                candidate_audit.refusal('refused band placements',reasons,rows=self.rows,kind=float(traced))
+        if closest is not None:
+            yield closest
 
     def construct_reflected(self, boundary: list[Vector], first: list[int], sides: ReflectedSides,
-                            phase: int, smooth: bool, deadline: float | None) -> tuple[Patch,tuple[int,...]]:
+                            phase: int, smooth: bool, opened: bool, deadline: float | None) -> Patch:
         """Construct an open half-strip and reflect it, sharing both plane seams.
 
         Both source rims must already contain the two seam endpoints. No source edge
@@ -302,14 +515,16 @@ class Band:
         width, end = len(lower)-1, len(upper)-1
         rim_end = end
         end += abs(width-end)%2
-        uv,faces,height = sector_template(width,end,self.rows,phase,False,deadline)
+        sectors = sector_template(width,end,self.rows,phase,False,deadline)
+        faces, height = sectors.faces, sectors.height
         surface = self.surface_field(lower, upper, axis, deadline) if self.source.faces else None
         points = [p.copy() for p in boundary]
         indices: list[int] = []
         folded_corner = None
         seam: set[int] = set()
-        for lo,hi,v in uv:
-            u = (1-v)*lo+v*hi
+        for station in sectors.points:
+            v = station.across
+            u = (1-v)*station.first+v*station.second
             geometry.check_deadline(deadline, 'constructing mirrored band rows')
             turn = end!=rim_end and u==1 and v==1
             if end!=rim_end:
@@ -324,7 +539,7 @@ class Band:
                     t = u*(len(rows)-1)
                     i = int(t)
                     return boundary[rows[i]]*(1-(t-i))+boundary[rows[min(i+1,len(rows)-1)]]*(t-i)
-                position = (band_surface.sample(surface,u,v,deadline) if surface is not None else
+                position = (band_surface.sample(surface,u,v,opened,deadline) if surface is not None else
                             arc(lower)*(1-v)+arc(upper)*v)
                 if u in (0., 1.):
                     position[axis] = 0.
@@ -339,17 +554,7 @@ class Band:
         half = [tuple(indices[i] for i in face) for face in faces]
         if not forward:
             half = [tuple(reversed(face)) for face in half]
-        mirrored: dict[int,int] = {}
-        for start,count,anchor in ((0,len(first),lower[0]),
-                                   (len(first),len(boundary)-len(first),upper[0])):
-            for i in range(count):
-                v=start+i
-                partner=start+(2*(anchor-start)-i)%count
-                expected=boundary[v].copy()
-                expected[axis]=-expected[axis]
-                if (expected-boundary[partner]).length>MIRROR_DISTANCE:
-                    raise geometry.CircleRetry('The two sides of a fixed border have different vertex spacing across the mirror plane.')
-                mirrored[v]=partner
+        mirrored = dict(enumerate(self.mirrors[0].partners))
         for i in range(len(boundary), len(points)):
             if i in seam:
                 mirrored[i] = i
@@ -384,7 +589,7 @@ class Band:
                 for a,b in zip(f,f[1:]+f[:1]):
                     neighbors[a].add(b)
                     neighbors[b].add(a)
-            tree = polygon_tree(self.source.points,self.source.faces)[0] if self.source.faces else None
+            tree = polygon_tree(self.source.points,self.source.faces).tree if self.source.faces else None
             for _ in range(30):
                 geometry.check_deadline(deadline,'spacing the mirrored strip')
                 old = points.copy()
@@ -394,7 +599,7 @@ class Band:
                     pt = (old[v]+sum((old[j] for j in adjacent),Vector())/len(adjacent))*.5
                     if v in seam:
                         pt[axis] = 0.
-                    if tree is not None and (near := nearest_point(tree,pt)[0]) is not None:
+                    if tree is not None and (near := nearest_point(tree,pt).location) is not None:
                         pt = near
                     if v in seam:
                         pt[axis] = 0.
@@ -403,17 +608,20 @@ class Band:
                     reflected[axis] = -reflected[axis]
                     points[mirrored[v]] = reflected
         faces = half+[tuple(mirrored[i] for i in candidate_symmetry.reversed_winding(face)) for face in half]
-        return Patch(len(boundary), tuple((p.x, p.y, p.z) for p in points), tuple(faces)), tuple(mirrored[i] for i in range(len(points)))
+        return Patch(len(boundary), tuple((p.x, p.y, p.z) for p in points), tuple(faces))
 
     def construct(self, boundary: list[Vector], first: list[int], second: list[int],
-                  phase: int, deadline: float | None, surface: SurfaceField | None = None) -> Patch:
+                  phase: int, opened: bool, deadline: float | None,
+                  surface: band_surface.BandField | None = None) -> Patch:
         a,b = len(first),len(second)
         odd = abs(a-b)%2
-        uv,raw,_ = sector_template(a,b+odd,self.rows,phase,True,deadline)
+        sectors = sector_template(a,b+odd,self.rows,phase,True,deadline)
+        raw = sectors.faces
         points = boundary.copy()
         ids: list[int] = []
-        for lo,hi,v in uv:
-            hi = min(1.,hi*(b+odd)/b)
+        for station in sectors.points:
+            lo,v = station.first,station.across
+            hi = min(1.,station.second*(b+odd)/b)
             if v==0:
                 idx = first[round(lo*a)%a]
             elif v==1:
@@ -429,21 +637,17 @@ class Band:
                     da = da.normalized()*d.length if da.length_squared>1e-12 else d
                     db = -db.normalized()*d.length if db.length_squared>1e-12 else d
                     pt += v*(1-v)*((1-v)*(da-d)-v*(db-d))
-                points.append(band_surface.sample(surface,(1-v)*lo+v*hi,v,deadline) if surface is not None else pt)
+                points.append(band_surface.sample(surface,(1-v)*lo+v*hi,v,opened,deadline) if surface is not None else pt)
             ids.append(idx)
         faces = [tuple(dict.fromkeys(ids[i] for i in (f if self.forward else f[::-1]))) for f in raw]
         return Patch(len(boundary),tuple((p.x,p.y,p.z) for p in points),tuple(faces))
 
-    def project(self, layout: Patch, tree: BVHTree | None, deadline: float | None,
-                constructed: tuple[int,...] | None = None) -> Patch:
+    def project(self, layout: Patch, tree: BVHTree | None, deadline: float | None, *,
+                repairs: bool = True) -> Patch:
+        """Put a band on its source surface, unless `tree` is none, and check it. With `repairs`
+        a band that fails the shape checks may be repaired first."""
         points = [Vector(p) for p in layout.points]
-        reflected = candidate_symmetry.reflection_maps(layout, self.masks if constructed is None else self.masks[1:], MIRROR_DISTANCE,
-                                                       deadline)
-        if reflected is None:
-            raise geometry.CircleRetry('The band layout does not preserve '
-                                       + 'mirrored face connectivity.')
-        if constructed is not None:
-            reflected = (constructed,*reflected)
+        reflected = layout_maps(self.mirrors,layout,deadline)
         if tree is not None:
             for face in layout.faces:
                 if len(face)!=4:
@@ -467,16 +671,20 @@ class Band:
             geometry.check_deadline(deadline, 'projecting the protected band')
             if tree is None:
                 continue
-            hit, _, _, _ = nearest_point(tree,points[i])
+            hit = nearest_point(tree,points[i]).location
             if hit is None:
                 raise geometry.CircleRetry('The new band could not be projected onto its source '
                                            + 'surface.')
             points[i] = hit
         proposed = symmetry.project_correspondence(
             {i: points[i] for i in range(layout.boundary, len(points))},
-            tuple((mask, dict(enumerate(mapping))) for mask, mapping in zip(
-                self.masks, reflected, strict=True)), lambda i: (*layout.points[i], i))
+            tuple(symmetry.MaskMapping(mirror.mask, dict(enumerate(mapping))) for mirror, mapping in zip(
+                self.mirrors, reflected, strict=True)),
+            lambda i: symmetry.OrbitOrder(layout.points[i], i))
         points = [proposed.get(i, p) for i, p in enumerate(points)]
+        if tree is not None:
+            settle_transitions(points,layout.faces,layout.boundary,
+                               tuple(mirror.mask for mirror in self.mirrors),reflected,tree,deadline)
         edges: dict[frozenset[int], list[int]] = {}
         for face in layout.faces:
             if len(face) not in (3,4):
@@ -488,19 +696,47 @@ class Band:
                 or any(len(starts) == 2 and starts[0] == starts[1] for starts in edges.values())):
             raise geometry.CircleRetry('The proposed band could not join every edge with a consistent '
                                        + 'face orientation.')
-        if self.borders:
+        if self.border_count>2:
             if sum(len(starts)==1 for starts in edges.values())!=layout.boundary or any(len(v)>2 for v in edges.values()):
                 raise geometry.CircleRetry('The proposed band leaves an unintended opening or puts more '
                                            + 'than two faces on a join edge.')
         candidate=Patch(layout.boundary,tuple((p.x,p.y,p.z) for p in points),layout.faces)
         finished=batch_patch.checked(candidate,None,deadline)
-        if finished is None and tree is not None and not self.masks:
+        # Rows crowded or sheared beside a sharply turning rim fail the shape checks or fold into
+        # one another.
+        if (repairs and self.fold_guide is not None
+                and (finished is None or not triangles_clear(finished,deadline))):
+            repaired=unfold(points,layout.boundary,[GuidedFaces(self.fold_guide,layout.faces)],
+                            tuple(mirror.mask for mirror in self.mirrors),reflected,deadline,
+                            most=REPAIRABLE_CORNERS)
+            if repaired is not None:
+                candidate=Patch(layout.boundary,tuple((p.x,p.y,p.z) for p in repaired.points),layout.faces)
+                finished=batch_patch.checked(candidate,None,deadline)
+        if finished is None and tree is not None and not self.mirrors:
             finished=repair_folded_quads(candidate,deadline)
         if finished is None:
             raise geometry.CircleRetry('A face in the proposed band failed the shape checks after fitting '
                                        + 'to the surface.')
         validate_surface(finished,deadline)
-        return finished
+        return replace(finished,evidence=layout.evidence)
+
+    def unfold(self, layout: Patch, accept: Callable[[Patch],bool], deadline: float | None) -> Unfolded:
+        """Remove the folds finishing would refuse, or keep `layout` when that fails or its
+        repair breaks another band check (native `Band::unfold`)."""
+        if self.fold_guide is None or not fold_corners(layout,self.fold_guide,deadline):
+            return Unfolded(layout,False)
+        fixed=unfold([Vector(p) for p in layout.points],layout.boundary,
+                      [GuidedFaces(self.fold_guide,layout.faces)],tuple(mirror.mask for mirror in self.mirrors),
+                      layout_maps(self.mirrors,layout,deadline),deadline,most=REPAIRABLE_CORNERS)
+        if fixed is not None and not fixed.folded:
+            repaired=Patch(layout.boundary,tuple((p.x,p.y,p.z) for p in fixed.points),layout.faces,evidence=layout.evidence)
+            try:
+                validate_surface(repaired,deadline)
+                if accept(repaired):
+                    return Unfolded(repaired,False)
+            except geometry.CircleRetry:
+                pass
+        return Unfolded(layout,True)
 
 
 @dataclass(frozen=True)
@@ -510,12 +746,13 @@ class Relax:
     fixed: tuple[int, ...]
     movable: tuple[int, ...]
     scale: float
-    maps: tuple[tuple[int, dict[int, int]], ...] = ()
+    maps: tuple[symmetry.MaskMapping[int], ...] = ()
 
     def plan(self, deadline: float | None, status: ProjectionStatus) -> Patch:
         try:
-            result = physical_relax.smooth(self.layout,tuple(mask for mask,_ in self.maps),
-                deadline,self.fixed)
+            result = physical_relax.smooth(self.layout,tuple(entry.mask for entry in self.maps),
+                deadline,self.fixed,partners=tuple(tuple(entry.mapping[v] for v in range(len(self.layout.points)))
+                                                   for entry in self.maps))
         except geometry.CircleRetry as error:
             # The equilibrium solve can still find a valid step on a poor starting surface.
             event('band_smoothing_unavailable', reason=str(error))
@@ -527,13 +764,13 @@ class Relax:
         tolerance = max(self.scale*1e-6, 1e-12)
         context = diffusion.Context()
         context.extend(list(self.layout.points),
-                       [(i, list(self.neighbors[i])) for i in self.movable])
+                       [diffusion.SourceRow(i, list(self.neighbors[i])) for i in self.movable])
         targets = fixed.copy()
         if self.movable:
             targets.update(context.solve_positions(list(self.movable), fixed, tolerance, deadline))
         reach = (max((p-points[i]).length for i, p in targets.items())
                  +self.scale*.05)
-        tree, _ = polygon_tree(self.layout.points, self.layout.faces)
+        tree = polygon_tree(self.layout.points, self.layout.faces).tree
         normals = [polygon_normal([points[i] for i in face]) for face in self.layout.faces]
         areas = [trials.area([points[i] for i in face]) for face in self.layout.faces]
         status.spatial_relax = True
@@ -544,13 +781,14 @@ class Relax:
             proposed = {i: points[i]+(targets[i]-points[i])*fraction for i in self.movable}
             for i, point in proposed.items():
                 geometry.check_deadline(deadline, 'projecting the relaxed band')
-                hit, _, _, distance = nearest_point(tree,point)
+                found = nearest_point(tree,point)
+                hit, distance = found.location, found.distance
                 if hit is None or distance is None or reach == 0 or distance > reach:
                     missed += 1
                 else:
                     proposed[i] = point+(hit-point)
             proposed = symmetry.project_correspondence(proposed, self.maps,
-                                                         lambda i: (*self.layout.points[i], i))
+                lambda i: symmetry.OrbitOrder(self.layout.points[i], i))
             polygons = [[proposed.get(i, points[i]) for i in face] for face in self.layout.faces]
             failure = next((failure for polygon, normal, area in zip(polygons, normals, areas)
                 if (failure := geometry.polygon_failure(polygon, normal, area, deadline))
@@ -574,15 +812,34 @@ class Relax:
 
 
 def report_steps(steps: Sequence[NativeBandStep]) -> None:
-    for fraction,failed in steps:
-        event('band_step_rejected',fraction=fraction,reason=failed or 'The relaxed band folds.')
+    for step in steps:
+        event('band_step_rejected',fraction=step.fraction,reason=step.refusal or 'The relaxed band folds.')
 
 
-type Surroundings = tuple[Moved,tuple[int,list[int],float] | None,BaseException | None]
+@dataclass(frozen=True, slots=True)
+class Surroundings:
+    """What relaxing a fill's surroundings did: the vertices it moved, a projection failure
+    of the surroundings and any other refusal of them."""
+    moved: Moved
+    failure: ProjectionFailure | None
+    refusal: BaseException | None
+
+    @classmethod
+    def of[R](cls, relaxation: NativeRelaxation[R]) -> 'Surroundings':
+        failure = relaxation.failure
+        return cls(relaxation.moved,None if failure is None else ProjectionFailure.from_native(failure),
+                   relaxation.refusal)
 
 
-def relaxed_band(relaxed: Callable[[], NativeBandRelaxation], status: ProjectionStatus,
-                 constraints: Constraints) -> tuple[Region,Surroundings]:
+@dataclass(frozen=True, slots=True)
+class RelaxedBand:
+    """A band the Rust helper relaxed between its fixed rims, and its surroundings."""
+    region: Region
+    surroundings: Surroundings
+
+
+def relaxed_band(relaxed: Callable[[], NativeRelaxation[NativeBandRelaxed]],
+                 status: ProjectionStatus, constraints: Constraints) -> RelaxedBand:
     """Report a band the Rust helper relaxed between its fixed rims, with its surroundings.
 
     `relaxed` returns the result of the request's one Rust helper call
@@ -592,7 +849,7 @@ def relaxed_band(relaxed: Callable[[], NativeBandRelaxation], status: Projection
     engine = current_engine()
     assert engine is not None
     try:
-        completed,moved,failure,refusal = relaxed()
+        relaxation = relaxed()
     except TimeoutError as error:
         raise geometry.CalculationLimit('relaxing the selected band') from error
     except engine.ReflectionError as error:
@@ -609,45 +866,47 @@ def relaxed_band(relaxed: Callable[[], NativeBandRelaxation], status: Projection
             status.spatial_relax = True
             status.projection_started = details.projection_started
         raise boundary.native_refusal(error) from error
+    completed = relaxation.relaxed
     report_steps(completed.steps)
     status.spatial_relax = True
     status.projection_started = completed.started
-    status.band_shape_fraction=min(status.band_shape_fraction,completed.shape_fraction)
     status.missed += completed.missed
     status.relaxation_fraction = min(status.relaxation_fraction,completed.fraction)
-    return (Region(tuple(completed.rim),tuple(completed.faces),(),(),(),dict(completed.positions())),
-            (moved,failure,refusal))
+    return RelaxedBand(Region(tuple(completed.rim),tuple(completed.faces),(),(),{},
+                              position_map(completed.positions())),Surroundings.of(relaxation))
 
 
 def relax_band(data: MeshData, bands: tuple[SourceBand, ...],
                deadline: float | None,
-               status: ProjectionStatus, goal: GoalShape,
-               constraints: Constraints | None, initial: dict[int, Vector],
-               _surroundings: tuple[int,bool]) -> tuple[Region,Surroundings | None]:
+               status: ProjectionStatus,
+               constraints: Constraints | None, initial: dict[int, Vector]) -> Region:
     """Relax a selected annulus between its fixed rims (Python Code Only).
 
     The Rust helper also relaxes the surroundings (`relaxed_band`); Python Code Only
-    relaxes only the annulus and returns `None` for them.
+    relaxes only the annulus.
     """
     if constraints is not None and constraints.maps:
-        _ = region_input.images(data, tuple((rings[0], faces) for rings, faces in bands),
+        _ = region_input.images(data, tuple(SourceRegion(band.rims[0], band.faces) for band in bands),
                                 constraints.maps, deadline)
         bands = bands[:1]
     elif len(bands) != 1:
         raise geometry.SeparatePatches('Select one patch at a time. Additional selected patches '
-                                  + 'must be matching copies under mesh symmetry.')
+                                  + 'must be matching copies under mesh symmetry.',
+                                  boundary.smaller_patches(data, [band.faces for band in bands]))
     data.index()
     source = data.source
     result: dict[int, tuple[float, float, float]] = {}
     all_faces: set[int] = set()
     all_rims: set[int] = set()
-    for rings, faces in bands:
+    for band in bands:
+        rings, faces = band.rims, band.faces
         geometry.check_deadline(deadline, 'relaxing the selected band')
         vertices = {v for f in faces for v in integer_list(data.corners(f))}
         fixed = {v for ring in rings for v in ring}
         boundary.require_visible(data, vertices)
-        if constraints is not None and constraints.protected(vertices):
-            raise geometry.CircleRetry(boundary.HIDDEN_CONTACT)
+        protected = set[int]() if constraints is None else constraints.protected(vertices)
+        if protected:
+            raise boundary.hidden_contact(data, protected)
         ordered = sorted(vertices)
         indices = {v: i for i, v in enumerate(ordered)}
         movable = tuple(indices[v] for v in ordered if v not in fixed
@@ -671,24 +930,15 @@ def relax_band(data: MeshData, bands: tuple[SourceBand, ...],
             tuple(tuple(indices[n] for n in integer_list(data.neighbors(v)))
                   if indices[v] in moving else () for v in ordered),
             tuple(indices[v] for v in sorted(fixed)), movable, spacing,
-            tuple((mask, {indices[v]: indices[other] for v, other in mapping.items()})
-                  for mask, mapping in maps))
+            tuple(symmetry.MaskMapping(entry.mask, {indices[v]: indices[other]
+                                                    for v, other in entry.mapping.items()})
+                  for entry in maps))
         completed = captured.plan(deadline, status)
-        if goal!='ORIGINAL':
-            local=tuple(tuple(indices[v] for v in ring) for ring in rings)
-            members=set(faces)
-            shape_source=data.updated({v:(p.x,p.y,p.z) for v,p in initial.items()})
-            baseline=source_repair.exterior_contacts(shape_source,members,deadline)
-            def clear(candidate: Patch) -> bool:
-                moved=shape_source.updated({ordered[i]:candidate.points[i] for i in movable})
-                return not source_repair.worsened(baseline,source_repair.exterior_contacts(moved,members,deadline))
-            completed,fraction=batch_band_goal.shape(completed,local,([points[v] for v in f] for f in layout.faces),
-                                                     goal,deadline,clear)
-            status.band_shape_fraction=min(status.band_shape_fraction,fraction)
         result.update((ordered[i], completed.points[i]) for i in movable)
         all_faces.update(faces)
         all_rims.update(v for ring in rings for v in ring)
-    return Region(tuple(sorted(all_rims)), tuple(sorted(all_faces)), (), (), (), result),None
+    return Region(tuple(sorted(all_rims)), tuple(sorted(all_faces)), (), (), {}, result)
+
 
 
 def repair_folded_quads(layout: Patch,deadline: float | None) -> Patch | None:
@@ -744,26 +994,6 @@ def validate_surface(layout: Patch, deadline: float | None) -> None:
         raise geometry.CircleRetry('The band intersects itself between its fixed rims.')
 
 
-def shape_replacement(data: MeshData, band: SourceBand, layout: Patch, goal: GoalShape, status: ProjectionStatus,
-                      deadline: float | None) -> Patch:
-    rings,faces=band
-    start=0
-    local: list[tuple[int,...]]=[]
-    for ring in rings:
-        local.append(tuple(range(start,start+len(ring))))
-        start+=len(ring)
-    source=([data.point(v) for v in integer_list(data.corners(f))] for f in sorted(faces))
-    rim=tuple(v for r in rings for v in r)
-    members=set(faces)
-    @cache
-    def baseline() -> source_repair.Contacts:
-        return source_repair.exterior_contacts(data,members,deadline)
-    shaped,fraction=batch_band_goal.shape(layout,tuple(local),
-                                 source,goal,deadline,lambda p:source_repair.layout_clear(data,rim,members,p,deadline,baseline))
-    status.band_shape_fraction=min(status.band_shape_fraction,fraction)
-    return shaped
-
-
 def require_quad_perimeter(rings: tuple[tuple[int,...],...], allow_tris: bool) -> None:
     edges=sum(map(len,rings))
     if edges%2 and not allow_tris:
@@ -779,76 +1009,171 @@ def sector_rims(rings: Sequence[Sequence[int]]) -> bool:
     return len(rings)==2 and max(map(len,rings))>3*min(map(len,rings))
 
 
-type Outcome = tuple[Patch | geometry.CircleRetry | geometry.CalculationLimit | None,bool]
-# `band_sectors.contender`, supplied by callers that let sector layouts compete:
-# (source, rings, faces, density, scan, seam axes, exterior check, flow, deadline).
-type SectorSearch = Callable[[MeshData,Sequence[Sequence[int]],Sequence[int],float,int,tuple[int,...],
-                              Callable[[Patch],bool],Outside,float | None],tuple[Patch | None,bool]]
+@dataclass(frozen=True, slots=True)
+class Contender:
+    """The sector search's best fill, if any, and whether the deadline limited it
+    (native `band_sectors::Contender`)."""
+    fit: Fitted | None
+    stopped: bool
 
 
-def race(strips: Iterator[Patch | None], sectors: Callable[[],tuple[Patch | None,bool]],
-         status: ProjectionStatus) -> list[Outcome]:
-    """The strip and sector layouts for one row count, each marked whether it is the
-    sector layout (native `band_build::prepare`).
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    """One row count's fit or failure, and whether the sector search produced it
+    (native `band_build::Outcome`)."""
+    result: Fitted | geometry.CircleRetry | geometry.CalculationLimit | None
+    from_sectors: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Raced:
+    """The fits for one row count, and whether the sector search ran to its end and found
+    nothing."""
+    outcomes: list[Outcome]
+    exhausted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReflectedCopy:
+    """A fitted layout to reflect across the planes in `mask` onto a mirrored band."""
+    mask: int
+    layout: Patch
+
+
+@dataclass(frozen=True, slots=True)
+class SectorBand:
+    """The band a sector search fills (native `band_sectors::SectorBand`)."""
+    rings: tuple[tuple[int,...],...]
+    faces: tuple[int,...]
+    # The band's surface, its fixed borders first.
+    source: Patch
+    # The surface the cuts follow: `source` with its mirror seam exactly on the plane.
+    seated: Patch
+    # The border edges as the new faces run along them.
+    winding: tuple[tuple[int,int],...]
+    mirrors: RimMaps
+    # Rows kept beside every border.
+    collars: int
+
+
+# `band_sectors.contender`, supplied by callers whose bands sector layouts may fill:
+# (source, band, face target and its count, scoring request, scan, seam axes, surface to score
+# against, exterior check, flow, deadline).
+type SectorSearch = Callable[[MeshData,SectorBand,FaceTarget,float,fill_score.Request,
+                              Scan,tuple[int,...],Surface | None,Callable[[Patch],bool],Outside,float | None],Contender]
+
+
+def full_rows(first: Sequence[Point], second: Sequence[Point], faces: float) -> float:
+    """The rows between two rims at full resolution: those of a band of `faces` faces, or on an
+    empty bridge (no faces) the mean gap over the first rim's edge length (native `full_rows`)."""
+    if faces:
+        return 2*faces/(len(first)+len(second))
+    lower,upper = [Vector(p) for p in first],[Vector(p) for p in second]
+    perimeter = plain_sum([(a-b).length for a,b in zip(lower,lower[1:]+lower[:1])])
+    return plain_sum([min((a-b).length for b in upper) for a in lower])/max(perimeter,1e-20)
+
+
+def nominal_rows(full: float, density: float, rim: int) -> int:
+    """The row count a band of `rim` border edges starts from at `density` times `full` rows."""
+    return max(1,min(65536//rim,round(full*density)))
+
+
+def level_spacings(data: MeshData, rings: tuple[tuple[int,...],...], faces: frozenset[int],
+                   positions: dict[int,Vector], coarseness: Coarseness, materials: bool) -> list[int]:
+    """The row spacings Automatic compares on a band, coarsest first. Levels that round to
+    the same row count plan the same band unless its materials are filled apart, so only
+    the finest of them is kept (native `band_plan`)."""
+    rim = sum(map(len,rings))
+    spacings = [row_spacing(level) for level in alternatives(coarseness,rim)]
+    if materials or len(spacings)==1:
+        return spacings
+    points = [[(p.x,p.y,p.z) for v in ring for p in (placed(data,v,positions),)] for ring in rings]
+    full = full_rows(points[0],[p for ring in points[1:] for p in ring],
+                     target_count(FaceTarget(1.,Reference.BORDER),data,faces) if faces else 0.)
+    finest = {nominal_rows(full,1./spacing,rim):spacing for spacing in spacings}
+    return sorted(finest.values(),reverse=True)
+
+
+def race(strips: Generator[Fitted | None,bool | None], sectors: Callable[[float | None],Contender],
+         deadline: float | None, status: ProjectionStatus) -> Raced:
+    """The strip and sector layouts for one row count (native `band_build::prepare`).
 
     Try sectors before exhausting the alternative strip placements. Both
     completed fits are scored by the caller, the strip first so it wins a tie. A
     sector failure beside a fitted strip only removes a contender.
     """
     first_only = fill_refinement.first_only.get()
-    fitted: Patch | geometry.CircleRetry | geometry.CalculationLimit | None
+    fitted: Fitted | geometry.CircleRetry | geometry.CalculationLimit | None
     try:
         fitted = next(strips,None)
     except (geometry.CalculationLimit,geometry.CircleRetry) as error:
         fitted = error
-    other: Patch | geometry.CircleRetry | geometry.CalculationLimit | None
+    other: Fitted | geometry.CircleRetry | geometry.CalculationLimit | None
     try:
-        other,stopped = sectors()
+        # A search beside a fitted strip leaves time to score and finish what was found.
+        found = sectors(fill_refinement.fraction(deadline,fill_refinement.SEARCH_SHARE) if isinstance(fitted,Fitted) else deadline)
+        other,stopped = found.fit,found.stopped
     except (geometry.CalculationLimit,geometry.CircleRetry) as error:
         other,stopped = error,False
-    if fitted is None and not (isinstance(other,Patch) and (first_only or fill_refinement.finished())):
+    if fitted is None:
         try:
-            fitted = next(strips,None)
+            # With a sector fill and the refinement over, only the strip already placed competes.
+            fitted = strips.send(isinstance(other,Fitted) and (first_only or fill_refinement.finished()))
+        except StopIteration:
+            pass
         except (geometry.CalculationLimit,geometry.CircleRetry) as error:
             fitted = error
     status.search_limited |= stopped and not first_only
     if (isinstance(fitted,geometry.CalculationLimit)
             or isinstance(other,geometry.CalculationLimit)):
         status.search_limited |= not first_only
-    if isinstance(fitted,Patch) and isinstance(other,Patch):
-        return [(fitted,False),(other,True)]
-    if isinstance(fitted,Patch):
-        return [(fitted,False)]
-    if isinstance(other,Patch):
-        return [(other,True)]
+    exhausted = other is None and not stopped
+    if isinstance(fitted,Fitted) and isinstance(other,Fitted):
+        return Raced([Outcome(fitted,False),Outcome(other,True)],exhausted)
+    if isinstance(fitted,Fitted):
+        return Raced([Outcome(fitted,False)],exhausted)
+    if isinstance(other,Fitted):
+        return Raced([Outcome(other,True)],exhausted)
     if isinstance(other,geometry.CircleRetry):
-        return [(fitted if isinstance(fitted,BaseException) else other,False)]
-    return [(fitted,False)]
+        return Raced([Outcome(fitted if isinstance(fitted,BaseException) else other,False)],exhausted)
+    return Raced([Outcome(fitted,False)],exhausted)
 
 
 def replacement(data: MeshData, rings: tuple[tuple[int, ...], ...], faces: frozenset[int],
                 capture: Callable[[tuple[int, ...]], Donor], deadline: float | None,
-                status: ProjectionStatus, _goal: GoalShape,
-                positions: dict[int, Vector], masks: tuple[int, ...] = (),
-                allow_tris: bool = False, copy: tuple[int,Patch] | None = None, *, requested_rows: int | None = None,
-                density: float | None = None, sectors: SectorSearch | None = None,
-                alternate_rows: bool = True, widen: bool = True) -> Region:
+                status: ProjectionStatus,
+                positions: dict[int, Vector], mirrors: RimMaps = (),
+                allow_tris: bool = False, copy: ReflectedCopy | None = None, *, requested_rows: int | None = None,
+                density: FaceTarget | None = None, sectors: SectorSearch | None = None,
+                alternate_rows: bool = True, widen: bool = True,
+                source_maps: Maps = (), meet_target: bool = False,
+                interval: density_policy.DensityBounds | None = None) -> Region:
     """Plan protected-island replacement and its complete removal/attribute footprint.
 
-    `density` overrides the face-count factor the status requests (a material domain's
-    share of the patch's density). As in native `band_build::prepare`, `sectors`
-    (native `allow_sectors`) lets the sector layouts compete with the strip on uneven
-    rims at the first row count, `alternate_rows`
+    `density` overrides the face target the status requests (a material domain's
+    share of the patch's density). As in native `band_build::prepare`, the `sectors` layouts
+    compete with the strip on uneven rims at the first row count, are the only fills of a band
+    with more than two borders and the last resort of one with two. `alternate_rows`
     lets a requested row count fall back to the nearest count that fits, and `widen`
-    extends a strip search past the nominal rows when none of those fit."""
+    extends a strip search past the nominal rows when none of those fit. `source_maps`
+    are the captured mirror maps behind `mirrors`. With `meet_target` the rows are chosen to meet
+    the Surface Fit Target, with more of them where the band swells. `interval` bounds the count
+    of a Denser or Looser step."""
     if density is None:
-        density = (status.density_search_target(status.density_factor)
+        density = (FaceTarget(status.density_search_target(status.density_factor),Reference.SOURCE)
                    if status.density_factor is not None
-                   else 1./max(1,status.coarse_spacing) if not status.coarse_auto else 1.)
+                   else FaceTarget(1.,Reference.BORDER).spaced(row_spacing(status.coarseness)))
     require_quad_perimeter(rings,allow_tris)
     geometry.check_deadline(deadline, 'preparing the protected band')
     data.index()
     rim = tuple(v for ring in rings for v in ring)
+    row_limit = 131072//len(rim)
+    if requested_rows is not None and not 1<=requested_rows<=row_limit:
+        raise geometry.CircleRetry(
+            f'The band has {len(rim)} border edges. This fill supports at most 131,072 border edges.'
+            if row_limit==0 else
+            f'This band has {len(rim)} border edges and was asked to use {requested_rows} rows. It '
+            + f'supports 1 to {row_limit} rows.')
     rows = {v: i for i, v in enumerate(rim)}
     facts = boundary.Facts.capture(data,set(faces)) if faces else boundary.Facts(set(),set(),set())
     available = facts.boundary if faces else set(range(len(data.source.edges)))
@@ -874,106 +1199,164 @@ def replacement(data: MeshData, rings: tuple[tuple[int, ...], ...], faces: froze
                     tangents[rows[b]] += direction
     if not faces:
         directed = [(b,a,e) for a,b,e in directed]
-    forward = next((b==rings[0][(rings[0].index(a)+1)%len(rings[0])]
-                    for a,b,e in directed if e in barriers and a in rings[0]),True)
-    winding = tuple((rows[a], rows[b]) for a, b, e in directed if e in barriers)
+    # The new faces take one direction along each border, even where a source normal is flipped.
+    matching: list[bool] = []
+    sides: list[tuple[int,int]] = []
+    for ring in rings:
+        following = dict(zip(ring,ring[1:]+ring[:1]))
+        votes = [(following[a]==b,(a,b)) for a,b,e in directed if e in barriers and a in following]
+        matching.append(settled(vote for vote,_ in votes))
+        sides.extend((rows[a],rows[b]) if vote==matching[-1] else (rows[b],rows[a]) for vote,(a,b) in votes)
+    forward,winding = matching[0],tuple(sides)
     donor = capture(tuple(sorted(adjacent)))
     result = Region(rim, tuple(sorted(faces)), tuple(sorted(facts.edges-barriers)),
         tuple(sorted(facts.vertices-set(rim))),
-        tuple((e, len(data.edge_faces.at(e)) + int(not faces)) for e in sorted(barriers)), {}, donor=donor)
+        {e: len(data.edge_faces.at(e)) + int(not faces) for e in sorted(barriers)}, {}, donor=donor)
     try:
         if positions:
             donor.reposition(sorted(facts.vertices), positions)
         # Keep both fixed borders as the source prefix so field construction can
         # follow vertex identity even where several vertices occupy the same area.
-        source_rows = rim + tuple(sorted(facts.vertices-set(rim)))
+        current = data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()}) if positions else data
+        shape = current.surface(faces)
+        polygons = shape.polygons()
+        source_rows = rim + tuple(sorted({v for f in polygons for v in f}-set(rim)))
         local = {v:i for i,v in enumerate(source_rows)}
-        original = Patch(len(rim), tuple((p.x,p.y,p.z) for v in source_rows
-            for p in (placed(data,v,positions),)), tuple(tuple(local[v] for v in
-            integer_list(data.corners(f))) for f in sorted(faces)))
+        original = Patch(len(rim), tuple((p.x,p.y,p.z) for v in source_rows for p in (shape.data.point(v),)),
+                         tuple(tuple(local[v] for v in f) for f in polygons))
+        # One pairing row per plane for the whole source, not only its rims.
+        pairs = axis_maps(source_maps)
+        planes = tuple(
+            PlaneRows(mirror.mask,frozenset(i for i,v in enumerate(source_rows) if pairs[axis].get(v)==v))
+            for mirror in mirrors
+            if mirror.mask in (1,2,4) and (axis := mirror.mask.bit_length()-1) in pairs)
+        seated_source = (Patch(original.boundary,seated(original.points,planes),original.faces)
+                         if planes and faces else None)
         def points(ring: tuple[int, ...]) -> tuple[Point, ...]:
             return tuple((p.x, p.y, p.z) for v in ring
                          for p in (placed(data, v, positions),))
         borders=tuple(points(r) for r in rings)
         first,second=borders[0],tuple(v for border in borders[1:] for v in border)
-        if faces:
-            rows = 2*len(faces)/len(rim)
-        else:
+        if not faces:
             original = Patch(0,(),())
-            lower,upper = [Vector(p) for p in first],[Vector(p) for p in second]
-            perimeter = sum((a-b).length for a,b in zip(lower,lower[1:]+lower[:1]))
-            rows = sum(min((a-b).length for b in upper) for a in lower)/max(perimeter,1e-20)
-        captured = Band(first,second,original,max(1,min(65536//len(rim),round(rows*density))),
-                        forward,winding,masks,tuple(tangents),borders=borders if len(borders)>2 else (),
-                        collar_count=(requested_rows-1) if requested_rows and len(borders)>2 else 0,
-                        pave_target=len(faces)*density if len(borders)>2 and requested_rows else None)
+        fold_guide = (triangle_source(current,set(faces),
+                                      sorted({v for f in faces for v in integer_list(data.corners(f))}))
+                      if faces else None)
+        # No edge can run along a mirror plane that passes between two fixed vertices.
+        plane_edge = bool(faces) and any(
+            min(x,y)< -MIRROR_DISTANCE and max(x,y)>MIRROR_DISTANCE
+            for placed_rim in (seated(original.points[:len(rim)],(m.plane() for m in mirrors)),)
+            for axis in range(3) if any(m.mask==1<<axis for m in mirrors)
+            for a,b in winding for x,y in ((placed_rim[a][axis],placed_rim[b][axis]),))
+        if plane_edge and status.seam_axes:
+            raise geometry.CircleRetry('A fixed rim edge crosses the mirror plane.',reasons=geometry.Reason.SEAM_CROSSING)
+        wanted = target_count(density,current,faces) if faces else 0.
+        captured = Band(first,second,original,
+                        nominal_rows(full_rows(first,second,wanted/density.factor),density.factor,len(rim)),
+                        forward,winding,mirrors,tuple(tangents),border_count=len(borders),
+                        seated_source=seated_source,fold_guide=fold_guide)
         if copy is None:
-            best = (float('inf'),float('inf'))
-            target = len(faces)*density if faces else captured.rows*len(rim)/2
+            best: fill_score.Rank | None = None
+            target = wanted if faces else captured.rows*len(rim)/2
             failures = BandRejections()
             tried_rows: set[int] = set()
             longest = 0.
-            source = data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()}) if positions else data
+            source = current
             members = set(faces)
             @cache
             def baseline() -> source_repair.Contacts:
-                return source_repair.exterior_contacts(source,members,deadline)
+                return source_repair.source_contacts(source,members,deadline)
             def accept(layout: Patch, stop: float | None) -> bool:
-                if status.seam_axes and not candidate_symmetry.preserves_seam(layout,status.seam_axes):
+                if status.seam_axes and not preserves_seam(layout,status.seam_axes,mirrors):
                     raise geometry.CircleRetry('A generated band face crosses a protected mirror plane.',
                                                reasons=geometry.Reason.SEAM_CROSSING)
                 return source_repair.layout_clear(source,rim,members,layout,stop,baseline)
-            scan = status.density_scan
-            extra = (range(captured.rows-2,0,-1) if scan<0 else
-                     range(captured.rows+2,131072//len(rim)+1) if scan>0 else range(0))
+            scan = status.scan
+            extra = (range(captured.rows-2,0,-1) if scan is Scan.LOOSER else
+                     range(captured.rows+2,131072//len(rim)+1) if scan is Scan.DENSER else range(0))
             h0=captured.rows
             levels=list(dict.fromkeys((h0,h0-1,h0+1)))
-            physical=status.inset_density and not scan
-            if captured.borders or physical:
+            # Only a Density request, which counts from the replaced faces, scores the count.
+            counted=status.inset_density and density.reference is Reference.SOURCE
+            physical=counted and scan is Scan.EXACT
+            if physical:
                 levels=list(dict.fromkeys((h0,(3*h0+1)//2,max(1,h0//2),2*h0,h0+1,h0-1,1)))
-            target_area=sum(area([Vector(original.points[v]) for v in f]) for f in original.faces)/target if physical else 0.
-            flow_context = band_exterior(source,tuple(map(tuple,rings)),members,deadline) if members else Outside({},(),())
+            flow_context = source_repair.outside(source,rim,members,deadline,rings) if members else Outside((),())
             alternate = alternate_rows and requested_rows is not None and len(borders)==2
             strips = (status.inset_density and len(rings)==2 and requested_rows is None
                       and bool(members) and not baseline())
             nominal_trials = 0
             wider_trials: int | None = None
+            maximum = 131072//len(rim)
+            # A band that swells between its borders can need more rows than they suggest to
+            # meet the Surface Fit Target.
+            finer = ([h for h in ((3*h0+1)//2,2*h0,3*h0,4*h0) if h<=maximum]
+                     if meet_target and scan is Scan.EXACT and requested_rows is None and faces else [])
+            finer_trials = range(0)
+            def add_finer(rows: list[int]) -> range:
+                """Append the finer counts missing from `rows`, returning their trial range."""
+                added = list(dict.fromkeys(h for h in finer if h not in rows))
+                rows.extend(added)
+                return range(len(rows)-len(added),len(rows))
             if strips:
-                maximum = 131072//len(rim)
-                nominal = [h for h in levels if 1<=h<=maximum] if not scan else []
+                nominal = [h for h in levels if 1<=h<=maximum] if scan is Scan.EXACT else []
+                finer_trials = add_finer(nominal)
                 nominal_trials = len(nominal)
-                lower = range(h0,0,-1) if scan<=0 else range(0)
+                lower = range(h0,0,-1) if scan is not Scan.DENSER else range(0)
                 levels = list(dict.fromkeys(chain(nominal,lower)))
-                if scan>0 or not scan and widen:
-                    if not scan:
+                if scan is Scan.DENSER or scan is Scan.EXACT and widen:
+                    if scan is Scan.EXACT:
                         wider_trials = len(levels)
                     seen = set(levels)
                     levels.extend(h for h in range(h0,maximum+1) if h not in seen)
                 extra = range(0)
+            else:
+                finer_trials = add_finer(levels)
             neighbor_fitted = False
-            sector_search = (None if not strips or masks or not sector_rims(rings) else sectors)
+            sector_search = (None if not strips or mirrors or not sector_rims(rings) else sectors)
             scoring = FitSurface.capture(source,members) if members else None
-            def band_score(proposal: Patch) -> tuple[tuple[float,float],Patch]:
-                count = len(proposal.faces)
-                miss = density_miss(count,target) if status.inset_density else 0.
-                spread = 0.
-                if target_area and status.inset_density and not scan:
-                    total = signed = spread = 0.
-                    for f in proposal.faces:
-                        a = area([Vector(proposal.points[v]) for v in f])
-                        if a>0.:
-                            delta = log(target_area/a)
-                            total += a
-                            signed += a*delta
-                            spread += a*abs(delta)
-                    if total>0.:
-                        miss = density_miss(exp(signed/total),1.)
-                        spread /= total
-                cost,rated=weighted(scoring,proposal,evaluate(proposal,flow_context),deadline,
-                                    'band',target,miss,.25*spread)
-                return (miss,cost),rated
+            # A band shaped another way is not compared with its source.
+            compared = scoring.source if meet_target and scoring is not None else None
+            asked = replace(fill_score.Request.coarseness(density.spacing,0. if compared is None else compared.unit),
+                            faces=target if counted else None,
+                            range=None if interval is None else interval.counts(len(faces)))
+            def band_score(proposal: Patch) -> fill_rating.Rated:
+                rating=fill_rating.rated(compared,proposal,flow_context,asked,deadline)
+                if fold_guide is not None and compared is None:
+                    # The guide finishing checks folds with decides here too. A scored band was
+                    # already measured against it.
+                    folded=fill_rating.folded(proposal,fold_guide,deadline)
+                    rating=replace(rating,rank=replace(rating.rank,
+                        fit=fill_score.Fit(rating.rank.fit.excess,folded)))
+                return rating
+            def finish_sectors(made: Fitted) -> Fitted:
+                """Check a sector fill and clear its folds, as strips are when they are placed. It
+                stands as it was when time runs out (native `Band::finish_sectors`)."""
+                try:
+                    layout = captured.project(made.layout,None,deadline)
+                    if layout.points!=made.layout.points or layout.faces!=made.layout.faces:
+                        made = Fitted(layout,True,None)
+                    if made.rank is not None and not made.rank.fit.folded:
+                        return made
+                    unfolded = captured.unfold(made.layout,lambda layout: accept(layout,deadline),deadline)
+                    if not unfolded.folded:
+                        made = Fitted(unfolded.layout,False,band_score(unfolded.layout))
+                except geometry.CalculationLimit:
+                    status.search_limited = True
+                return made
+            # Accept First Found takes the first valid placement, as it does for disks.
+            placement = band_score if compared is not None and not fill_refinement.first_only.get() else None
+            # Sector fills cut the band into disks. They serve any number of borders, so they are the
+            # only fills of a band with more than two and the last resort of one with two.
+            sector_band = SectorBand(rings,tuple(sorted(faces)),original,seated_source or original,winding,mirrors,
+                                     (requested_rows or 1)-1 if len(rings)>2 else 0)
+            def cut(search: SectorSearch, until: float | None) -> Contender:
+                return search(source,sector_band,density,target,asked,scan,status.seam_axes,compared,
+                              lambda layout: accept(layout,until),flow_context,until)
             trials: Iterable[int]
-            if requested_rows is None:
+            if len(rings)>2:
+                trials = ()
+            elif requested_rows is None:
                 trials = chain(levels,extra)
             elif alternate:
                 maximum = 131072//len(rim)
@@ -984,47 +1367,58 @@ def replacement(data: MeshData, rings: tuple[tuple[int, ...], ...], faces: froze
             else:
                 trials = (requested_rows,)
             interrupted = None
+            # The sector search beside the strip ran to its end and found nothing.
+            sectors_exhausted = False
             for trial,h in enumerate(trials):
                 if trial>=(len(levels) if wider_trials is None else wider_trials) and result.layout is not None:
                     break
-                if strips and result.layout is not None and (fill_refinement.first_only.get()
-                        or neighbor_fitted and fill_refinement.finished()):
+                # A folding best keeps the planned levels going to the deadline: finishing would refuse it.
+                publishable = best is not None and not best.fit.folded
+                fits = best is not None and best.clean
+                if strips and publishable and (fill_refinement.first_only.get()
+                        or (fits or trial>=finer_trials.stop)
+                        and neighbor_fitted and fill_refinement.finished()):
                     status.search_limited |= not fill_refinement.first_only.get()
                     break
                 now = monotonic()
-                if result.layout is not None and deadline is not None and deadline-now<2*longest:
+                if publishable and deadline is not None and deadline-now<2*longest:
                     status.search_limited = True
                     break
-                if h<=0 or h*len(rim)>131072:
+                if trial in finer_trials and (result.layout is None or fits):
+                    continue
+                if h<=0 or h*len(rim)>131072 or h in tried_rows:
                     continue
                 tried_rows.add(h)
-                attempt = (deadline-longest/2 if deadline is not None and result.layout is not None
+                attempt: float | None = (deadline-longest/2 if deadline is not None and result.layout is not None
                            else deadline)
                 # On a Density walk give nearby row counts a chance before exhausting
                 # every correspondence on one count. Fields are shared across counts.
                 if strips and attempt is not None and trial+1 < len(levels):
                     attempt = now + (attempt-now)/min(3,len(levels)-trial)
+                rejected = failures.counts.copy()
                 band = replace(captured,rows=h)
-                allow_paving = not strips and (requested_rows is None or bool(captured.borders))
                 def admit(layout: Patch) -> bool:
                     return accept(layout,attempt)
                 outcomes: list[Outcome]
-                if sector_search is not None and trial==0:
+                if sector_search is not None:
                     # Strips need a count target on a non-empty source, which builds the flow.
-                    outside,search = flow_context,sector_search
-                    placements = band.strips(attempt,admit,failures,allow_paving=allow_paving)
-                    # The sector search serves every row count. It is never
-                    # retried in the later strip attempts.
-                    outcomes = race(placements,lambda: search(
-                        source,rings,sorted(faces),density,scan,status.seam_axes,
-                        lambda layout: accept(layout,deadline),outside,deadline),status)
+                    search,sector_search = sector_search,None
+                    placements = band.strips(attempt,admit,failures,rate=placement)
+                    # The sector search serves every row count, so later strip attempts do not
+                    # repeat it.
+                    raced = race(placements,lambda until: cut(search,until),deadline,status)
+                    outcomes,sectors_exhausted = raced.outcomes,raced.exhausted
                 else:
                     try:
-                        outcomes = [(band.plan(attempt,admit,failures,allow_paving=allow_paving),False)]
+                        outcomes = [Outcome(band.plan(attempt,admit,failures,rate=placement),False)]
                     except (geometry.CalculationLimit,geometry.CircleRetry) as error:
-                        outcomes = [(error,False)]
+                        outcomes = [Outcome(error,False)]
                 stop = False
-                for proposal,from_sectors in outcomes:
+                for outcome in outcomes:
+                    proposal = outcome.result
+                    if proposal is None or isinstance(proposal,geometry.CalculationLimit):
+                        candidate_audit.refusal('refused band rows',failures.counts-rejected,
+                                                rows=h,timed_out=proposal is not None)
                     if isinstance(proposal,geometry.CalculationLimit):
                         if (strips and attempt is not None and deadline is not None
                                 and attempt<deadline and monotonic()<deadline and trial+1<len(levels)):
@@ -1045,36 +1439,75 @@ def replacement(data: MeshData, rings: tuple[tuple[int, ...], ...], faces: froze
                         raise proposal
                     if proposal is None:
                         continue
-                    count = len(proposal.faces)
-                    if scan and density_policy.distance(count/len(faces),density,scan) is None:
+                    count = len(proposal.layout.faces)
+                    # An empty bridge replaces no faces, so it has no density to measure.
+                    if faces and density_policy.distance(count*density.factor/target,density.factor,scan) is None:
                         failures.record('The fitted density was outside the requested direction.')
                         continue
-                    neighbor_fitted |= from_sectors or trial>=nominal_trials
+                    neighbor_fitted |= outcome.from_sectors or trial>=nominal_trials
                     if alternate:
                         status.fitted_loops = h-1
-                        result.layout = proposal
+                        result.layout = proposal.layout
                         stop = True
                         break
-                    score,proposal = band_score(proposal)
-                    if score<best:
-                        best,result.layout = score,proposal
+                    if outcome.from_sectors:
+                        # Sector fills come from another generator; strips are repaired as placed.
+                        try:
+                            proposal = finish_sectors(proposal)
+                        except geometry.CircleRetry as error:
+                            failures.add(error)
+                            continue
+                    try:
+                        rating = proposal.rating or band_score(proposal.layout)
+                    except geometry.CalculationLimit:
+                        # A layout cut short by the deadline still stands in for none.
+                        status.search_limited = True
+                        if result.layout is None:
+                            result.layout = proposal.layout
+                        stop = True
+                        break
+                    if best is None or rating.rank<best:
+                        best,result.layout = rating.rank,rating.assessed(proposal.layout,'band')
                 if stop:
                     break
                 longest=max(longest,monotonic()-now)
+            if result.layout is None and faces and sectors is not None and (len(rings)>2 or requested_rows is None):
+                try:
+                    found = Contender(None,False) if sectors_exhausted else cut(sectors,deadline)
+                    status.search_limited |= found.stopped and not fill_refinement.first_only.get()
+                    if found.fit is None:
+                        if found.stopped:
+                            raise geometry.CalculationLimit('fitting band sectors')
+                        raise geometry.CircleRetry(
+                            'A border edge crosses the mirror plane. A region with several borders needs a '
+                            + 'vertex there. Split that edge or turn off the mirror.' if plane_edge else
+                            'No way of cutting the region into simple pieces gave a fill that joins its borders.')
+                    joined = finish_sectors(found.fit)
+                    result.layout = joined.layout
+                    rating = joined.rating or band_score(joined.layout)
+                    best,result.layout = rating.rank,rating.assessed(joined.layout,'band sectors')
+                except geometry.CircleRetry as error:
+                    failures.add(error)
+                except geometry.CalculationLimit as error:
+                    if result.layout is None:
+                        interrupted = interrupted or error
+                    else:
+                        status.search_limited = True
+            if best is not None:
+                result.level = best.level()
             if result.layout is None:
                 if interrupted is not None:
-                    interrupted.diagnostic = band_attempts(rings,tried_rows)
+                    interrupted.diagnostic = '\n'.join(filter(None,(interrupted.diagnostic,
+                        band_attempts(rings,tried_rows),failures.details())))
                     raise interrupted
                 raise geometry.CircleRetry(f'Topopatch found no fill that joins all {band_attempts(rings,tried_rows)}',
                                            failures.details(),reasons=failures.reasons)
         else:
-            mask,layout = copy
+            mask,layout = copy.mask,copy.layout
             flipped = [tuple(-x if mask & (1<<i) else x for i,x in enumerate(p)) for p in layout.points]
-            if any((Vector(p)-Vector(q)).length>MIRROR_DISTANCE for p,q in zip(flipped,first+second)):
-                raise geometry.CircleRetry('Reflected band rims do not coincide.')
             fit = Patch.from_geometry(len(rim),[*first,*second,*flipped[len(rim):]],
                 [candidate_symmetry.reversed_winding(f) if mask.bit_count()%2 else f for f in layout.faces])
-            result.layout = captured.project(fit,None,deadline)
+            result.layout = captured.project(fit,None,deadline,repairs=False)
         return result
     except BaseException:
         result.free()

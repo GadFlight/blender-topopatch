@@ -1,23 +1,56 @@
 # SPDX-License-Identifier: CC0-1.0
 """Connected 3D sections of the measured surface, for Python Code Only.
 
-Mirrors native/src/meridian_rows.rs: `Profile` and `profile` trace one planar section of
+Mirrors native/crates/rows/src/meridian_rows.rs: `Profile` and `profile` trace one planar section of
 the source from a rim point to a pole. The folded Density section fit
 (`batch_surface_rows.fit_sections`) samples its rows along them, and `build` places whole
 mirrored rings along them on a disk with one or more mirror planes.
 """
 from bisect import bisect_left
 from collections.abc import Callable
+from dataclasses import dataclass
 from math import floor, sqrt
 import sys
 from mathutils import Vector
+from .fill_settings import AUTOMATIC, Loops
 from .surface_nearest import nearest_point
-from .adaptive_topology import Patch
+from .adaptive_topology import Patch, SlottedLayout
 from .batch_data import Surface
 from .geometry_core import check_deadline
 from . import disk_partners
 
+# A section crossing: an edge as its (lower, higher) vertex pair, or (v, v) at a vertex.
 type Key = tuple[int,int]
+
+
+@dataclass(frozen=True,slots=True)
+class RowInset:
+    """A manual Inset request (native `transverse_rows::RowInset`): a grid cap or a fan to a
+    pole, and the ring count, which the rows choose under `AUTOMATIC`."""
+    grid: bool
+    loops: Loops
+
+
+@dataclass(frozen=True,slots=True)
+class RowFill:
+    """A row fill and its number of rows (native `transverse_rows::RowFill`)."""
+    fill: Patch
+    rows: int
+
+
+@dataclass(frozen=True,slots=True)
+class AxisPartners:
+    """Each vertex's mirror partner across one further mirror axis (0, 1 or 2)."""
+    axis: int
+    partners: tuple[int,...]
+
+
+@dataclass(frozen=True,slots=True)
+class Bend:
+    """A sharp turn along a section path: its fraction of the way along, and one minus the
+    cosine of the turn."""
+    fraction: float
+    turn: float
 
 
 def mix(a: Vector, b: Vector, t: float) -> Vector:
@@ -64,23 +97,22 @@ class Profile:
                 best = distance,p
         return best[1]
 
-    def bends(self) -> list[tuple[float,float]]:
-        """Sharp turns along the path: (fraction, 1 - cosine of the turn)."""
-        result: list[tuple[float,float]] = []
+    def bends(self) -> list[Bend]:
+        """Sharp turns along the path."""
+        result: list[Bend] = []
         for i in range(1,len(self.path)-1):
             a = (self.path[i]-self.path[i-1]).normalized()
             b = (self.path[i+1]-self.path[i]).normalized()
             turn = 1.-a.dot(b)
             t = self.arc[i]/self.arc[-1]
             if turn>.08 and .001<t<.999:
-                result.append((t,turn))
+                result.append(Bend(t,turn))
         return result
 
 
 type Cap = Callable[[list[int],list[Vector],list[tuple[int,...]],int],list[int]]
-type Verify = Callable[[int,list[Vector],list[tuple[int,...]],list[int],tuple[int,...],tuple[int,...],bool,
-                        list[int],float,Surface,float | None],tuple[Patch,tuple[int,...]] | None]
-type Mirror = tuple[int,tuple[int,...]]
+type Verify = Callable[[int,list[Vector],list[tuple[int,...]],list[int],tuple[int,...],tuple[int,...],
+                        list[int],float,Surface,float | None],SlottedLayout | None]
 
 
 def perimeter(points: list[Vector]) -> float:
@@ -93,10 +125,10 @@ def rounded(value: float) -> int:
 
 
 def build(source: Surface, rim: list[Vector], partners: tuple[int,...], axis: int,
-          additional: list[Mirror], normal: Vector, masks: tuple[int,...], axes: tuple[int,...],
-          density: bool, target: float, relax: bool, inset: tuple[bool,int] | None, cap: Cap,
+          additional: list[AxisPartners], normal: Vector, masks: tuple[int,...], axes: tuple[int,...],
+          density: bool, target: float, inset: RowInset | None, cap: Cap,
           verify: Verify, clear: Callable[[Patch],bool] | None, deadline: float | None
-          ) -> tuple[Patch,int] | None:
+          ) -> RowFill | None:
     """Whole rings sampled along mirrored meridian sections from the rim to the pole, as
     the engine's meridian_rows::build. `partners[i]` is rim vertex i's mirror image across
     `axis`; `additional` holds the rim pairings of further mirror axes."""
@@ -109,8 +141,8 @@ def build(source: Surface, rim: list[Vector], partners: tuple[int,...], axis: in
         return None
     def on_intersection(p: Vector) -> None:
         p[axis] = 0.
-        for k,_ in additional:
-            p[k] = 0.
+        for mirror in additional:
+            p[mirror.axis] = 0.
     center = sum(rim,Vector())*(1./n)
     on_intersection(center)
     up = normal.copy()
@@ -144,20 +176,21 @@ def build(source: Surface, rim: list[Vector], partners: tuple[int,...], axis: in
     for i,p in enumerate(rim):
         if partners[i]!=i and p[axis]<0.:
             continue
-        if any(pairs[i]!=i and p[k]<0. for k,pairs in additional):
+        if any(mirror.partners[i]!=i and p[mirror.axis]<0. for mirror in additional):
             continue
         direction = (p-pole).cross(up).normalized()
         if partners[i]==i:
             direction = Vector((0.,0.,0.))
             direction[axis] = 1.
-        for k,pairs in additional:
-            if pairs[i]==i:
+        for mirror in additional:
+            if mirror.partners[i]==i:
                 direction = Vector((0.,0.,0.))
-                direction[k] = 1.
+                direction[mirror.axis] = 1.
         path = profile(source,p,pole,direction,eps,deadline)
         if path is None:
             return None
-        for k,pairs in additional:
+        for mirror in additional:
+            k,pairs = mirror.axis,mirror.partners
             if pairs[i]!=i:
                 mirrored = [q.copy() for q in path.path]
                 for q in mirrored:
@@ -166,7 +199,7 @@ def build(source: Surface, rim: list[Vector], partners: tuple[int,...], axis: in
         profiles.append((i,path))
     if len(profiles)!=n//2+1:
         return None
-    fan = inset is not None and not inset[0]
+    fan = inset is not None and not inset.grid
     def reflected(v: Vector) -> Vector:
         q = v.copy()
         q[axis] = -q[axis]
@@ -188,7 +221,7 @@ def build(source: Surface, rim: list[Vector], partners: tuple[int,...], axis: in
     w = max(2*(stations//8),2)
     h = stations//2-w
     core = stations if fan else w*h
-    rows = (inset[1] if inset is not None and inset[1]>=0 else
+    rows = (inset.loops if inset is not None and inset.loops is not AUTOMATIC else
             max(rounded((target-core+(n/2 if doubled else 0.))/stations),1))
     if rows*stations+core>65536:
         return None
@@ -197,10 +230,10 @@ def build(source: Surface, rim: list[Vector], partners: tuple[int,...], axis: in
     # lip and must survive even when the surrounding rows are coarse.
     bends = [path.bends() for _,path in profiles]
     count = min(min((len(turns) for turns in bends),default=0),intervals-1)
-    bends = [sorted(sorted(turns,key=lambda turn:-turn[1])[:count],key=lambda turn:turn[0])
+    bends = [sorted(sorted(turns,key=lambda bend:-bend.turn)[:count],key=lambda bend:bend.fraction)
              for turns in bends]
     def at_turn(j: int, k: int) -> float:
-        return 0. if k==0 else 1. if k>count else bends[j][k-1][0]
+        return 0. if k==0 else 1. if k>count else bends[j][k-1].fraction
     # Density controls physical cell area. Integrate a narrow strip on each side of each
     # profile, so long and short sides can advance at different speeds between crease rows.
     samples = 16
@@ -237,7 +270,7 @@ def build(source: Surface, rim: list[Vector], partners: tuple[int,...], axis: in
             whole_area.append(whole_area[k]+total)
     stops = [0]
     for i in range(count):
-        positions = sorted(turns[i][0] for turns in bends)
+        positions = sorted(turns[i].fraction for turns in bends)
         if not cumulative:
             wanted_row = rounded(intervals*positions[len(positions)//2])
         else:
@@ -275,7 +308,7 @@ def build(source: Surface, rim: list[Vector], partners: tuple[int,...], axis: in
                 k = (i+1)%n
                 if rim[i][axis]+rim[k][axis]<0.:
                     continue
-                hit = nearest_point(source.tree,mix(placed[start+i],placed[start+k],.5))[0]
+                hit = nearest_point(source.tree,mix(placed[start+i],placed[start+k],.5)).location
                 if hit is None:
                     return None
                 index = len(placed)
@@ -353,7 +386,7 @@ def build(source: Surface, rim: list[Vector], partners: tuple[int,...], axis: in
                     k = floor(position)%n
                     row = rows+(1.-spread)*(intervals-rows)
                     guess = mix(on_profile(k,row),on_profile((k+1)%n,row),position-floor(position))
-                    hit = nearest_point(source.tree,guess)[0]
+                    hit = nearest_point(source.tree,guess).location
                     if hit is None:
                         return None
                     q = hit.copy()
@@ -361,9 +394,10 @@ def build(source: Surface, rim: list[Vector], partners: tuple[int,...], axis: in
                     q[axis] = 0.
                 placed[i] = q
                 placed[j] = reflected(q)
-    for k,pairs in additional:
+    for mirror in additional:
+        k = mirror.axis
         try:
-            mapping = disk_partners.extend_map(pairs,len(placed),faces,
+            mapping = disk_partners.extend_map(mirror.partners,len(placed),faces,
                                                lambda:check_deadline(deadline,'pairing meridian rows'))
         except disk_partners.Incompatible:
             return None
@@ -378,10 +412,10 @@ def build(source: Surface, rim: list[Vector], partners: tuple[int,...], axis: in
                 q = placed[first].copy()
                 q[k] = -q[k]
                 placed[second] = q
-    checked = verify(n,placed,faces,[],masks,axes,relax,[],area,source,deadline)
-    if checked is None or (clear is not None and not clear(checked[0])):
+    checked = verify(n,placed,faces,[],masks,axes,[],area,source,deadline)
+    if checked is None or (clear is not None and not clear(checked.layout)):
         return None
-    return checked[0],rows
+    return RowFill(checked.layout,rows)
 
 
 def profile(source: Surface, start: Vector, pole: Vector, normal: Vector, eps: float,

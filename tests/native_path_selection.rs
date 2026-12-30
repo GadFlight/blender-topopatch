@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: CC0-1.0
-use super::*;
-
+use _analysis::budget::Budget;
+use _analysis::region_context::Problem;
+use _analysis::region_context::paths::*;
+use std::collections::BTreeSet;
 #[test]
 fn long_unambiguous_outline_does_not_exhaust_branch_limit() {
     let count = 12000;
@@ -19,7 +21,7 @@ fn long_unambiguous_outline_does_not_exhaust_branch_limit() {
     assert_eq!(route, (0..count).collect::<Vec<_>>());
     assert!(matches!(
         closed(&vertices, &graph, &Budget::start(Some(0.))),
-        Err(Problem::Calculation(crate::errors::Error::Timeout))
+        Err(Problem::Calculation(_analysis::errors::Error::Timeout))
     ));
 }
 

@@ -12,18 +12,18 @@ class _TopopatchExplain(OperatorFunction, Protocol):
 
 class _TopopatchPatch(OperatorFunction, Protocol):
     def __call__(self, context: ExecutionContext = ..., undo: int = ..., /, *,
-                 loops: int = ..., density_scan: int = ..., density_station: float = ..., density_median: float = ...,
+                 loops: int = ..., density_scan: int = ..., density_station: float = ...,
                  interior: Literal['ADAPTIVE', 'DENSITY', 'INSET_DENSITY', 'CONCENTRIC', 'CONCENTRIC_GRID'] = ...,
                  goal_shape: Literal['FLAT', 'DOME', 'ORIGINAL'] = ...,
                  density: float = ..., relax_interior: bool = ..., allowances: str = ..., time_limit: float = ..., coarse_spacing: int = ..., allow_tris: bool = ...,
                  allow_partial_projection: bool = ..., allow_cleanse_border: bool = ...,
-                 allow_whatever_works: bool = ...,
+                 allow_whatever_works: bool = ..., use_largest_patch: bool = ...,
                  allow_boundary_adaptation: bool = ..., surrounding_layers: int = ...,
                  allow_repair_intersections: bool = ..., surface_tolerance: float = ..., surface_fit_weight: float = ...,
                  allow_ignore_symmetry: bool = ..., allow_cross_mirror: bool = ...,
                  coarse_auto: bool = ..., allow_material_changes: bool = ...,
                  search_effort: Literal['FIRST', 'EXHAUST', 'SINCERE'] = ...,
-                 relax_boundary: bool = ...) -> OperatorResult: ...
+                 search_longer: bool = ..., relax_boundary: bool = ...) -> OperatorResult: ...
 
 class _TopopatchRelax(OperatorFunction, Protocol):
     def __call__(self, context: ExecutionContext = ..., undo: int = ..., /, *,
@@ -71,7 +71,7 @@ class _TopopatchExact(OperatorFunction, Protocol):
                  density: float = ..., relax_interior: bool = ..., allowances: str = ..., time_limit: float = ...,
                  surrounding_layers: int = ..., goal_shape: Literal['FLAT', 'ORIGINAL', 'DOME'] = ...,
                  allow_ignore_symmetry: bool = ..., allow_partial_projection: bool = ...,
-                 coarse_spacing: int = ..., allow_tris: bool = ...,
+                 allow_cross_mirror: bool = ..., coarse_spacing: int = ..., allow_tris: bool = ...,
                  interior: Literal['CIRCULARIZE', 'SMOOTH', 'ADAPTIVE', 'DENSITY', 'INSET_DENSITY', 'CONCENTRIC',
                                    'CONCENTRIC_GRID'] = ...) -> OperatorResult: ...
 
@@ -91,6 +91,7 @@ class TopopatchMeshOperators(Protocol):
     topopatch_relax_outward: _TopopatchOutward
     topopatch_explain: _TopopatchExplain
     topopatch_checkpoint: _NoProperties
+    topopatch_reset_weights: _NoProperties
     topopatch_clear_checkpoints: _TopopatchClear
     topopatch_select_problem: _TopopatchReference
     topopatch_to_material: _TopopatchToMaterial

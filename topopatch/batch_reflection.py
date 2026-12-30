@@ -5,50 +5,32 @@ from dataclasses import dataclass, replace
 from math import fsum
 from mathutils import Vector
 from mathutils.kdtree import KDTree
-from .symmetry import reflected
+from .analysis_engine import ProjectionFailure, ProjectionKind
+from .symmetry import Orbit, reflected
 
 
 @dataclass
 class Projector:
-    orbits: dict[int, tuple[tuple[int, int], ...]]
+    orbits: dict[int, Orbit]
     source: dict[int, Vector]
     hidden: set[int]
     open_rim: set[int]
     source_ids: dict[int, int]
-    failure: Callable[[int, set[int], float], Exception]
+    failure: Callable[[ProjectionFailure], Exception]
     check: Callable[[], None]
     tolerance: float
-    active: set[int] | None = None
-    boundary: set[int] | None = None
 
     def remap(self, indices: dict[int, int]) -> 'Projector':
         """Change the proposal's row domain while preserving source IDs."""
         return replace(self,
-            orbits={indices[v]: tuple((indices[other], mask) for other, mask in orbit)
-                    for v, orbit in self.orbits.items()},
+            orbits={indices[v]: orbit.remapped(indices) for v, orbit in self.orbits.items()},
             source={indices[v]: point for v, point in self.source.items()},
             hidden={indices[v] for v in self.hidden},
             open_rim={indices[v] for v in self.open_rim},
-            source_ids={indices[v]: key for v, key in self.source_ids.items()},
-            active=None if self.active is None else {indices[v] for v in self.active},
-            boundary=None if self.boundary is None else
-                     {indices[v] for v in self.boundary if v in indices})
+            source_ids={indices[v]: key for v, key in self.source_ids.items()})
 
     def project(self, positions: dict[int, Vector], only: list[int], *,
                 strict: bool = False) -> set[int]:
-        if self.active is None:
-            return self._project(positions, only, strict)
-        original = {v: co for v, co in positions.items() if v in self.active}
-        proposed = set(original)
-        for vertex in proposed & (self.boundary or set()):
-            for other, mask in self.orbits[vertex]:
-                _ = original.setdefault(other, reflected(positions[vertex], mask))
-        changed = self._project(original, [v for v in only if v in original], strict)
-        positions.update((v, original[v]) for v in proposed)
-        return changed & proposed
-
-    def _project(self, positions: dict[int, Vector], only: list[int],
-                 strict: bool) -> set[int]:
         visited: set[int] = set()
         changed: set[int] = set()
         for vertex in only:
@@ -56,26 +38,31 @@ class Projector:
                 continue
             self.check()
             orbit = self.orbits[vertex]
-            proposals = [reflected(positions[v], mask) for v, mask in orbit if v in positions]
+            proposals = [reflected(positions[member.vertex], member.mask) for member in orbit
+                         if member.vertex in positions]
             if not proposals:
                 raise ValueError('An ordered orbit has no proposed position')
             mean = Vector(tuple(fsum(p[axis] for p in proposals)/len(proposals)
                                 for axis in range(3)))
             if strict:
-                displacement = max((positions[v]-self.source[v]).length for v, _ in orbit
+                displacement = max((positions[v]-self.source[v]).length for v in orbit.vertices()
                                    if v in positions)
                 distance = max((p-mean).length for p in proposals)
                 if distance > max(self.tolerance, displacement*1e-6):
-                    raise self.failure(1, {self.source_ids[v] for v, _ in orbit}, distance)
-            for other, mask in orbit:
-                target = reflected(mean, mask)
+                    raise self.failure(ProjectionFailure(ProjectionKind.STRICT_MISMATCH,
+                        tuple(sorted({self.source_ids[v] for v in orbit.vertices()})), distance))
+            for member in orbit:
+                other = member.vertex
+                target = reflected(mean, member.mask)
                 if other in self.hidden and (target-self.source[other]).length > 1e-7:
-                    raise self.failure(2, {self.source_ids[other]}, 0.)
+                    raise self.failure(ProjectionFailure(ProjectionKind.HIDDEN_MOVED,
+                                                         (self.source_ids[other],), 0.))
                 if other not in positions or positions[other] != target:
                     changed.add(other)
                 if (not strict and other not in positions and other in self.open_rim
                         and (target-self.source[other]).length > 1e-7):
-                    raise self.failure(3, {self.source_ids[other]}, 0.)
+                    raise self.failure(ProjectionFailure(ProjectionKind.OPEN_RIM_MOVED,
+                                                         (self.source_ids[other],), 0.))
                 positions[other] = target
                 visited.add(other)
         return changed
@@ -134,8 +121,7 @@ def disk_mapping(points: list[Vector], faces: tuple[tuple[int,...],...], boundar
 
 def mapping(points: list[Vector], faces: tuple[tuple[int, ...], ...], mask: int,
             tolerance: float, check: Callable[[], None],
-            failure: Callable[[str], Exception], *, result_name: str = 'new fill'
-            ) -> dict[int, int]:
+            failure: Callable[[str], Exception]) -> dict[int, int]:
     """Resolve unique spatial mirrors and require reflected polygon connectivity."""
     tree = KDTree(len(points))
     for index, point in enumerate(points):
@@ -149,12 +135,12 @@ def mapping(points: list[Vector], faces: tuple[tuple[int, ...], ...], mask: int,
         if len(found)>1:
             found=[hit for hit in found if tuple(points[hit[1]])==tuple(target)]
         if len(found) != 1:
-            raise failure(f'Topopatch could not position the {result_name} '
+            raise failure('Topopatch could not position the new fill '
                 + 'symmetrically: a vertex has no unique mirror image within tolerance.')
         result[index] = found[0][1]
     keys = {frozenset(face) for face in faces}
     if any(result.get(other)!=v for v,other in result.items()) or any(frozenset(result[v] for v in face) not in keys for face in faces):
         raise failure('Topopatch could not preserve symmetric face connections '
-            + f'in the {result_name}. '
+            + 'in the new fill. '
             + 'Try another Interior option.')
     return result

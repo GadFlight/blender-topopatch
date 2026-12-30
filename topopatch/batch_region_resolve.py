@@ -3,21 +3,21 @@
 import numpy as np
 from mathutils import Vector
 from .batch_data import MeshData, integer_list
-from .batch_regions import Region, closed_boundary, edge_components, enclosed_sides, face_components
-from .batch_regions import selected_edges
-from .batch_boundary import Facts, area, ends, region_boundary, ring_edges, winds_with
-from .batch_boundary import require_visible
+from .batch_regions import (Enclosure, Region, RegionFaces, closed_boundary, edge_components,
+                            enclosed_sides, face_components, selected_edges)
+from .batch_boundary import (Facts, area, ends, region_boundary, ring_edges, winds_with,
+                             require_visible, trace_rings)
 from .geometry import CircleRetry, PatchProblem, check_deadline
 
 
 def enclosed_region(data: MeshData, edge: int, barriers: set[int], deadline: float | None, *,
                     allow_holes: bool, allow_hidden_border: bool,
-                    raise_rejection: bool = False, expand: bool = True) -> tuple[set[int], set[int]] | None:
+                    raise_rejection: bool = False, expand: bool = True) -> Enclosure | None:
     rejection: CircleRetry | None = None
     for faces in enclosed_sides(data, edge, barriers, deadline):
         boundary = closed_boundary(data, faces, barriers, allow_hidden_border=allow_hidden_border)
         if boundary is not None:
-            return faces, boundary
+            return Enclosure(faces, boundary)
         if allow_holes:
             try:
                 ring = region_boundary(data, faces, allow_holes=True, deadline=deadline,
@@ -28,19 +28,60 @@ def enclosed_region(data: MeshData, edge: int, barriers: set[int], deadline: flo
                 continue
             boundary = ring_edges(data, ring, Facts.capture(data, faces).edges)
             if boundary <= barriers:
-                return faces, boundary
+                return Enclosure(faces, boundary)
     if raise_rejection and rejection is not None:
         raise rejection
     return None
 
 
+def include_caps(data: MeshData, faces: set[int], deadline: float | None) -> None:
+    """A coordinate circle can include enclosed faces without taking in any new vertices."""
+    boundary = Facts.capture(data,faces).boundary
+    rings = trace_rings(data,boundary).rings
+    if len(rings)<2:
+        return
+    data.index()
+    additions: set[int] = set()
+    remaining = len(rings)
+    for ring in rings:
+        vertices = set(ring)
+        cap: set[int] = set()
+        for v in ring:
+            check_deadline(deadline,'checking faces enclosed by the circle')
+            for f in integer_list(data.vertex_faces.at(v)):
+                if (f not in faces and not data.source.flags['.select_poly'].item(f)
+                        and vertices.issuperset(integer_list(data.corners(f)))):
+                    cap.add(f)
+        if not cap:
+            continue
+        facts = Facts.capture(data,cap)
+        if (facts.vertices==vertices and len(facts.boundary)==len(vertices)
+                and facts.boundary<=boundary and len(vertices)+len(cap)==len(facts.edges)+1
+                and all(len(data.edge_faces.at(e))==2 for e in facts.edges)
+                and next(face_components(data,cap,deadline))==cap):
+            additions.update(cap)
+            remaining -= 1
+    if remaining==1:
+        faces.update(additions)
+
+
+def within(data: MeshData, rim: set[int], deadline: float | None) -> set[int] | None:
+    """The smaller set of faces with the edges `rim` on its border and nothing beyond its other
+    borders, even when stray faces keep it from being a patch."""
+    for faces in enclosed_sides(data,min(rim),rim,deadline):
+        border = Facts.capture(data,faces).boundary
+        if rim<=border and all(len(data.edge_faces.at(e))==1 for e in border-rim):
+            return faces
+    return None
+
+
 def selected(data: MeshData, deadline: float | None, *, allow_holes: bool,
-             allow_hidden_border: bool, expand: bool = True) -> tuple[Region, ...]:
+             allow_hidden_border: bool, expand: bool = True, coordinate_circle: bool = False) -> tuple[Region, ...]:
     """Preserve source selection semantics without binding intermediate faces or vertices."""
     check_deadline(deadline, 'finding selected patches')
     data.index_edges()
     flags = data.source.flags
-    regions: list[tuple[list[int], set[int]]] = []
+    regions: list[RegionFaces] = []
     for component in edge_components(data, selected_edges(data), deadline):
         seed = min(component)
         linked = {f for e in component for f in integer_list(data.edge_faces.at(e))}
@@ -54,7 +95,7 @@ def selected(data: MeshData, deadline: float | None, *, allow_holes: bool,
                 enclosure = enclosed_region(data, min(extra), component, deadline,
                     allow_holes=allow_holes, allow_hidden_border=allow_hidden_border,expand=expand)
                 if enclosure is not None:
-                    faces.update(enclosure[0])
+                    faces.update(enclosure.faces)
         if len(faces) == 0:
             if not allow_hidden_border:
                 require_visible(data, (v for e in component for v in ends(data, e)))
@@ -64,39 +105,42 @@ def selected(data: MeshData, deadline: float | None, *, allow_holes: bool,
                 continue
             enclosure = enclosed_region(data, seed, component, deadline, allow_holes=allow_holes,
                 allow_hidden_border=allow_hidden_border, raise_rejection=True,expand=expand)
-            if enclosure is None or enclosure[1] != component:
+            if enclosure is None or enclosure.boundary != component:
                 raise CircleRetry('The selected border does not identify one enclosed repair '
                                   + 'area: it is open or branches, or the faces inside it meet '
                                   + 'hidden geometry or an edge shared by more than two faces. '
                                   + 'Select the faces to repair, or complete the border around '
                                   + 'them.')
-            faces = enclosure[0]
+            faces = enclosure.faces
         for reached in face_components(data, faces, deadline):
-            regions.append((region_boundary(data, reached, allow_holes=allow_holes,
+            if coordinate_circle and all(flags['.select_poly'].item(f) for f in reached):
+                include_caps(data,reached,deadline)
+            regions.append(RegionFaces(region_boundary(data, reached, allow_holes=allow_holes,
                 deadline=deadline, allow_hidden_border=allow_hidden_border,
                 outer_edges=component,expand=expand), reached))
     if len(regions) == 0:
         raise CircleRetry('Select the faces to use or select the edges of a closed border.')
-    merged: list[tuple[list[int], set[int]]] = []
-    for ring, faces in regions:
-        overlapping = [(r, f) for r, f in merged if len(f.intersection(faces)) > 0]
+    merged: list[RegionFaces] = []
+    for region in regions:
+        ring, faces = region.ring, region.faces
+        overlapping = [other for other in merged if len(other.faces.intersection(faces)) > 0]
         if len(overlapping) > 0 and not allow_holes:
             raise CircleRetry('The selected borders enclose overlapping or nested patches. '
                               + 'Rebuilding them separately would replace the same faces twice. '
                               + 'Select their faces '
                               + 'as one area if they should be repaired together.')
         while len(overlapping) > 0:
-            faces = faces.union(*(f for _, f in overlapping))
-            merged = [(r, f) for r, f in merged if len(f.intersection(faces)) == 0]
+            faces = faces.union(*(other.faces for other in overlapping))
+            merged = [other for other in merged if len(other.faces.intersection(faces)) == 0]
             ring = region_boundary(data, faces, allow_holes=True, deadline=deadline,
                                    allow_hidden_border=allow_hidden_border,expand=expand)
-            overlapping = [(r, f) for r, f in merged if len(f.intersection(faces)) > 0]
-        merged.append((ring, faces))
-    return tuple((tuple(ring), frozenset(faces)) for ring, faces in merged)
+            overlapping = [other for other in merged if len(other.faces.intersection(faces)) > 0]
+        merged.append(RegionFaces(ring, faces))
+    return tuple(Region(tuple(region.ring), frozenset(region.faces)) for region in merged)
 
 
 def open_rim_region(data: MeshData, edges: set[int], deadline: float | None
-                    ) -> tuple[list[int], set[int]] | None:
+                    ) -> RegionFaces | None:
     """Resolve a rim bordering missing faces, keeping its outside surface excluded."""
     data.index_neighbors()
     if any(len(data.edge_faces.at(edge)) not in (1, 2) or any(
@@ -129,9 +173,9 @@ def open_rim_region(data: MeshData, edges: set[int], deadline: float | None
     if all(len(data.edge_faces.at(edge)) == 1 for edge in edges):
         # The missing side is determined by mesh winding even on a folded rim.
         outside_faces = {f for edge in edges for f in integer_list(data.edge_faces.at(edge))}
-        if winds_with(data, ring, outside_faces, edge_lookup[frozenset(ring[:2])]):
+        if winds_with(data, ring, outside_faces):
             ring = [ring[0], *ring[:0:-1]]
-        return ring, set()
+        return RegionFaces(ring, set())
     inside: set[int] = set()
     outside: set[int] = set()
     missing = False
@@ -177,6 +221,6 @@ def open_rim_region(data: MeshData, edges: set[int], deadline: float | None
             raise CircleRetry('Following the selected border reached faces on both sides. Select the '
                               + 'faces you want to replace.')
     # The outside face winds against the inside, so agreeing with it means reversing.
-    if winds_with(data, ring, outside, edge_lookup[frozenset(ring[:2])]):
+    if winds_with(data, ring, outside):
         ring = [ring[0], *ring[:0:-1]]
-    return ring, inside
+    return RegionFaces(ring, inside)

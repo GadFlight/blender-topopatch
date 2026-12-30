@@ -1,15 +1,49 @@
 # SPDX-License-Identifier: CC0-1.0
 """Owned region selection and bounded face traversal over captured topology arrays."""
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 import numpy as np
-from .batch_data import Flags, MeshData, integer_list
+from .batch_data import Domain, Flags, MeshData, integer_list
 from .geometry import check_deadline
 from .analysis_engine import NativePolygonInput
 
-type Region = tuple[tuple[int, ...], frozenset[int]]
-type Band = tuple[tuple[tuple[int, ...], ...], frozenset[int]]
+@dataclass(frozen=True)
+class Region:
+    """A selected disk: its ordered rim and its faces (native `region_route::Region`)."""
+    ring: tuple[int, ...]
+    faces: frozenset[int]
+
+
+@dataclass(frozen=True)
+class Band:
+    """A selected band: its closed rims and its faces (native `region_route::Band`)."""
+    rims: tuple[tuple[int, ...], ...]
+    faces: frozenset[int]
+
+
+@dataclass(frozen=True)
+class RegionFaces:
+    """A region being resolved: its ordered rim and its face set (native
+    `region_context::RegionFaces`)."""
+    ring: list[int]
+    faces: set[int]
+
+
+@dataclass(frozen=True)
+class Enclosure:
+    """Faces enclosed by a border and their border edges (native
+    `region_selection::Enclosure`)."""
+    faces: set[int]
+    boundary: set[int]
+
+
+@dataclass(frozen=True)
+class RegionQuery:
+    """The resolution options a cached selection of regions was resolved with."""
+    allow_holes: bool
+    allow_hidden_border: bool
+    expand: bool
 
 
 def edges_close_selection(data: MeshData) -> bool:
@@ -49,7 +83,7 @@ class Selection:
     bands_ready: bool = False
     bands: tuple[Band, ...] | None = None
     band_detail: str = ''
-    regions: dict[tuple[bool, bool, bool], tuple[Region, ...]] = field(default_factory=dict)
+    regions: dict[RegionQuery, tuple[Region, ...]] = field(default_factory=dict)
 
 
 def selected_edges(data: MeshData) -> set[int]:
@@ -103,24 +137,20 @@ def face_components(data: MeshData, faces: set[int], deadline: float | None = No
         yield reached
 
 
-def largest_selection(selection: Selection, domain: int) -> Selection:
-    """Restrict the owned planning flags to the winning component and its incidence."""
-    data = selection.data
-    rows = largest_patch(data, domain)
-    if not rows:
-        return selection
-    source = data.source
+def restricted(selection: Selection, rows: list[int], domain: Domain) -> Selection:
+    """Restrict the owned planning flags to the `domain` rows and their incidence."""
+    source = selection.data.source
     flags = dict(source.flags)
     verts = np.zeros(len(source.positions), dtype=np.bool_)
     edges = np.zeros(len(source.edges), dtype=np.bool_)
     faces = np.zeros(len(source.face_offsets)-1, dtype=np.bool_)
-    if domain == 2:
+    if domain is Domain.FACE:
         faces[rows] = True
         corners = np.repeat(faces, np.diff(source.face_offsets))
         edges[source.corner_edges[corners]] = True
         verts[source.corner_vertices[corners]] = True
     else:
-        if domain == 1:
+        if domain is Domain.EDGE:
             edges[rows] = True
             verts[source.edges[edges].ravel()] = True
         else:
@@ -133,17 +163,16 @@ def largest_selection(selection: Selection, domain: int) -> Selection:
     return Selection(MeshData(replace(source, flags=flags)))
 
 
-def largest_patch(data: MeshData, domain: int) -> list[int]:
+def largest_patch(data: MeshData, domain: Domain) -> list[int]:
     native = data.native_regions()
     if native is not None:
         return native.largest_patch(domain)
     source = data.source
-    suffix = ('vert', 'edge', 'poly')[domain]
-    selected = source.flags['.select_'+suffix] & ~source.flags['.hide_'+suffix]
+    selected = source.flags['.select_'+domain.suffix] & ~source.flags['.hide_'+domain.suffix]
     rows = set(integer_list(np.flatnonzero(selected).astype(np.int32)))
-    if domain == 2:
+    if domain is Domain.FACE:
         groups = face_components(data, rows)
-    elif domain == 1:
+    elif domain is Domain.EDGE:
         groups = edge_components(data, rows, None)
     else:
         endpoints: Flags = np.asarray(np.all(selected[source.edges],axis=1),dtype=np.bool_)
@@ -158,7 +187,32 @@ def largest_patch(data: MeshData, domain: int) -> list[int]:
 
 def closed_boundary(data: MeshData, faces: set[int], barriers: set[int] | None = None, *,
                     allow_hidden_border: bool = False) -> set[int] | None:
-    """Bulk-count only incident corners; reject hidden/nonmanifold or branching boundaries."""
+    """The border of `faces` when it is one visible loop without nonmanifold edges or branches."""
+    boundary = border_edges(data, faces, barriers, allow_hidden_border=allow_hidden_border)
+    if boundary is None:
+        return None
+    neighbors: dict[int, set[int]] = {}
+    degree = Counter[int]()
+    for e in sorted(boundary):
+        a, b = data.source.edges.item(e, 0), data.source.edges.item(e, 1)
+        neighbors.setdefault(a, set()).add(b)
+        neighbors.setdefault(b, set()).add(a)
+        degree.update((a, b))
+    if any(count != 2 for count in degree.values()):
+        return None
+    reached: set[int] = set()
+    pending = [next(iter(neighbors))]
+    while pending:
+        vertex = pending.pop()
+        if vertex not in reached:
+            reached.add(vertex)
+            pending.extend(neighbors[vertex] - reached)
+    return boundary if len(reached) == len(neighbors) else None
+
+
+def border_edges(data: MeshData, faces: set[int], barriers: set[int] | None, *,
+                 allow_hidden_border: bool) -> set[int] | None:
+    """The visible border edges of `faces`, all of them in `barriers`, or selected without it."""
     if len(faces) == 0:
         return None
     data.index_edges()
@@ -179,24 +233,7 @@ def closed_boundary(data: MeshData, faces: set[int], barriers: set[int] | None =
             return None
     elif not set(integer_list(boundary)) <= barriers:
         return None
-    endpoints = data.source.edges[boundary]
-    vertices, degree = np.unique(endpoints, return_counts=True)
-    if not np.all(np.equal(degree, 2)):
-        return None
-    neighbors: dict[int, set[int]] = {}
-    for row in range(len(endpoints)):
-        a: int = endpoints.item(row, 0)
-        b: int = endpoints.item(row, 1)
-        neighbors.setdefault(a, set()).add(b)
-        neighbors.setdefault(b, set()).add(a)
-    reached: set[int] = set()
-    pending = [next(iter(neighbors))]
-    while len(pending) > 0:
-        vertex = pending.pop()
-        if vertex not in reached:
-            reached.add(vertex)
-            pending.extend(neighbors[vertex] - reached)
-    return set(integer_list(boundary)) if len(reached) == len(vertices) else None
+    return set(integer_list(boundary))
 
 
 def enclosed_sides(data: MeshData, edge: int, barriers: set[int], deadline: float | None
@@ -234,7 +271,7 @@ def enclosed_sides(data: MeshData, edge: int, barriers: set[int], deadline: floa
 
 
 def smallest_enclosure(data: MeshData, edge: int, barriers: set[int], deadline: float | None
-                       ) -> tuple[set[int], set[int]] | None:
+                       ) -> Enclosure | None:
     """Bound the competing side once a valid enclosure wins; keep face-index ties exact."""
     data.index_neighbors()
     source = data.source
@@ -244,7 +281,7 @@ def smallest_enclosure(data: MeshData, edge: int, barriers: set[int], deadline: 
     visited = [{f} for f in seeds]
     blocked = source.flags['.hide_edge'].copy()
     blocked[list(barriers)] = True
-    best: tuple[set[int], set[int]] | None = None
+    best: Enclosure | None = None
     score: tuple[int, int] | None = None
     while any(len(queue) > 0 for queue in queues):
         check_deadline(deadline, 'finding the enclosed interior')
@@ -262,5 +299,5 @@ def smallest_enclosure(data: MeshData, edge: int, barriers: set[int], deadline: 
                 boundary = closed_boundary(data, faces, barriers)
                 candidate = len(faces), min(faces)
                 if boundary is not None and (score is None or candidate < score):
-                    best, score = (faces, boundary), candidate
+                    best, score = Enclosure(faces, boundary), candidate
     return best

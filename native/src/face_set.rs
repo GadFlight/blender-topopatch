@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: CC0-1.0
 //! A positive sculpt face-set identifier when the increasing sequence is exhausted.
+use crate::py_errors::PyResult;
 use pyo3::{buffer::PyBuffer, prelude::*};
 use std::collections::BTreeSet;
 

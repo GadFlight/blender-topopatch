@@ -1,218 +1,219 @@
 // SPDX-License-Identifier: CC0-1.0
 //! Fixed-rim region relaxation owns symmetry preparation and all intermediate coordinates.
+use crate::Position;
 use crate::{
-    Point,
     budget::Budget,
-    errors::{Error, SolveError},
-    region_context::RegionContext,
+    errors::{Error, Fault},
+    goal_surface::{Patch, across},
+    region_context::{Problem, RegionContext, RegionFaces},
     source_constraints::{Maps, SourceConstraints},
 };
 use pyo3::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-#[cfg(test)]
-#[path = "../../tests/native_region_relax.rs"]
-mod tests;
-
 #[pyclass(frozen)]
-pub(crate) struct Relaxed {
-    pub(crate) coordinates: Vec<(usize, Point)>,
+pub struct Relaxed {
+    pub coordinates: Vec<Position>,
     #[pyo3(get)]
-    pub(crate) missed: usize,
-    #[pyo3(get)]
-    pub(crate) outside: usize,
-    #[pyo3(get)]
-    pub(crate) started: bool,
-    #[pyo3(get)]
-    pub(crate) conformed: usize,
+    pub conformed: usize,
 }
 #[pymethods]
 impl Relaxed {
-    fn positions(&self) -> Vec<(usize, Point)> {
-        self.coordinates.clone()
+    fn positions(&self) -> Vec<crate::py_base::PyPosition> {
+        crate::py_base::to_python(&self.coordinates)
     }
 }
-impl Relaxed {
-    fn add_projection_to(&self, failure: &mut crate::errors::Failure) {
-        let (missed, outside) = failure.projection_status.unwrap_or_default();
-        failure.projection_status = Some((self.missed + missed, self.outside + outside));
-        failure.projection_started |= self.started;
+/// A relaxation with its surroundings: the interior relaxation, the surrounding vertices
+/// that moved, a projection failure of the surroundings, and any other refusal of them.
+pub(crate) struct Completed<R> {
+    pub relaxed: R,
+    pub moved: Vec<Position>,
+    pub failure: Option<crate::orbits::Failure>,
+    pub refusal: Option<Fault>,
+}
+
+impl<R> Completed<R> {
+    /// The relaxation with its surroundings, or with their refusal.
+    pub(crate) fn of(
+        relaxed: R,
+        surroundings: Result<
+            crate::local_relaxation::border::Finished,
+            crate::region_context::Problem,
+        >,
+    ) -> Self {
+        match surroundings {
+            Ok(crate::local_relaxation::border::Finished { moved, failure }) => Self {
+                relaxed,
+                moved,
+                failure,
+                refusal: None,
+            },
+            Err(problem) => Self {
+                relaxed,
+                moved: Vec::new(),
+                failure: None,
+                refusal: Some(problem.into()),
+            },
+        }
     }
 }
-/// Relaxed regions with their surroundings: the interior relaxation, the surrounding
-/// vertices that moved, a projection failure of the surroundings, and any other refusal
-/// of the surroundings.
-pub(crate) type Completed = (
-    Relaxed,
-    Vec<(usize, Point)>,
-    Option<crate::orbits::Failure>,
-    Option<Py<PyAny>>,
-);
+
+/// `Completed` as Python reads it.
+#[pyclass(frozen, get_all, module = "_analysis")]
+pub(crate) struct Relaxation {
+    pub relaxed: Py<PyAny>,
+    pub moved: Vec<crate::py_base::PyPosition>,
+    pub failure: Option<crate::py_errors::OrbitFailure>,
+    pub refusal: Option<Py<PyAny>>,
+}
+
+crate::py_errors::traversed!(Relaxation: relaxed, refusal);
+
+impl<'py, R> IntoPyObject<'py> for Completed<R>
+where
+    R: IntoPyObject<'py>,
+    PyErr: From<R::Error>,
+{
+    type Target = Relaxation;
+    type Output = Bound<'py, Relaxation>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> pyo3::PyResult<Self::Output> {
+        use pyo3::BoundObject;
+        let relaxed = self.relaxed.into_pyobject(py)?.into_any().unbind();
+        Bound::new(
+            py,
+            Relaxation {
+                relaxed,
+                moved: crate::py_base::to_python(&self.moved),
+                failure: self.failure.map(Into::into),
+                refusal: self
+                    .refusal
+                    .map(|fault| crate::region_context::recovery::exception(py, fault)),
+            },
+        )
+    }
+}
+/// Where smoothing moved each finished region's vertices. A region that mirrors an earlier
+/// one takes that one's result, reflected: smoothing it on its own splits its quads
+/// differently and leaves the two sides apart.
+struct Smoothed {
+    patches: Vec<Patch>,
+    finished: Vec<Vec<Position>>,
+}
+
+impl Smoothed {
+    fn new(regions: &[RegionFaces]) -> Self {
+        let patches = regions
+            .iter()
+            .map(|region| Patch {
+                rims: vec![region.ring.clone()],
+                faces: region.faces.iter().copied().collect(),
+            })
+            .collect();
+        Self {
+            patches,
+            finished: Vec::new(),
+        }
+    }
+    /// The next region's result: mirrored when `constraints` relates it to an earlier one,
+    /// otherwise from `smooth`.
+    fn next(
+        &mut self,
+        constraints: Option<&SourceConstraints>,
+        budget: &Budget,
+        smooth: impl FnOnce() -> Result<Vec<Position>, Fault>,
+    ) -> Result<&[Position], Fault> {
+        let index = self.finished.len();
+        let image = match constraints {
+            Some(constraints) => constraints.image(&self.patches, index, budget)?,
+            None => None,
+        };
+        let finished = match image {
+            Some(image) => self.finished[image.earlier]
+                .iter()
+                .map(|p| Position::new(image.rows[&p.vertex], across(p.point, image.mask)))
+                .collect(),
+            None => smooth()?,
+        };
+        self.finished.push(finished);
+        Ok(&self.finished[index])
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn routed(
     source: &RegionContext,
-    py: Python<'_>,
-    regions: Vec<(Vec<usize>, BTreeSet<usize>)>,
+    regions: Vec<RegionFaces>,
     maps: Maps,
     constrained: bool,
-    goal: &str,
     seconds: Option<f64>,
-) -> PyResult<Relaxed> {
+) -> Result<Relaxed, Fault> {
     if !crate::budget::valid_seconds(seconds)
-        || !matches!(goal, "FLAT" | "ORIGINAL" | "DOME")
-        || regions.iter().any(|(ring, faces)| {
+        || regions.iter().any(|RegionFaces { ring, faces }| {
             ring.len() < 3
                 || ring
                     .iter()
-                    .any(|&v| v >= source.flags.hidden_vertices.len())
+                    .any(|&v| v >= source.flags.hidden.vertices.len())
                 || ring.iter().copied().collect::<HashSet<_>>().len() != ring.len()
-                || faces.iter().any(|&f| f >= source.flags.hidden_faces.len())
+                || faces.iter().any(|&f| f >= source.flags.hidden.faces.len())
         })
     {
         return Err(Error::Invalid("Invalid face-stepped relaxation input").into());
     }
     let budget = Budget::start(seconds);
-    // Concurrent searches may be waiting for Python: hold it only to build errors.
-    let constraints = py.detach(|| {
-        source.prepare(&budget)?;
-        SourceConstraints::from_owned(source, maps, &budget)
-    })?;
+    source.prepare(&budget)?;
+    let constraints = SourceConstraints::from_owned(source, maps, &budget)?;
     let rings: BTreeSet<BTreeSet<_>> = regions
         .iter()
-        .map(|(ring, _)| ring.iter().copied().collect())
+        .map(|region| region.ring.iter().copied().collect())
         .collect();
     if rings.len() > 1
-        && (!constrained || !constraints.related_rings(py, &rings, &regions[0].0, &budget)?)
+        && (!constrained || !constraints.related_rings(&rings, &regions[0].ring, &budget)?)
     {
-        return Err(Error::Solve(
+        let patches: Vec<_> = regions.iter().map(|region| region.faces.clone()).collect();
+        return Err(Problem::separate_patches(
             "Select one connected patch, or mirrored copies of it.",
-            crate::errors::reason::SEPARATE_PATCHES,
+            source.smaller_patches(&patches),
         )
         .into());
     }
     let mut coordinates = BTreeMap::new();
     let mut result = Relaxed {
         coordinates: Vec::new(),
-        missed: 0,
-        outside: 0,
-        started: false,
         conformed: 0,
     };
-    for (number, (ring, faces)) in regions.into_iter().enumerate() {
-        let finished = (|| {
+    let mut smoothed = Smoothed::new(&regions);
+    for (number, RegionFaces { ring, faces }) in regions.into_iter().enumerate() {
+        let finished = (|| -> Result<(), Fault> {
             budget.check()?;
-            let vertices: BTreeSet<_> = py.detach(|| {
-                faces
-                    .iter()
-                    .flat_map(|&f| source.corners(f))
-                    .map(|&v| v as usize)
-                    .collect()
-            });
+            let vertices: BTreeSet<_> = faces
+                .iter()
+                .flat_map(|&f| source.corners(f))
+                .map(|&v| v as usize)
+                .collect();
             let masks = if constrained {
-                constraints.boundary_masks(py, ring.clone(), budget.remaining())?
+                constraints.boundary_masks(ring.clone(), budget.remaining())?
             } else {
                 Vec::new()
             };
             let protected: HashSet<usize> = if constrained {
                 constraints
-                    .protected(py, vertices.into_iter().collect(), budget.remaining())?
+                    .protected(vertices.into_iter().collect(), budget.remaining())?
                     .into_iter()
                     .collect()
             } else {
-                py.detach(|| {
-                    let flags = source.eligibility(&budget)?;
-                    Ok::<_, Error>(
-                        vertices
-                            .into_iter()
-                            .filter(|&v| flags.geometry_hidden(v))
-                            .collect(),
-                    )
-                })?
+                let flags = source.eligibility(&budget)?;
+                vertices
+                    .into_iter()
+                    .filter(|&v| flags.geometry_hidden(v))
+                    .collect()
             };
             if !protected.is_empty() {
-                return Err(SolveError::new_err(crate::region_context::HIDDEN_CONTACT));
+                return Err(source.hidden_contact(protected).into());
             }
-            if !faces.is_empty() && goal == "ORIGINAL" {
-                return crate::disk_input::smooth_region(
-                    source, py, &ring, &faces, &masks, &protected, &budget,
-                );
-            }
-            let disk = crate::disk_input::prepare_routed(
-                source,
-                py,
-                ring,
-                faces.into_iter().collect(),
-                masks.clone(),
-                budget.remaining(),
-            )?;
-            disk.relax_routed(py, goal, &masks, protected, &budget)
-        })();
-        match finished {
-            Ok(finished) => {
-                coordinates.extend(finished.coordinates);
-                result.missed += finished.missed;
-                result.outside += finished.outside;
-                result.started |= finished.started;
-            }
-            Err(error) => {
-                let mut details = crate::errors::failure(py, &error)?;
-                details.region_number = Some(number + 1);
-                if error.is_instance_of::<SolveError>(py) {
-                    result.add_projection_to(&mut details);
-                }
-                return Err(error);
-            }
-        }
-    }
-    result.coordinates = coordinates.into_iter().collect();
-    Ok(result)
-}
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run(
-    source: &RegionContext,
-    py: Python<'_>,
-    regions: Vec<(Vec<usize>, BTreeSet<usize>)>,
-    initial: Vec<(usize, Point)>,
-    maps: Maps,
-    constrained: bool,
-    goal: &str,
-    surface: Option<&crate::surface_projector::SurfaceProjector>,
-    seconds: Option<f64>,
-) -> PyResult<Relaxed> {
-    if !crate::budget::valid_seconds(seconds)
-        || initial.iter().any(|(v, p)| {
-            *v >= source.flags.hidden_vertices.len() || p.iter().any(|v| !v.is_finite())
-        })
-    {
-        return Err(Error::Invalid("Invalid fixed-rim relaxation options").into());
-    }
-    if regions.iter().any(|(ring, faces)| {
-        ring.len() < 3
-            || ring
-                .iter()
-                .any(|&v| v >= source.flags.hidden_vertices.len())
-            || ring.iter().copied().collect::<HashSet<_>>().len() != ring.len()
-            || faces.iter().any(|&f| f >= source.flags.hidden_faces.len())
-    }) {
-        return Err(Error::Invalid("Invalid fixed-rim relaxation regions").into());
-    }
-    let budget = Budget::start(seconds);
-    let constraints = py.detach(|| SourceConstraints::from_owned(source, maps, &budget))?;
-    let mut initial: HashMap<_, _> = initial.into_iter().collect();
-    let mut coordinates = BTreeMap::new();
-    let mut result = Relaxed {
-        coordinates: Vec::new(),
-        missed: 0,
-        outside: 0,
-        started: false,
-        conformed: 0,
-    };
-    for (number, (ring, faces)) in regions.into_iter().enumerate() {
-        let completed = (|| {
-            budget.check()?;
-            let correspondence = if constrained {
+            let pairs = if constrained {
                 constraints.invariants(
-                    py,
                     ring.clone(),
                     faces.iter().copied().collect(),
                     budget.remaining(),
@@ -220,98 +221,146 @@ pub(crate) fn run(
             } else {
                 Vec::new()
             };
-            let masks: Vec<_> = correspondence.iter().map(|(m, _)| *m).collect();
+            // The border matches its mirror, but the faces inside do not.
+            if pairs.len() != masks.len() {
+                return Err(crate::physical_relax::Refusal::NoMirrorMatch.error().into());
+            }
+            let moved = smoothed.next(constrained.then_some(&constraints), &budget, || {
+                crate::disk_input::smooth_region(source, &ring, &faces, &pairs, &protected, &budget)
+                    .map(|relaxed| relaxed.coordinates)
+            })?;
+            coordinates.extend(moved.iter().copied());
+            Ok(())
+        })();
+        if let Err(mut error) = finished {
+            error.details().region_number = Some(number + 1);
+            return Err(error);
+        }
+    }
+    result.coordinates = coordinates
+        .into_iter()
+        .map(|(v, p)| Position::new(v, p))
+        .collect();
+    Ok(result)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run(
+    source: &RegionContext,
+    regions: Vec<RegionFaces>,
+    initial: Vec<Position>,
+    maps: Maps,
+    constrained: bool,
+    seconds: Option<f64>,
+) -> Result<Relaxed, Fault> {
+    if !crate::budget::valid_seconds(seconds)
+        || initial
+            .iter()
+            .any(|p| !p.fits(source.flags.hidden.vertices.len()))
+    {
+        return Err(Error::Invalid("Invalid fixed-rim relaxation options").into());
+    }
+    if regions.iter().any(|RegionFaces { ring, faces }| {
+        ring.len() < 3
+            || ring
+                .iter()
+                .any(|&v| v >= source.flags.hidden.vertices.len())
+            || ring.iter().copied().collect::<HashSet<_>>().len() != ring.len()
+            || faces.iter().any(|&f| f >= source.flags.hidden.faces.len())
+    }) {
+        return Err(Error::Invalid("Invalid fixed-rim relaxation regions").into());
+    }
+    let budget = Budget::start(seconds);
+    let constraints = SourceConstraints::from_owned(source, maps, &budget)?;
+    let mut initial: HashMap<_, _> = initial.into_iter().collect();
+    let mut coordinates = BTreeMap::new();
+    let mut result = Relaxed {
+        coordinates: Vec::new(),
+        conformed: 0,
+    };
+    let mut smoothed = Smoothed::new(&regions);
+    for (number, RegionFaces { ring, faces }) in regions.into_iter().enumerate() {
+        let completed = (|| -> Result<(), Fault> {
+            budget.check()?;
+            let correspondence = if constrained {
+                constraints.invariants(
+                    ring.clone(),
+                    faces.iter().copied().collect(),
+                    budget.remaining(),
+                )?
+            } else {
+                Vec::new()
+            };
+            let masks: Vec<_> = correspondence.iter().map(|map| map.mask).collect();
             let targets = if masks.is_empty() {
                 Vec::new()
             } else {
-                constraints.ring_positions(py, ring.clone(), initial.clone(), budget.remaining())?
+                constraints.ring_positions(ring.clone(), initial.clone(), budget.remaining())?
             };
-            let moved = crate::region_conform::run(source, py, targets, &faces, &budget)?;
-            result.conformed += moved.len();
+            let moved = crate::region_context::report(crate::region_conform::run_owned(
+                source, targets, &faces, &budget,
+            ))?;
+            result.conformed += moved
+                .iter()
+                .filter(|p| crate::region_conform::aligned(source, p.vertex, p.point))
+                .count();
             initial.extend(moved.iter().copied());
             coordinates.extend(moved);
             if constrained {
                 constraints.check_ring(
-                    py,
                     ring.clone(),
                     masks.clone(),
                     initial.clone(),
                     budget.remaining(),
                 )?;
             }
-            let vertices: BTreeSet<_> = py.detach(|| {
-                source.prepare(&budget)?;
-                Ok::<_, Error>(
-                    faces
-                        .iter()
-                        .flat_map(|&f| source.corners(f))
-                        .map(|&v| v as usize)
-                        .collect(),
-                )
-            })?;
+            source.prepare(&budget)?;
+            let vertices: BTreeSet<_> = faces
+                .iter()
+                .flat_map(|&f| source.corners(f))
+                .map(|&v| v as usize)
+                .collect();
             let protected: HashSet<_> = if constrained {
                 constraints
-                    .protected(py, vertices.into_iter().collect(), budget.remaining())?
+                    .protected(vertices.into_iter().collect(), budget.remaining())?
                     .into_iter()
                     .collect()
             } else {
-                py.detach(|| {
-                    let flags = source.eligibility(&budget)?;
-                    Ok::<_, Error>(
-                        vertices
-                            .into_iter()
-                            .filter(|&v| flags.geometry_hidden(v))
-                            .collect(),
-                    )
-                })?
+                let flags = source.eligibility(&budget)?;
+                vertices
+                    .into_iter()
+                    .filter(|&v| flags.geometry_hidden(v))
+                    .collect()
             };
             if !protected.is_empty() {
-                return Err(SolveError::new_err(crate::region_context::HIDDEN_CONTACT));
+                return Err(source.hidden_contact(protected).into());
             }
-            let prepare = || {
-                crate::disk_input::prepare(
-                    source,
-                    py,
-                    ring.clone(),
-                    faces.iter().copied().collect(),
-                    initial.iter().map(|(&v, &p)| (v, p)).collect(),
-                    masks.clone(),
-                    goal,
-                    false,
-                    None,
-                    budget.remaining(),
-                    &[],
-                )
-            };
-            let finished = if !faces.is_empty()
-                && goal == "ORIGINAL"
-                && surface.is_none_or(|s| s.full_reach())
-            {
-                let context = py.detach(|| {
-                    let moved: Vec<_> = initial.iter().map(|(&v, &p)| (v, p)).collect();
-                    source.with_mesh(&source.mesh.updated(&moved)?)
-                })?;
+            let finished = smoothed.next(constrained.then_some(&constraints), &budget, || {
+                let moved: Vec<_> = initial.iter().map(|(&v, &p)| Position::new(v, p)).collect();
+                let context = source.with_mesh(&source.mesh.updated(&moved)?)?;
                 crate::disk_input::smooth_region(
-                    &context, py, &ring, &faces, &masks, &protected, &budget,
-                )?
-            } else {
-                prepare()?.relax_prepared(py, goal, &masks, protected, surface, &budget)?
-            };
-            initial.extend(finished.coordinates.iter().copied());
-            coordinates.extend(finished.coordinates);
-            result.missed += finished.missed;
-            result.outside += finished.outside;
-            result.started |= finished.started;
-            Ok::<_, PyErr>(())
+                    &context,
+                    &ring,
+                    &faces,
+                    &correspondence,
+                    &protected,
+                    &budget,
+                )
+                .map(|relaxed| relaxed.coordinates)
+            })?;
+            initial.extend(finished.iter().copied());
+            coordinates.extend(finished.iter().copied());
+            Ok(())
         })();
-        if let Err(error) = completed {
-            let mut details = crate::errors::failure(py, &error)?;
+        if let Err(mut error) = completed {
+            let details = error.details();
             details.region_number = Some(number + 1);
-            result.add_projection_to(&mut details);
             details.conformed = result.conformed;
             return Err(error);
         }
     }
-    result.coordinates = coordinates.into_iter().collect();
+    result.coordinates = coordinates
+        .into_iter()
+        .map(|(v, p)| Position::new(v, p))
+        .collect();
     Ok(result)
 }

@@ -1,36 +1,62 @@
 # SPDX-License-Identifier: CC0-1.0
 [package]
-name = "topopatch-analysis"
-version = "0.2.1"
 license = "CC0-1.0"
+name = "topopatch-analysis"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 
+autotests = false
+
+# One compile serves both the deployed extension and the Rust tests: both link this rlib.
+# `crates/extension` links it as the `_analysis` module and `crates/tests` holds the tests
+# (a unit-test harness here would recompile the whole crate a second time with cfg(test)).
+# A cdylib here would make Cargo wait for every crate below to finish code generation
+# before starting this one.
 [lib]
-name = "_analysis"
-crate-type = ["cdylib"]
+name = "topopatch_analysis"
+test = false
+doctest = false
+
+# The engine is split into crates along its dependency order so that an edit recompiles
+# only its own crate and links the ones above it. This root package holds the region
+# orchestration and every PyO3 binding, and it re-exports the lower crates' modules under
+# their old paths. geometry is a separately published crate with its own lockfile.
+[workspace]
+members = ["crates/*"]
+default-members = [".", "crates/extension", "crates/crate-tests", "crates/tests"]
+exclude = ["geometry"]
 
 [dependencies]
-topopatch-geometry = { path = "geometry" }
-# Input identity for the result cache; `rayon` hashes large buffers in parallel.
+topopatch-base = { path = "crates/base" }
+topopatch-mesh = { path = "crates/mesh" }
+topopatch-search = { path = "crates/search" }
+topopatch-shapes = { path = "crates/shapes" }
+topopatch-rows = { path = "crates/rows" }
+topopatch-disk = { path = "crates/disk" }
+topopatch-bands = { path = "crates/bands" }
+topopatch-fill = { path = "crates/fill" }
 blake3 = { version = "1.8", features = ["rayon"] }
-# Compresses the candidate evidence archive off the UI thread.
-flate2 = "1.1"
-nalgebra = { version = "0.34", default-features = false, features = ["std"] }
 pyo3 = { version = "0.29", features = ["abi3-py313"] }
 rayon = "1.11"
 
-[features]
-# Instrumented builds are for allocation accounting, never latency comparisons.
-allocation-profile = []
-
-# This is the local production profile: favor short build/deploy cycles. build.ps1 adds
-# `-C target-cpu=native`, so its binary runs only on CPUs like the build machine's.
+# This is the local production profile: favor short build/deploy cycles. `build.ps1`
+# adds `-C target-cpu=native`, so its binary runs only on CPUs like the build machine's.
 [profile.release]
 opt-level = 2
-lto = false
-codegen-units = 16
+# 2026-12-22, one-line edit to a deployed engine: 16 units with rustc's default thin-local
+# LTO took 49 s for the library; LTO off with 256 units took 26 s. Capture benchmarks ran
+# about 3% slower in total (52.6 s against 51.1 s). The `dist` profile keeps full optimization.
+lto = "off"
+codegen-units = 256
 incremental = true
+
+# The test code itself does little work; the engine crates it calls keep the full profile.
+[profile.release.package.topopatch-tests]
+opt-level = 1
+
+[profile.release.package.topopatch-crate-tests]
+opt-level = 1
 
 # The distribution profile: full optimization for a binary built once per release, with
 # a generic x86-64-v3 target set by `build.ps1 -Distribution` instead of the native CPU.

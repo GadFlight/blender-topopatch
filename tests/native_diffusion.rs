@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: CC0-1.0
-use super::*;
-
+use _analysis::diffusion::*;
+use _analysis::errors::Error;
+use _analysis::mesh_input::MeshInput;
 fn edge_mesh(edges: &[i32], vertices: usize) -> MeshInput {
     MeshInput::from_owned(
         vec![0.; vertices * 3],
@@ -59,7 +60,7 @@ fn system_size_bounds_allow_long_paths_to_converge() {
             [i.checked_sub(1), (i + 1 < count).then_some(i + 1)]
                 .into_iter()
                 .flatten()
-                .map(|j| (j, 1.))
+                .map(|j| Coupling::new(j, 1.))
                 .collect()
         })
         .collect();
@@ -79,7 +80,10 @@ fn equivalent_weighted_systems_have_the_same_solution() {
     for coordinates in [1e-8, 1., 1e8] {
         for weight in [1e-14, 1e-7, 1., 1e7, 1e14] {
             let diagonal = [2. * weight, 3. * weight];
-            let adjacent = vec![vec![(1, weight)], vec![(0, weight)]];
+            let adjacent = vec![
+                vec![Coupling::new(1, weight)],
+                vec![Coupling::new(0, weight)],
+            ];
             let rhs = [
                 std::array::from_fn(|a| {
                     weight * coordinates * (2. * expected[0][a] - expected[1][a])

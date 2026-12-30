@@ -2,7 +2,7 @@
 
 ## Source layout
 
-`topopatch/` holds the installable Blender package. `native/src/` implements the optional geometry engine. The Rust crate includes its unit cases from `tests/`. The Python package has no runtime dependency on this source tree's tests, examples or build tools.
+`topopatch/` holds the installable Blender package. `native/` implements the optional Rust helper as a Cargo workspace. The computation crates under `native/crates/` build in dependency order: `base`, `mesh`, `search`, `shapes`, `rows`, `disk`, `bands` and `fill`. The root crate in `native/src/` adds the Python bindings, and `native/crates/extension` links the importable module. Two test packages compile the Rust tests in `tests/`. The Python package has no runtime dependency on this source tree's tests, examples or build tools.
 
 ## Build and verify
 
@@ -16,14 +16,14 @@ describes the combined native distribution.
 Use Python 3.13 or newer and Rust with Cargo. The engine tests embed CPython, so the development libraries and interpreter must be available to PyO3. Cargo resolves dependencies using the committed lockfile. From the repository root run
 
 ```console
-cargo fmt --manifest-path native/Cargo.toml -- --check
-cargo clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
-cargo test --locked --manifest-path native/Cargo.toml
+cargo fmt --manifest-path native/Cargo.toml --all -- --check
+cargo clippy --locked --manifest-path native/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --locked --manifest-path native/Cargo.toml --workspace
 python -m unittest discover -s tests -p "test_*.py"
 python tools/package_addon.py
 ```
 
-To exercise the Python geometry fallback, install NumPy in a Python 3.13+ environment and run `python tools/check_fallback.py`. It checks tessellation and band density against known areas without starting Blender.
+To exercise the Python geometry fallback, install NumPy in a Python 3.13+ environment and run `python tools/check_fallback.py`. It checks tessellation and face areas against known values without starting Blender.
 
 The default ZIP contains the reachable Python modules starting from registration. It excludes the native engine, generated examples and developer tools. ZIP members have fixed timestamps and permissions.
 
@@ -44,8 +44,12 @@ In an activated Python virtual environment, install the build tools and compile 
 ```console
 python -m pip install "maturin>=1.9,<2" numpy
 rustc -vV
-maturin build --locked --profile dist --target-dir build --manifest-path native/Cargo.toml
+cd native
+maturin build --locked --profile dist --target-dir ../build
+cd ..
 ```
+
+Run maturin inside `native/`, where `pyproject.toml` selects the extension package.
 
 Choose the library and output name for the host. For example, on ARM64 Linux:
 
@@ -64,7 +68,7 @@ Before distributing, regenerate the native copyright notices with the build tool
 
 ## Bring a change into the public tree
 
-Review the changed operator and follow its imports through both backends. Copy the required source and regression assertions. Keep changes to public build paths, packaging and tests when applying upstream edits. When changing a runtime module loaded by name, update the packaging entry points and check the generated ZIP. For a new Rust test module, include its test source at the path referenced by the crate.
+Review the changed operator and follow its imports through both backends. Copy the required source and regression assertions. Keep changes to public build paths, packaging and tests when applying upstream edits. When changing a runtime module loaded by name, update the packaging entry points and check the generated ZIP. List a new Rust test module in `tests/native_crates.rs`, or in `tests/native_engine.rs` if it needs the Python bindings.
 
 Reduce reported mesh problems to a procedural example with a named invariant. A few vertices, an edge loop or two rings are often enough. Preserve face order when winding matters. Use the actual production geometry routine for the assertion. Keep generated meshes, scenes, captures, logs and source snapshots outside version control. Update the examples guide when a new shape becomes reusable.
 

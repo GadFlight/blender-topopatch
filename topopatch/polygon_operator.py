@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: CC0-1.0
 """Adjustable corner-defined polygon filling using the shared patch controls and recovery."""
+from functools import partial
 from typing import TYPE_CHECKING, ClassVar, final, override
 from bpy.props import EnumProperty, FloatProperty
 from bmesh.types import BMesh
 from bpy.types import Context
-from . import batch_input
-from .interiors import Replacement
+from . import batch_input, stray_faces
+from .batch_rebuild import Planned
 from .batch_constraints import Constraints
 from .geometry import CircleRetry
 from .mesh_utils import RegistrationOption
-from .patch_operator import AdaptivePatch
-from .patch_operator import draw_patch_controls
+from .patch_operator import AdaptivePatch, draw_patch_controls
 from .patch_plan import PatchInterior, refuse_shape_keys
 from .surface import GoalShape, ProjectionStatus
-from .polygon import rebuild_polygon
+from .polygon import hole_rims, rebuild_polygon
 
 
 @final
@@ -43,7 +43,7 @@ class PolygonPatch(AdaptivePatch):
             ('RELAX', 'Relax', 'Relax the existing interior without changing its connections', 2),
             ('CONCENTRIC', 'Replace Concentric', 'Nested rings ending at one central point', 3),
             ('CONCENTRIC_GRID', 'Replace Concentric Grid', 'Concentric rings with a grid core', 4),
-            ('DENSITY', 'Alt Density', 'Target an original-patch face-count multiplier', 1)])
+            ('DENSITY', 'Alt Density', 'Fit the requested density with the Adaptive Fill layouts', 1)])
         goal_shape: EnumProperty(
             name='Goal Shape', default='ORIGINAL', options={'SKIP_SAVE'}, items=[
             ('FLAT', 'Flat', 'Fit a planar polygon and interior'),
@@ -68,17 +68,21 @@ class PolygonPatch(AdaptivePatch):
     @override
     def plan_patch(self, live: BMesh, mode: PatchInterior, status: ProjectionStatus,
                    deadline: float | None,
-                   acquisition: batch_input.Acquisition) -> tuple[Replacement, int]:
+                   acquisition: batch_input.Acquisition) -> Planned:
         if mode != 'RELAX':
             refuse_shape_keys(live)  # Before the donor capture, which the refusal would waste.
-        selection = acquisition.region_input()
+        if mode == 'RELAX':
+            acquisition.restore(None)
+            selection = acquisition.region_input()
+        else:
+            selection = acquisition.undo_damage(lambda chosen: chosen,
+                partial(stray_faces.find,corners=True),hole_rims,deadline)
         constraints = Constraints(selection.data, acquisition.reflection_input(deadline), deadline)
         donor_source = acquisition.donor_input() if mode != 'RELAX' else None
         return rebuild_polygon(live, self.angle_regularity, self.equal_sides, status, deadline,
                                goal_shape=self.goal_shape,
                                surrounding_layers=self.surrounding_layers,
                                allow_tris=self.allow_tris, constraints=constraints, mode=mode,
-                               relax_interior=self.relax_interior,
                                capture_base=self.capture_base,
                                selection=selection, donor_source=donor_source)
 

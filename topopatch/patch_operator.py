@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: CC0-1.0
 """Patch operations with surface, boundary and surrounding relaxation controls."""
-from . import candidate_audit, fill_score, preferences, publication
-from .batch_data import CoordinatePlan, MeshData
+from . import fill_score, preferences, publication, score_weights
+from .batch_data import CoordinatePlan, MeshData, SelectMode
 from .recovery_identity import editable_schema_poll
 from time import monotonic
 from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
 from contextvars import Token
 from typing import TYPE_CHECKING, ClassVar, Literal, final, override
 import bmesh
@@ -12,23 +14,27 @@ from bmesh.types import BMesh
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import Context, UILayout
 from bpy.ops import OperatorResult
-from .diagnostics import DensityFit, recorded
+from .diagnostics import DensityFit, PublicationComparison, recorded
 from .density_controls import DensityOperation
 from .recovery import fit_changed, retain_relaxation
 from .geometry import CalculationLimit, CircleRetry, Reason
 from .interiors import Replacement
 from .analysis_engine import using_native
+from .batch_face_checks import FOLDED_FILL, folded_refusal
 from .mesh_utils import INTERNAL_ERROR, RefusedInput, RegistrationOption, edit_mesh
-from .budget import BudgetOperation, fill_search, EXPANSION, TRIS, REPAIR_INTERSECTIONS
+from .budget import BudgetOperation, EffortPolicy, fill_search, EXPANSION, TRIS, REPAIR_INTERSECTIONS
 from .patch_plan import PatchInterior, rebuild, refuse_shape_keys, relax_base
 from .patch_result import BasePatch
-from .surface import AUTOMATIC_COARSE_START, GoalShape, ProjectionStatus
+from .fill_settings import (SIMPLE, STORED_AUTOMATIC, Automatic, Scan, read_coarseness, read_loops,
+                            read_scan, stored_level, stored_scan)
+from .surface import GoalShape, ProjectionStatus
+from .fill_measures import DensityReference
 from .batch_constraints import Constraints
 from . import batch_input, batch_rebuild, batch_surface_rows, density_policy, source_repair
-from .batch_regions import Selection, edges_close_selection, largest_selection
-from . import batch_region_input, batch_region_plan
+from .batch_regions import Selection, edges_close_selection
+from . import batch_region_input
 from mathutils import Vector
-from . import operation_ui
+from . import operation_ui, stray_faces
 
 
 def draw_patch_controls(operator: BudgetOperation, layout: UILayout,
@@ -65,17 +71,30 @@ def draw_patch_controls(operator: BudgetOperation, layout: UILayout,
         operation_ui.field(box, operator, 'surface_tolerance', 'Surface Fit Target')
         operation_ui.field(box, operator, 'surface_fit_weight', 'Surface Fit Weight')
 
+# The most of a request's time that a repair inside the patch may take
+# (native `region_fill::INSIDE_REPAIR_SHARE`).
+INSIDE_REPAIR_SHARE=.2
+
+
 def repair_note(source: MeshData, moved: dict[int,Vector]) -> str:
-    """The shape note of a Repair Intersections pass that moved `moved` on `source`."""
+    """The shape note of a repair that moved `moved` on `source`."""
     shift=max((p-source.point(v)).length for v,p in moved.items())
     return (f'Repaired intersecting source faces in a neighborhood of {len(moved)} vertices. '
             + f'Maximum vertex movement {shift:.4g} mesh units.')
+
+@dataclass(frozen=True, slots=True)
+class ReplacementOptions:
+    """Whether a replacement may use triangles and may adapt an odd boundary."""
+    allow_tris: bool
+    allow_boundary_adaptation: bool
+
 
 class PatchOperation(BudgetOperation):
     """Shared surface settings, planning, diagnostics and native history publication."""
 
     def density_edited(self, _context: Context) -> None:
-        self.density_walk = 0.
+        self.walk_station = 0.
+        self.walk_scan = stored_scan(Scan.EXACT)
 
     publication_started: bool = False
     result_coordinates: CoordinatePlan | None = None
@@ -93,7 +112,8 @@ class PatchOperation(BudgetOperation):
         goal_shape: GoalShape = 'ORIGINAL'
         boundary_changed: bool = False
         density_station: float = 0.
-        density_walk: float = 0.
+        walk_station: float = 0.
+        walk_scan: int = 0
         density_scan: int = 0
         density: float = 1.0
         relax_interior: bool = False
@@ -103,7 +123,7 @@ class PatchOperation(BudgetOperation):
         search_effort: EnumProperty(name='Search Effort', default='SINCERE', options={'SKIP_SAVE'},
             items=[
                 ('FIRST', 'Accept First Found', 'Use the first valid fill'),
-                ('EXHAUST', 'Exhaust Candidates or Budget', 'Compare eligible fills until the queue or time runs out, and require the surface fit target'),
+                ('EXHAUST', 'Exhaust Candidates or Budget', 'Compare eligible fills until the queue or time runs out'),
                 ('SINCERE', 'Sincere Effort', 'Search for a fill that meets the surface fit target and compare permitted border edits'),
             ])
         use_largest_patch: BoolProperty(name='Select Largest Patch', options={'SKIP_SAVE'},
@@ -111,7 +131,8 @@ class PatchOperation(BudgetOperation):
         allow_repair_intersections: BoolProperty(name='Repair Intersections',options={'SKIP_SAVE'},
             description='Separate crossing faces in local neighborhoods. The rim and adjoining vertices can move')
         surface_tolerance: FloatProperty(name='Surface Fit Target',default=batch_surface_rows.STANDARD_TOLERANCE,min=.01,soft_max=3.,
-            precision=2,options={'SKIP_SAVE'},description='Maximum sampled surface gap relative to the fitted face width. Accept First Found can exceed it')
+            precision=2,options={'SKIP_SAVE'},description='Largest gap from the surface to aim for, relative to the fitted face width. '
+            + 'If no fill found meets it, the closest one is used with a warning')
         goal_shape: EnumProperty(
             options={'SKIP_SAVE'}, name='Goal Shape', default='ORIGINAL', items=[
                 ('FLAT', 'Flat', 'Flat interior with the existing boundary fixed'),
@@ -119,10 +140,12 @@ class PatchOperation(BudgetOperation):
                 ('ORIGINAL', 'Original Surface', 'Project onto the captured original surface')])
         shape_note: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
         boundary_changed: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
-        # Signed origin of the walk producing the displayed number. Zero means typed.
-        density_walk: FloatProperty(default=0., options={'HIDDEN','SKIP_SAVE'})
+        # The station and direction of the walk producing the displayed number. A scan of
+        # zero means the number was typed.
+        walk_station: FloatProperty(default=0., options={'HIDDEN','SKIP_SAVE'})
+        walk_scan: IntProperty(default=0, min=-1, max=1, options={'HIDDEN','SKIP_SAVE'})
         density: FloatProperty(name='Density', update=density_edited, default=1., min=2.**-126, precision=3,
-            options={'SKIP_SAVE'}, description='Requested face count relative to the original patch')
+            options={'SKIP_SAVE'}, description='Face density relative to the faces around the patch')
         relax_interior: BoolProperty(name='Relax Interior', default=False, options={'SKIP_SAVE'},
             description='Apply Relax Patch to the finished interior, keeping its boundary and '
                         + 'connections')
@@ -151,10 +174,10 @@ class PatchOperation(BudgetOperation):
         return 'RELAX'
 
     @override
-    def effort_policy(self) -> tuple[bool, bool]:
+    def effort_policy(self) -> EffortPolicy:
         if not isinstance(self, AdaptivePatch):
             return super().effort_policy()
-        return self.search_effort != 'EXHAUST', self.search_effort == 'FIRST'
+        return EffortPolicy(self.search_effort != 'EXHAUST', self.search_effort == 'FIRST')
 
     @override
     def recovery_layers(self) -> int | None:
@@ -188,8 +211,8 @@ class PatchOperation(BudgetOperation):
     def apply_topology_allowances(self, mask: int) -> None:
         self.allow_repair_intersections = bool(mask & REPAIR_INTERSECTIONS)
 
-    def replacement_options(self) -> tuple[bool, bool]:
-        return False, False
+    def replacement_options(self) -> ReplacementOptions:
+        return ReplacementOptions(allow_tris=False, allow_boundary_adaptation=False)
 
     def adaptive_spacing(self) -> int:
         return 1
@@ -202,55 +225,44 @@ class PatchOperation(BudgetOperation):
 
     def plan_patch(self, live: BMesh, mode: PatchInterior, status: ProjectionStatus,
                    deadline: float | None,
-                   acquisition: batch_input.Acquisition) -> tuple[Replacement, int]:
+                   acquisition: batch_input.Acquisition) -> batch_rebuild.Planned:
         """Plan privately from `live`; the count is passed to `result_prefix`."""
-        allow_tris, allow_boundary_adaptation = self.replacement_options()
+        options = self.replacement_options()
+        allow_tris, allow_boundary_adaptation = options.allow_tris, options.allow_boundary_adaptation
         if mode != 'RELAX':
             refuse_shape_keys(live)  # Before the donor capture, which the refusal would waste.
-        selection = acquisition.region_input()
-        if self.use_largest_patch:
-            domain = max(i for i, active in enumerate(
-                acquisition.source_context().tool_settings.mesh_select_mode) if active)
-            selection = largest_selection(selection, domain)
+        domain = SelectMode.from_tool(
+            acquisition.source_context().tool_settings.mesh_select_mode).highest
+        def choose(selection: Selection) -> Selection:
+            return (batch_region_input.largest_selection(selection,domain) if self.use_largest_patch
+                    else selection)
+        if mode == 'RELAX':
+            acquisition.restore(None)
+            selection = choose(acquisition.region_input())
+        else:
+            selection = acquisition.undo_damage(choose,stray_faces.find,partial(
+                batch_region_input.hole_rims,cleanse=self.allow_cleanse_border),deadline)
         constraints = Constraints(selection.data, acquisition.reflection_input(deadline), deadline)
-        density_scale = 1.
-        reference_area = 0.
-        reference_count = 0
-        density = status.density_factor
-        # The Rust helper measures the Density reference in the request's call (`region_fill.rs`).
-        if (isinstance(self,Topopatch) and density is not None and self.goal_shape=='ORIGINAL'
-                and not using_native()):
-            try:
-                # Use the same recovered borders as the fill, measuring the unrepaired source.
-                request=batch_region_plan.Request(mode,flat_fallback=True,allow_tris=allow_tris,
-                    surrounding_layers=self.surrounding_layers,relax_boundary=self.relax_boundary,
-                    allow_boundary_adaptation=allow_boundary_adaptation,cleanse_border=self.allow_cleanse_border,
-                    allow_hidden_border=self.allow_whatever_works)
-                route=batch_rebuild.python_route(live,selection,request,constraints,None,status.snapshot(),deadline)
-                active=({f for _,faces in route.bands for f in faces} if route.kind=='BAND' else
-                        {f for image in route.images for f in image.faces})
-            except CalculationLimit:
-                raise
-            except RefusedInput:
-                pass  # Let the planner diagnose the input.
-            else:
-                measured = density_policy.reference(selection.data,active,deadline)
-                if measured is not None:
-                    source_area,reference_area = measured
-                    reference_count = len(active)
-                    density_scale = reference_area*reference_count/source_area
+        source = selection
         moved: dict[int,Vector]={}
         note=''
         unrepaired: RefusedInput | None=None
         repaired: batch_rebuild.Repair | None = None
         repair_token: Token[batch_rebuild.Repair | None] | None = None
         unrepaired_data = selection.data
-        # Flat and Dome rebuild the interior from the border, so they need no repair.
-        if self.topology_allowances() & REPAIR_INTERSECTIONS and using_native():
+        # Flat and Dome rebuild the interior from the border, so they need no repair. A repair
+        # inside the patch needs no permission; Repair Intersections lets it move the
+        # surroundings too.
+        reach: source_repair.Reach = 'AROUND' if self.topology_allowances() & REPAIR_INTERSECTIONS else 'INSIDE'
+        if self.goal_shape=='ORIGINAL' and using_native():
             # The Rust helper repairs in the request's call (`region_fill.rs`).
-            repaired = batch_rebuild.Repair()
+            repaired = batch_rebuild.Repair(reach)
             repair_token = batch_rebuild.repair.set(repaired)
-        elif self.topology_allowances() & REPAIR_INTERSECTIONS:
+        elif self.goal_shape=='ORIGINAL':
+            limit = deadline
+            if reach=='INSIDE' and deadline is not None:
+                now = monotonic()
+                limit = now+max(0.,deadline-now)*INSIDE_REPAIR_SHARE
             try:
                 members = None
                 if edges_close_selection(selection.data):
@@ -260,47 +272,43 @@ class PatchOperation(BudgetOperation):
                         bands = batch_region_input.bands(selection,deadline)
                         regions = (bands if bands is not None else
                                    batch_region_input.regions(selection,deadline,allow_holes=True))
-                        members = {f for _,faces in regions for f in faces}
+                        members = {f for region in regions for f in region.faces}
                     except CircleRetry:
                         pass  # The planner owns selection refusals.
-                moved=constraints.checked(source_repair.repair(selection.data,deadline,members=members))
+                moved=constraints.checked(source_repair.repair(selection.data,limit,members=members,reach=reach))
                 if moved and constraints.maps:
-                    source_repair.validate_reflection(selection.data,moved,deadline)
+                    source_repair.validate_reflection(selection.data,moved,limit)
             except CalculationLimit:
-                raise
+                if reach=='AROUND' or deadline is not None and monotonic()>=deadline:
+                    raise
+                moved={}
             except RefusedInput as error:
                 # The allowance permits a repair. Its refusal must not cost a fill that
-                # planning can make from the selection as it is.
-                moved,unrepaired={},error
+                # planning can make from the selection as it is. Planning reports a crossing
+                # that a repair inside the patch could not clear.
+                moved,unrepaired={},error if reach=='AROUND' else None
             if moved:
                 note=repair_note(selection.data,moved)
-                if mode=='RELAX' and not self.surrounding_layers and not self.relax_boundary:
+                if reach=='AROUND' and mode=='RELAX' and not self.surrounding_layers and not self.relax_boundary:
                     plan=Replacement.coordinate_plan(live,moved)
                     self.result_coordinates=plan.coordinates
                     self.shape_note=note
-                    return plan,1
+                    return batch_rebuild.Planned(plan,1)
                 selection=Selection(selection.data.updated({v:(p.x,p.y,p.z) for v,p in moved.items()}))
                 constraints=Constraints(selection.data,constraints.maps,deadline)
-        known = density_policy.known_station.get()
-        known_token = density_policy.known_station.set(None if known is None else
-            density_policy.count_target(known,density_scale,reference_count))
-        if density is not None:
-            status.density_factor = density_policy.count_target(
-                density,density_scale,reference_count,numeric=not status.density_scan)
-            if reference_area:
-                status.density_unit_area = reference_area/density_scale
-                status.density_scale = density_scale
         try:
-            plan,count=rebuild(live, mode, deadline, status=status,
-                           goal_shape=self.goal_shape, flat_for_holes=True,
+            planned=rebuild(live, mode, deadline, status=status,
+                           goal_shape=self.goal_shape,
                            allow_tris=allow_tris, allow_boundary_adaptation=allow_boundary_adaptation,
                            cleanse_border=self.allow_cleanse_border,
                            allow_hidden_border=isinstance(self,Topopatch) and self.allow_whatever_works,
                            preserve_materials=isinstance(self,Topopatch),
+                           material_slot_count=len(obj.material_slots) if (
+                               obj := acquisition.source_context().active_object) is not None else None,
                            allow_material_changes=isinstance(self,Topopatch) and self.allow_material_changes,
                            surrounding_layers=self.surrounding_layers,
-                           relax_boundary=self.relax_boundary, relax_interior=False,
-                           capture_base=self.capture_base, selection=selection,
+                           relax_boundary=self.relax_boundary,
+                           capture_base=self.capture_base, selection=selection, density_source=source,
                            donor_source=acquisition.donor_input() if mode!='RELAX' else None, constraints=constraints)
         except CalculationLimit:
             raise
@@ -313,11 +321,12 @@ class PatchOperation(BudgetOperation):
                 error.candidates += unrepaired.candidates
                 if not error.vertices:
                     error.vertices = unrepaired.vertices
-            if moved and isinstance(error,CircleRetry):
-                error.args=(f'After intersection repair on the trial mesh, {str(error)}',)
+            # A selection refusal does not depend on where the repair moved vertices.
+            if moved and isinstance(error,CircleRetry) and Reason.SEPARATE_PATCHES not in error.reasons:
+                error.args=(f'Topopatch moved {len(moved)} crossing source vertices for this '
+                            + f'trial, and then the fill refused. {str(error)}',)
             raise
         finally:
-            density_policy.known_station.reset(known_token)
             if repair_token is not None:
                 batch_rebuild.repair.reset(repair_token)
         if repaired is not None:
@@ -327,42 +336,35 @@ class PatchOperation(BudgetOperation):
                 assert repaired.data is not None
                 selection=Selection(repaired.data)
             if repaired.only:
-                self.result_coordinates=plan.coordinates
+                self.result_coordinates=planned.plan.coordinates
                 self.shape_note=note
-                return plan,count
-        if density is not None and reference_area:
-            fitted = status.fitted_density()
-            target = fitted*density_scale if fitted is not None and status.density_scan else density
-            status.density_reference = (density_scale,target,reference_area)
-            if self.base_patch is not None:
-                self.base_patch.status.density_reference = status.density_reference
+                return planned
         if moved and self.base_patch is not None:
             self.base_patch.repaired_source=selection.data
         if unrepaired is not None:
             note=f'Continued without repairing the selection. {unrepaired}'
         self.shape_note=note
+        plan=planned.plan
         if moved and plan.coordinates is not None:
-            moved.update(plan.coordinates.vectors())
+            # The repair moved both sides of a mirror; the relaxed side takes its copy along.
+            mirrored=Constraints(selection.data,constraints.maps,deadline)
+            moved.update(mirrored.checked_plan(plan.coordinates).vectors())
             plan.coordinates=CoordinatePlan.from_positions(moved)
-        return plan,count
+        return planned
 
     def finishing(self, context: Context, status: ProjectionStatus) -> batch_rebuild.Finishing:
         """What this operation asks the Rust helper to do with the fill it publishes."""
         adaptive = isinstance(self, AdaptivePatch)
-        compare, incumbent = self.publication_comparison or (False, None)
+        comparison = self.publication_comparison or PublicationComparison(False, None)
         return batch_rebuild.Finishing({
             'relax_interior': self.relax_interior,
-            'original_surface': self.goal_shape == 'ORIGINAL',
-            'fit_required': adaptive and self.search_effort != 'FIRST',
-            'concentrated': adaptive and bool(self.density_scan) and status.inset_density,
+            'concentrated': adaptive and self.requested_scan() is not Scan.EXACT and status.inset_density,
             'plane_axes': self.plane_axes(context),
             'seam_axes': list(status.seam_axes),
             'measure': self.allow_publication is not None,
-            'compare': compare,
-            'incumbent': incumbent,
-            'relax_boundary': self.relax_boundary,
-            'grid_quality': self.compares_grid_quality()},
-            density_reference=isinstance(self, Topopatch))
+            'compare': comparison.compare,
+            'incumbent': comparison.incumbent,
+            'incumbent_excess': comparison.excess})
 
     def validate_settings(self) -> None:
         """Reject unsupported controls before either fresh planning or cached adjustment."""
@@ -383,44 +385,55 @@ class PatchOperation(BudgetOperation):
         start = monotonic()
         deadline = self.begin_attempt(context, start)
         weight = self.surface_fit_weight if isinstance(self, AdaptivePatch) else fill_score.DEFAULT_SURFACE_FIT_WEIGHT
-        spacing = self.adaptive_spacing()
-        status = ProjectionStatus(guided_search=True, coarse_auto=spacing < 0,
-            coarse_spacing=AUTOMATIC_COARSE_START if spacing < 0 else spacing)
+        scoring = self.scoring_weights()
+        # Whatever Works accepts a finished fill that folds where its source is smooth.
+        folds = isinstance(self,Topopatch) and self.allow_whatever_works
+        exact = preferences.improved_matching(context)
+        stretch = preferences.stretch_relaxation(context)
+        status = ProjectionStatus(coarseness=read_coarseness(self.adaptive_spacing()))
         if isinstance(self,AdaptivePatch):
             if self.interior in ('CONCENTRIC','CONCENTRIC_GRID'):
-                status.loops = self.loops
+                status.loops = read_loops(self.loops)
             self.configure_density(status)
         acquisition: batch_input.Acquisition | None = None
         try:
             self.validate_settings()
-            acquisition = batch_input.acquire(self, context)
+            acquisition = batch_input.acquire(self, context,
+                restore_symmetry=isinstance(self,Topopatch) and self.allow_whatever_works)
             if not self.allow_cross_mirror and not self.ignoring_symmetry:
-                settings = acquisition.state.symmetry_settings
-                assert settings is not None
-                status.seam_axes = tuple(i for i in range(3) if settings[i])
+                symmetry_settings = acquisition.state.symmetry_settings
+                assert symmetry_settings is not None
+                status.seam_axes = symmetry_settings.enabled_axes()
             live = bmesh.from_edit_mesh(mesh)
             settings = self.finishing(context, status) if using_native() else None
             finishing = batch_rebuild.finishing.set(settings)
             try:
-                with batch_surface_rows.surface_fit(self.surface_tolerance, weight):
+                with (score_weights.applied(scoring),
+                      batch_surface_rows.surface_fit(self.surface_tolerance,weight,folds,exact,
+                                                     self.requests_fan(),stretch)):
                     if self.base_patch is not None:
+                        retained_fill = self.base_patch.publication
+                        if retained_fill is not None:
+                            acquisition.restore(retained_fill.source.damage)
                         prior=self.prior_relax_publication
                         base=self.base_patch
                         fit_source=base.repaired_source or acquisition.state.mesh
                         if prior is not None and settings is not None:
-                            published,finish=batch_rebuild.finish_retained(prior,
+                            retained=batch_rebuild.finish_retained(prior,
                                 base.fill_source or fit_source,base.status,settings.request,deadline)
-                            plan,count=Replacement.topology_plan(live,published),base.count
-                            plan.finish=finish
+                            plan,count=Replacement.topology_plan(live,retained.publication),base.count
+                            plan.finish=retained.finish
                         elif prior is not None:
                             plan,count=Replacement.topology_plan(live,prior.clone()),base.count
+                            batch_rebuild.measure_retained(prior,base.fill_source or fit_source,base.status)
                         else:
-                            plan,count=relax_base(base,self.surrounding_layers,self.relax_boundary,deadline,
-                                constraints=Constraints(fit_source,acquisition.reflection_input(deadline),deadline),
-                                original_surface=self.goal_shape=='ORIGINAL' and not base.status.original_disabled)
+                            relaxed=relax_base(base,self.surrounding_layers,self.relax_boundary,deadline,
+                                constraints=Constraints(fit_source,acquisition.reflection_input(deadline),deadline))
+                            plan,count=relaxed.plan,relaxed.count
                         status = self.base_patch.status
                     else:
-                        plan, count = self.plan_patch(live, mode, status, deadline, acquisition)
+                        planned = self.plan_patch(live, mode, status, deadline, acquisition)
+                        plan, count = planned.plan, planned.count
             finally:
                 batch_rebuild.finishing.reset(finishing)
             try:
@@ -429,54 +442,36 @@ class PatchOperation(BudgetOperation):
                     # The Rust helper finished the fill in the request's call (`region_finish.rs`).
                     batch_rebuild.report_finish(finish,status)
                     if self.base_patch is not None and finish.density_reference is not None:
-                        self.base_patch.status.density_reference = finish.density_reference
+                        self.base_patch.status.density_reference = DensityReference.from_native(
+                            finish.density_reference)
                     if isinstance(self, AdaptivePatch) and self.search_effort != 'FIRST':
                         self.search_limited = status.search_limited
+                    if finish.refusal == FOLDED_FILL:
+                        raise folded_refusal(finish.fold_vertices)
                     if finish.refusal is not None:
                         raise RefusedInput(finish.refusal)
                 elif plan.publication is not None and using_native():
                     raise ValueError('The Rust helper returned a fill without finishing it')
-                elif self.relax_interior and plan.publication is not None:
-                    # Python Code Only smooths the fill here.
-                    raw=plan.publication
-                    source=(self.base_patch.repaired_source if self.base_patch else None) or acquisition.state.mesh
-                    try:
-                        with batch_surface_rows.surface_fit(self.surface_tolerance, weight):
-                            plan.publication=batch_rebuild.smooth_publication(raw,source,status,deadline,
-                                self.goal_shape=='ORIGINAL' and not status.original_disabled,self.relax_boundary)
-                    except (CircleRetry,CalculationLimit) as error:
-                        status.relaxation_fraction=0.
-                        if isinstance(error,CalculationLimit):
-                            status.search_limited=True
-                        else:
-                            status.relaxation_refusal=str(error)
-                    else:
-                        raw.free()
-                if (finish is None and plan.publication is not None and self.relax_boundary
-                        and self.goal_shape=='ORIGINAL' and not status.original_disabled):
+                if finish is None and plan.publication is not None:
                     source=(self.base_patch.fill_source if self.base_patch else None) or acquisition.state.mesh
-                    with batch_surface_rows.surface_fit(self.surface_tolerance,weight):
-                        batch_rebuild.measure_publication_fit(plan.publication,source)
-                elif finish is None and plan.publication is not None:
-                    # A fixed rim still receives a publication score, without a gap term.
-                    plan.publication.fit=(None,candidate_audit.Parameters(self.surface_tolerance,weight,None))
+                    with (score_weights.applied(scoring),
+                          batch_surface_rows.surface_fit(self.surface_tolerance,weight,folds,exact,
+                                                         self.requests_fan(),stretch)):
+                        plan.publication=batch_rebuild.settle_folds(plan.publication,source,status)
+                        # Relax Interior must not decide whether a fill is published.
+                        if status.density_reference is not None:
+                            reference = status.density_reference
+                            phase = plan.publication.phase
+                            created = {f for rows in phase.created_faces for f in rows}
+                            status.density_match = density_policy.physical_fit(phase.data,created,
+                                                                               reference.area/reference.target)
+                        if self.relax_interior:
+                            plan.publication=batch_rebuild.polish(plan.publication,source,status)
                 # Python Code Only checks the finished fill here.
                 if finish is None and isinstance(self, AdaptivePatch) and self.search_effort != 'FIRST':
                     self.search_limited = status.search_limited
-                    if status.surface_unmeasured:
-                        raise RefusedInput('The search could not confirm the Surface Fit Target. '
-                                           + 'Extend the search or choose Accept First Found.')
-                    if status.surface_gap is not None:
-                        gap, target = status.surface_gap
-                        raise RefusedInput(f'Best sampled surface gap {gap:.4g} exceeds the target '
-                                           + f'{target:.4g} mesh units ({gap/target:.2g}×). '
-                                           + 'Raise Surface Fit Target or choose Accept First Found.')
                 if finish is None and status.density_reference is not None and plan.publication is not None:
-                    _,target,reference_area = status.density_reference
-                    phase = plan.publication.phase
-                    created = {f for rows in phase.created_faces for f in rows}
-                    status.density_match = density_policy.physical_fit(phase.data,created,reference_area/target)
-                    if self.density_scan and status.inset_density and density_policy.concentrated_refinement(
+                    if read_scan(self.density_scan) is not Scan.EXACT and status.inset_density and density_policy.concentrated_refinement(
                             status.density_match,status.density_counts,status.density_sizes):
                         raise RefusedInput(density_policy.CONCENTRATED_REFINEMENT)
                 if plan.coordinates is not None:
@@ -493,12 +488,16 @@ class PatchOperation(BudgetOperation):
                 plan.free()
                 raise
         except CalculationLimit as error:
+            if acquisition is not None:
+                acquisition.locate(error)
             self.stop_at_limit(start, error)
             return {'FINISHED'}
         except RefusedInput as error:
             if isinstance(self,AdaptivePatch):
                 self.clear_density_scan()
             status.record_projection_evidence(error)
+            if acquisition is not None:
+                acquisition.locate(error)
             message = str(error)
             if isinstance(error,CircleRetry) and error.reasons & Reason.LISTS_LAYOUTS:
                 message = message.replace(batch_rebuild.NO_LAYOUT,
@@ -512,8 +511,6 @@ class PatchOperation(BudgetOperation):
             if acquisition is not None:
                 acquisition.close()
             self.resolve_spacing(status)
-        if status.original_disabled:
-            self.goal_shape = 'FLAT'
         self.boundary_changed = status.adapted_faces > 0 or status.preserved_faces > 0
         self.search_limited = status.search_limited
         publication = plan.publication
@@ -531,8 +528,9 @@ class PatchOperation(BudgetOperation):
         bmesh.update_edit_mesh(mesh, loop_triangles=True, destructive=mode != 'RELAX')
         if isinstance(self, AdaptivePatch):
             self.finish_density(status)
-        self.shape_note = ' '.join(part for part in (self.shape_note, status.message()) if part)
-        self.result_warning = status.warning(triangle_fan=mode == 'CONCENTRIC')
+        self.shape_note = ' '.join(part for part in (
+            self.shape_note, '' if acquisition is None else acquisition.note(), status.message()) if part)
+        self.result_warning = status.warning(triangle_fan=self.requests_fan())
         self.shape_note = (self.result_prefix(count, mode) + self.shape_note).strip()
         if not self.shape_note and publication is not None:
             faces = sum(len(rows) for rows, selected in zip(
@@ -546,7 +544,12 @@ class AdaptivePatch(PatchOperation, DensityOperation):
     if TYPE_CHECKING:
         density_station: float
         density_scan: int
-        density_walk: float
+        walk_station: float
+        walk_scan: int
+
+    @override
+    def has_surface_weight(self) -> bool:
+        return True
 
     @override
     def prepare_attempt(self, context: Context) -> None:
@@ -556,34 +559,37 @@ class AdaptivePatch(PatchOperation, DensityOperation):
             if settings is not None:
                 self.surface_fit_weight = settings.topopatch_surface_fit_weight
 
-        if self.adjusting_last and fit_changed(self.recovery_token,self.surface_tolerance,self.surface_fit_weight):
-            if self.interior=='INSET_DENSITY' and not self.density_scan and self.density_walk:
-                self.density_station = abs(self.density_walk)
-                self.density_scan = 1 if self.density_walk>0 else -1
+        if self.adjusting_last and fit_changed(context, self.recovery_token, self.surface_tolerance,
+                                               self.surface_fit_weight):
+            if (self.interior=='INSET_DENSITY' and self.requested_scan() is Scan.EXACT
+                    and read_scan(self.walk_scan) is not Scan.EXACT):
+                self.density_station = self.walk_station
+                self.density_scan = self.walk_scan
             elif self.interior=='ADAPTIVE' and self.coarse_from_auto:
-                self.coarse_spacing = -1
+                self.coarse_spacing = STORED_AUTOMATIC
 
     @override
     def finish_density(self, status: ProjectionStatus) -> None:
-        walk = status.density_scan*(self.density_station or self.density)
+        station,scan = self.density_station or self.density,status.scan
         super().finish_density(status)
-        if status.density_scan:
-            self.density_walk = walk
+        if scan is not Scan.EXACT:
+            self.walk_station,self.walk_scan = station,stored_scan(scan)
 
     @override
     def restore_density_step(self, fit: DensityFit) -> None:
-        walk = self.density_scan*(self.density_station or self.density)
+        station,scan = self.density_station or self.density,self.requested_scan()
         super().restore_density_step(fit)
-        self.density_walk = walk
+        self.walk_station,self.walk_scan = ((0.,stored_scan(scan)) if scan is Scan.EXACT else
+                                              (station,stored_scan(scan)))
 
     def spacing_edited(self, _context: Context) -> None:
         self.coarse_from_auto = False
 
     def get_coarse_auto(self) -> bool:
-        return self.coarse_spacing < 0
+        return isinstance(read_coarseness(self.coarse_spacing), Automatic)
 
     def set_coarse_auto(self, value: bool) -> None:
-        self.coarse_spacing = -1 if value else max(1, self.coarse_spacing)
+        self.coarse_spacing = STORED_AUTOMATIC if value else max(1, self.coarse_spacing)
 
     if TYPE_CHECKING:
         interior: PatchInterior | Literal['DENSITY','INSET_DENSITY'] = 'ADAPTIVE'
@@ -595,7 +601,7 @@ class AdaptivePatch(PatchOperation, DensityOperation):
         loops: int = -1
     else:
         surface_fit_weight: FloatProperty(name='Surface Fit Weight', default=fill_score.DEFAULT_SURFACE_FIT_WEIGHT,
-            min=0., soft_max=20., precision=2, options={'SKIP_SAVE'},
+            min=0., soft_max=100., precision=2, options={'SKIP_SAVE'},
             description='Favor a closer surface match over more regular topology. '
                         + 'Zero removes this preference while keeping the Surface Fit Target')
         loops: IntProperty(name='Loops',default=-1,min=-1,soft_max=16,options={'SKIP_SAVE'},
@@ -627,11 +633,11 @@ class AdaptivePatch(PatchOperation, DensityOperation):
     def mode(self) -> PatchInterior:
         if self.interior in ('DENSITY','INSET_DENSITY'):
             return 'ADAPTIVE'
-        return 'GRID' if self.interior == 'ADAPTIVE' and self.coarse_spacing == 0 else self.interior
+        return 'GRID' if self.interior == 'ADAPTIVE' and read_coarseness(self.coarse_spacing) is SIMPLE else self.interior
 
     @override
-    def compares_grid_quality(self) -> bool:
-        return self.interior == 'ADAPTIVE' and self.coarse_spacing == 0
+    def requests_fan(self) -> bool:
+        return self.interior == 'CONCENTRIC'
 
     @override
     def density_interior(self) -> str:
@@ -643,8 +649,8 @@ class AdaptivePatch(PatchOperation, DensityOperation):
 
     @override
     def resolve_spacing(self, status: ProjectionStatus) -> None:
-        if status.coarse_auto and len(status.coarse_used) > 0 and self.failure_reason == '':
-            self.coarse_spacing = status.coarse_used[0]
+        if isinstance(status.coarseness, Automatic) and len(status.coarse_used) > 0 and self.failure_reason == '':
+            self.coarse_spacing = stored_level(status.coarse_used[0])
             self.coarse_from_auto = True
 
     @override
@@ -683,14 +689,15 @@ class Topopatch(AdaptivePatch):
             ('INSET_DENSITY', 'Adaptive Density', 'Fit surface density with whole-region inset rows', 4),
             ('CONCENTRIC', 'Inset', 'Nested rings ending at one central point', 2),
             ('CONCENTRIC_GRID', 'Inset Grid', 'Parallel inset rings with a grid core', 3),
-            ('DENSITY', 'Alt Density', 'Target an original-patch face-count multiplier', 1)])
+            ('DENSITY', 'Alt Density', 'Fit the requested density with the Adaptive Fill layouts', 1)])
         allow_boundary_adaptation: BoolProperty(
             options={'HIDDEN', 'SKIP_SAVE'}, name='Allow Boundary Adaptation', default=False,
             description='For an odd rim, include adjacent triangles in the repair when possible')
 
     @override
-    def replacement_options(self) -> tuple[bool, bool]:
-        return self.allow_tris, self.allow_boundary_adaptation or self.allow_cleanse_border
+    def replacement_options(self) -> ReplacementOptions:
+        return ReplacementOptions(self.allow_tris,
+                                  self.allow_boundary_adaptation or self.allow_cleanse_border)
 
 
 @final

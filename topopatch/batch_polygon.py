@@ -8,6 +8,7 @@ import numpy as np
 from mathutils import Vector
 from .batch_data import Flags, MeshData, integer_list
 from .geometry import CircleRetry, check_deadline
+from . import batch_region_resolve
 from . import batch_regions
 
 
@@ -138,8 +139,11 @@ def routed_sides(graph: Graph, corners: list[int], orbit: Callable[[int], dict[i
 
 def outline(data: MeshData, corners: list[int], axes: tuple[int, ...],
             orbit: Callable[[int], dict[int, int]] | None,
-            deadline: float | None) -> batch_regions.PolygonOutline:
-    """Route and enclose on the immutable baseline, before coordinate fitting changes it."""
+            deadline: float | None, *, damaged: bool = False) -> batch_regions.PolygonOutline:
+    """Route and enclose on the immutable baseline, before coordinate fitting changes it.
+
+    With `damaged`, the outline can enclose stray and missing faces, which only
+    `polygon.selected_outline` accepts."""
     check_deadline(deadline, 'routing polygon sides')
     graph = Graph(data)
     sides = routed_sides(graph, corners, orbit, deadline)
@@ -150,9 +154,14 @@ def outline(data: MeshData, corners: list[int], axes: tuple[int, ...],
     barriers = {e for a, b in zip(ring, ring[1:]+ring[:1])
                 for e in integer_list(data.vertex_edges.at(a))
                 if ends.item(e, 0) == b or ends.item(e, 1) == b}
-    rows = batch_regions.smallest_enclosure(data, min(barriers), barriers, deadline)
-    if rows is None or rows[1] != barriers:
+    rows = (batch_region_resolve.enclosed_region(data, min(barriers), barriers, deadline,
+                allow_holes=True, allow_hidden_border=False, expand=False) if damaged else
+            batch_regions.smallest_enclosure(data, min(barriers), barriers, deadline))
+    faces = None if rows is None or rows.boundary != barriers else rows.faces
+    if faces is None and damaged:
+        faces = batch_region_resolve.within(data, barriers, deadline)
+    if faces is None:
         raise CircleRetry('The routed sides do not enclose one filled patch without holes. '
                           + 'Select corners around a single visible surface region.')
     return batch_regions.PolygonOutline(tuple(corners), axes, tuple(tuple(side) for side in sides),
-                   frozenset(rows[0]))
+                   frozenset(faces))

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: CC0-1.0
-use crate::material_layout::material_assemble;
-use pyo3::Python;
+use _analysis::material_layout::{DomainPieces, Piece, material_assemble};
 use std::collections::BTreeMap;
 
 #[test]
@@ -52,23 +51,27 @@ fn join_generated_rows_across_two_material_seams() {
                 }
             }
             let points = ids.iter().map(|v| positions[v]).collect();
-            let piece = (ids, points, quads);
-            (piece.clone(), piece, slot as i32)
+            let piece = Piece {
+                boundary: ids,
+                points,
+                faces: quads,
+            };
+            DomainPieces {
+                original: piece.clone(),
+                proposal: piece,
+                slot: slot as i32,
+            }
         })
         .collect();
-    Python::initialize();
-    let layouts = Python::attach(|py| {
-        material_assemble(
-            py,
-            (0..2 * sides).collect(),
-            positions,
-            pieces,
-            vec![vec![0, 1]],
-        )
-    })
+    let layouts = material_assemble(
+        (0..2 * sides).collect(),
+        positions,
+        pieces,
+        vec![vec![0, 1]],
+    )
     .unwrap();
     assert_eq!(layouts.len(), 1);
-    let (points, faces, labels) = &layouts[0];
+    let (points, faces, labels) = (&layouts[0].points, &layouts[0].faces, &layouts[0].labels);
     assert_eq!(&points[..16], &source.0);
     assert_eq!((points.len(), faces.len(), labels.len()), (24, 16, 16));
     let mut uses = BTreeMap::new();

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: CC0-1.0
+[package]
+license = "CC0-1.0"
+name = "topopatch-mesh"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+topopatch-base = { path = "../base" }
+rayon = "1.11"

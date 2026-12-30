@@ -1,63 +1,105 @@
 // SPDX-License-Identifier: CC0-1.0
 //! One Circle request as Python captured it: the circle patch the selection resolves to,
-//! then its coordinate shape, its Concentric replacement, or its Smooth preparation
-//! followed by the request's fill. Python Code Only makes the same decisions in
-//! `exact_patch.selected_patch`, `batch_circle_shape.plan`, `batch_circle_replace.plan`
-//! and `circle_operator.adaptive_circle`.
-use super::{Problem, RegionContext, fill, finished, images, paths, route, selection};
+//! then its coordinate shape, or its surface moved onto the circle and the request's fill
+//! of that surface. Python Code Only makes the same decisions in
+//! `exact_patch.selected_patch`, `batch_circle_shape.plan` and
+//! `circle_operator.filled_circle`.
+use super::{Problem, RegionContext, fill, images, paths, route, selection};
+use crate::py_errors::PyResult;
 use crate::{
     budget::Budget,
     circle_coordinates::CircleCoordinates,
-    circle_finish::CircleFinished,
     circle_patch::CirclePatch,
-    errors::{Error, SolveError},
-    source_constraints::SourceConstraints,
+    density_inset::{DensityBrowser, Interruption},
+    errors::{Error, Fault},
+    py_fill::SignalCheck,
+    source_constraints::{MapsInput, SourceConstraints},
 };
-use pyo3::{IntoPyObjectExt, prelude::*};
-
+use pyo3::prelude::*;
 /// The operator's Circle request, as `exact_patch.circle_request` writes it.
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
 pub(crate) struct CircleRequest {
-    /// SMOOTH, CIRCULARIZE, a replaced interior (CONCENTRIC, CONCENTRIC_GRID or GRID) or
-    /// FILL.
+    /// SMOOTH, CIRCULARIZE or FILL.
     pub interior: String,
     pub goal: String,
     /// Whether the mirror maps constrain the circle.
     pub constrained: bool,
-    /// Match mirrored selections by their borders (a replaced interior).
+    /// Match mirrored selections by their borders (a FILL request).
     pub replacement: bool,
     pub relax: bool,
     pub layers: usize,
     pub tangent: bool,
-    pub exact: bool,
-    pub allow_tris: bool,
     /// The fill of a FILL request (`RegionContext.fill`'s request), planned on the
     /// prepared circle.
     pub fill: Option<fill::FillRequest>,
-    /// What the operator asks of a replaced interior it publishes (`batch_rebuild.Finishing`);
-    /// a FILL request carries it in its fill.
-    pub finish: Option<finished::FinishRequest>,
 }
 
-/// A Circle request's patch and the outcome of its stage. `failure` is the exception that
-/// ended the stage named by `stage`, which Python raises where it reports that stage. A
-/// FILL request's fill is `filled`, planned on the prepared phase `prepared` (context,
-/// mesh, positions and flags) after `coordinates` prepared the circle. A replaced interior
-/// is `finished`, and `finish` is its finishing stage when the request asked for one.
-#[pyclass(frozen, get_all, module = "_analysis")]
+/// A Circle request's patch and the outcome of its stage. `failure` is what ended the
+/// stage named by `stage`, which Python raises where it reports that stage. A FILL
+/// request's fill is `filled`, planned on the prepared phase `prepared` after
+/// `coordinates` prepared the circle.
 #[derive(Default)]
 pub(crate) struct Circled {
+    pub patch: Option<CirclePatch>,
+    pub stage: String,
+    pub failure: Option<Fault>,
+    pub coordinates: Option<CircleCoordinates>,
+    pub prepared: Option<RegionContext>,
+    /// The mirror maps bound to `prepared`.
+    pub prepared_maps: Option<SourceConstraints>,
+    pub filled: Option<fill::Fill>,
+}
+
+/// `Circled` as Python receives it: its failure an exception, and the prepared phase as
+/// its context, mesh, positions and flags.
+#[pyclass(name = "Circled", frozen, get_all, module = "_analysis")]
+pub(crate) struct CircleResult {
     pub patch: Option<Py<CirclePatch>>,
     pub stage: String,
     pub failure: Option<Py<PyAny>>,
     pub coordinates: Option<Py<CircleCoordinates>>,
-    pub finished: Option<Py<CircleFinished>>,
-    pub finish: Option<Py<finished::Finish>>,
     pub prepared: Option<Py<PyAny>>,
-    /// The mirror maps bound to `prepared`.
     pub prepared_maps: Option<Py<SourceConstraints>>,
     pub filled: Option<Py<fill::Filled>>,
+}
+
+crate::py_errors::traversed!(CircleResult: failure, filled);
+
+impl Circled {
+    /// This request's outcome as Python receives it. `signals` holds the exception that
+    /// interrupted its fill's Density walk, when one did.
+    pub(crate) fn into_python(
+        self,
+        py: Python<'_>,
+        signals: &mut SignalCheck,
+    ) -> PyResult<CircleResult> {
+        Ok(CircleResult {
+            patch: self.patch.map(|patch| Py::new(py, patch)).transpose()?,
+            stage: self.stage,
+            failure: self
+                .failure
+                .map(|fault| super::recovery::exception(py, fault)),
+            coordinates: self
+                .coordinates
+                .map(|coordinates| Py::new(py, coordinates))
+                .transpose()?,
+            prepared: self
+                .prepared
+                .map(|phase| -> PyResult<_> {
+                    Ok(Py::new(py, super::PyRegionContext(phase))?.into_any())
+                })
+                .transpose()?,
+            prepared_maps: self
+                .prepared_maps
+                .map(|maps| Py::new(py, maps))
+                .transpose()?,
+            filled: self
+                .filled
+                .map(|filled| -> PyResult<_> { Ok(Py::new(py, filled.into_python(py, signals)?)?) })
+                .transpose()?,
+        })
+    }
 }
 
 pub(crate) const SELECTING: &str = "finding selected patches";
@@ -65,54 +107,56 @@ pub(crate) const ROUTING: &str = "routing the circle boundary";
 pub(crate) const MATCHING: &str = "matching mirrored regions";
 pub(crate) const MEASURING: &str = "preparing the selected circle patch";
 pub(crate) const SHAPING: &str = "shaping the circle";
-pub(crate) const REPLACING: &str = "finishing the circle";
-pub(crate) const CHECKING: &str = "checking the prepared circle";
 
-fn ended(py: Python<'_>, patch: Option<Py<CirclePatch>>, stage: &str, error: PyErr) -> Circled {
+/// The stage that ended a Circle request and why.
+struct Ended {
+    stage: &'static str,
+    error: Fault,
+}
+
+fn ended(patch: Option<CirclePatch>, stage: &str, error: Fault) -> Circled {
     Circled {
         patch,
         stage: stage.into(),
-        failure: Some(error.into_value(py).into_any()),
+        failure: Some(error),
         ..Circled::default()
     }
 }
 
+/// A Circle request. `maps` are the source's mirror maps; a FILL request's fill takes
+/// `material_slots`, `browser` and `interrupted` (`fill::fill`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn circle(
     ctx: &RegionContext,
-    py: Python<'_>,
+    interrupted: &mut Interruption<'_>,
     request: CircleRequest,
-    select_mode: (bool, bool, bool),
-    maps: &Bound<'_, PyAny>,
-    material_slots: Option<Bound<'_, PyAny>>,
-    browser: Option<PyRefMut<'_, crate::density_inset::DensityBrowser>>,
+    select_mode: crate::region_context::route::SelectMode,
+    maps: MapsInput,
+    material_slots: Option<&[i32]>,
+    browser: Option<&mut DensityBrowser>,
+    started: std::time::Instant,
     seconds: Option<f64>,
-) -> PyResult<Circled> {
+) -> Result<Circled, Fault> {
     let interior = request.interior.as_str();
     if !crate::budget::valid_seconds(seconds)
-        || !matches!(
-            interior,
-            "SMOOTH" | "CIRCULARIZE" | "CONCENTRIC" | "CONCENTRIC_GRID" | "GRID" | "FILL"
-        )
+        || !matches!(interior, "SMOOTH" | "CIRCULARIZE" | "FILL")
         || request.fill.is_some() != (interior == "FILL")
     {
         return Err(Error::Invalid("Invalid TopoCircle request").into());
     }
-    let budget = Budget::start(seconds);
-    let patch = match resolve(ctx, py, &request, maps, &budget) {
-        Ok(patch) => Py::new(py, patch)?,
-        Err((stage, error)) => return Ok(ended(py, None, stage, error)),
+    let budget = Budget::since(started, seconds);
+    let patch = match resolve(ctx, &request, &maps, &budget) {
+        Ok(patch) => patch,
+        Err(Ended { stage, error }) => return Ok(ended(None, stage, error)),
     };
-    let owned = patch.get();
-    let (center, area) = (owned.center, owned.area);
-    let shape = |smooth: bool, relax: bool, layers: usize, tangent: bool, exact: bool| {
+    let (center, area) = (patch.center, patch.area);
+    let shape = |smooth: bool, relax: bool, layers: usize, tangent: bool, filling: bool| {
         crate::circle_coordinates::plan(
             ctx,
-            py,
-            owned,
+            &patch,
             &request.goal,
             smooth,
-            maps,
+            maps.clone(),
             request.constrained,
             center,
             area,
@@ -120,7 +164,7 @@ pub(crate) fn circle(
             layers,
             tangent,
             budget.remaining(),
-            exact,
+            filling,
         )
     };
     match interior {
@@ -130,108 +174,50 @@ pub(crate) fn circle(
                 request.relax,
                 request.layers,
                 request.tangent,
-                request.exact,
+                false,
             ) {
                 Ok(coordinates) => Ok(Circled {
-                    coordinates: Some(Py::new(py, coordinates)?),
+                    coordinates: Some(coordinates),
                     patch: Some(patch),
                     ..Circled::default()
                 }),
                 Err(error) => {
-                    let error = footprint(ctx, py, &request, owned, maps, error, &budget)?;
-                    Ok(ended(py, Some(patch), SHAPING, error))
+                    let error = footprint(ctx, &request, &patch, &maps, error, &budget)?;
+                    Ok(ended(Some(patch), SHAPING, error))
                 }
             }
         }
-        "CONCENTRIC" | "CONCENTRIC_GRID" | "GRID" => match crate::circle_replace::plan(
-            ctx,
-            py,
-            owned,
-            interior,
-            &request.goal,
-            maps,
-            request.constrained,
-            request.layers,
-            request.relax,
-            request.allow_tris,
-            center,
-            area,
-            budget.remaining(),
-        ) {
-            Ok(replaced) => {
-                let finish = match &request.finish {
-                    Some(asked) => match py.detach(|| replaced.finish(ctx, asked, &budget)) {
-                        Ok(finish) => Some(Py::new(py, finish)?),
-                        Err(problem) => {
-                            return Ok(ended(py, Some(patch), REPLACING, problem.exception(py)));
-                        }
-                    },
-                    None => None,
-                };
-                Ok(Circled {
-                    finished: Some(Py::new(py, replaced)?),
-                    finish,
-                    patch: Some(patch),
-                    ..Circled::default()
-                })
-            }
-            Err(error) => Ok(ended(py, Some(patch), REPLACING, error)),
-        },
         _ => {
-            // Smooth Circle prepares the boundary and interior; the fill then sees that
-            // completed surface as its source, without a second exact-area constraint.
-            let coordinates = match shape(true, false, 0, request.goal != "FLAT", false) {
+            // The surface moves with its border onto a circle of the patch's area; the fill then
+            // sees that completed surface as its source, without a second area constraint.
+            let coordinates = match shape(true, false, 0, request.goal != "FLAT", true) {
                 Ok(coordinates) => coordinates,
-                Err(error) => return Ok(ended(py, Some(patch), SHAPING, error)),
+                Err(error) => return Ok(ended(Some(patch), SHAPING, error)),
             };
-            match py.detach(|| coordinates.preserves_area(&budget)) {
-                Ok(true) => {}
-                Ok(false) => {
-                    let error = SolveError::new_err(
-                        "The prepared circle does not preserve the requested area.",
-                    );
-                    return Ok(ended(py, Some(patch), CHECKING, error));
-                }
-                Err(error) => return Ok(ended(py, Some(patch), CHECKING, error.into())),
-            }
-            let prepared = py
-                .detach(|| coordinates.prepared_phase(select_mode.0, select_mode.1))?
-                .into_bound_py_any(py)?;
-            let phase = prepared.get_item(0)?;
-            let phase = phase.cast::<RegionContext>()?.borrow();
+            let prepared = coordinates.prepared_phase(select_mode.vertices, select_mode.edges)?;
             // The mirror maps bound to the prepared phase, as the source's were. Python
             // keeps them for the published fill (`batch_rebuild.circle_resolution`).
-            let owned = crate::source_constraints::read_maps(
-                py,
-                maps,
-                &ctx.mesh.topology,
-                ctx.flags.hidden_vertices.len(),
-                &budget,
-            )?;
-            let context: &RegionContext = &phase;
-            let phase_maps = Py::new(
-                py,
-                py.detach(|| SourceConstraints::from_owned(context, owned, &budget))?,
-            )?;
+            let owned = maps.validated_for(ctx, &budget)?;
+            let phase_maps = SourceConstraints::from_owned(&prepared, owned, &budget)?;
             let mut fill_request = request.fill.expect("a FILL request carries its fill");
             fill_request.prepared = true;
             let filled = fill::fill(
-                context,
-                py,
+                &prepared,
+                interrupted,
                 fill_request,
                 select_mode,
-                phase_maps.bind(py).as_any(),
+                MapsInput::of(&phase_maps),
                 material_slots,
                 browser,
+                std::time::Instant::now(),
                 budget.remaining(),
             )?;
-            drop(phase);
             Ok(Circled {
                 patch: Some(patch),
-                coordinates: Some(Py::new(py, coordinates)?),
-                prepared: Some(prepared.unbind()),
+                coordinates: Some(coordinates),
+                prepared: Some(prepared),
                 prepared_maps: Some(phase_maps),
-                filled: Some(Py::new(py, filled)?),
+                filled: Some(filled),
                 ..Circled::default()
             })
         }
@@ -243,114 +229,103 @@ pub(crate) fn circle(
 /// through existing edges; mirrored components must be complete images of the first.
 fn resolve(
     ctx: &RegionContext,
-    py: Python<'_>,
     request: &CircleRequest,
-    maps: &Bound<'_, PyAny>,
+    maps: &MapsInput,
     budget: &Budget,
-) -> Result<CirclePatch, (&'static str, PyErr)> {
-    let selected = py.detach(|| selection::selected(ctx, false, false, true, budget));
+) -> Result<CirclePatch, Ended> {
+    let ended = |stage: &'static str| {
+        move |error: Problem| Ended {
+            stage,
+            error: error.into(),
+        }
+    };
+    let selected = if request.replacement {
+        selection::selected(ctx, false, false, true, budget)
+    } else {
+        selection::coordinate_circle(ctx, budget)
+    };
     let regions = match selected {
         Ok(regions) => regions,
         Err(problem) if route::refusal(&problem) && !visible_faces(ctx) => {
-            match py.detach(|| paths::circles(ctx, budget)) {
-                Ok(regions) => regions,
-                Err(problem) => return Err((ROUTING, problem.exception(py))),
-            }
+            paths::circles(ctx, budget).map_err(ended(ROUTING))?
         }
-        Err(problem) => return Err((SELECTING, problem.exception(py))),
+        Err(problem) => return Err(ended(SELECTING)(problem)),
     };
-    let Some((ring, faces)) = regions.first().cloned() else {
-        return Err((
-            ROUTING,
-            Problem::message("Select a filled surface patch or its closed boundary.").exception(py),
-        ));
+    let Some(crate::region_context::route::Region { ring, faces }) = regions.first().cloned()
+    else {
+        return Err(ended(ROUTING)(Problem::message(
+            "Select a filled surface patch or its closed boundary.",
+        )));
     };
     if regions.len() > 1 {
-        let maps = crate::source_constraints::read_maps(
-            py,
-            maps,
-            &ctx.mesh.topology,
-            ctx.flags.hidden_vertices.len(),
-            budget,
-        )
-        .map_err(|error| (MATCHING, error))?;
+        let maps = maps
+            .clone()
+            .validated_for(ctx, budget)
+            .map_err(|error| ended(MATCHING)(error.into()))?;
         let matched = if maps.is_empty() {
-            Err(images::separate_patches(&regions))
+            Err(images::separate_patches(
+                ctx,
+                &regions,
+                &std::collections::BTreeSet::new(),
+            ))
+        } else if request.replacement {
+            images::replacement(ctx, regions, &maps, budget).map(drop)
         } else {
-            py.detach(|| {
-                if request.replacement {
-                    images::replacement(ctx, regions, &maps, budget)
-                } else {
-                    images::resolve(ctx, regions, &maps, budget)
-                }
-            })
-            .map(drop)
+            images::resolve(ctx, regions, &maps, budget).map(drop)
         };
-        matched.map_err(|problem| (MATCHING, problem.exception(py)))?;
+        matched.map_err(ended(MATCHING))?;
     }
-    measure(ctx, py, ring, faces, budget)
+    crate::circle_patch::prepare(&ctx.mesh, ring, faces, budget).map_err(|error| Ended {
+        stage: MEASURING,
+        error: error.into(),
+    })
 }
 
 fn visible_faces(ctx: &RegionContext) -> bool {
     ctx.flags
-        .selected_faces
+        .selected
+        .faces
         .iter()
-        .zip(ctx.flags.hidden_faces.iter())
+        .zip(ctx.flags.hidden.faces.iter())
         .any(|(&selected, &hidden)| selected != 0 && hidden == 0)
-}
-
-fn measure(
-    ctx: &RegionContext,
-    py: Python<'_>,
-    ring: Vec<usize>,
-    faces: Vec<usize>,
-    budget: &Budget,
-) -> Result<CirclePatch, (&'static str, PyErr)> {
-    py.detach(|| crate::circle_patch::prepare(&ctx.mesh, ring, faces, budget))
-        .map_err(|error| (MEASURING, error.into()))
 }
 
 /// A coordinate Circle whose mirrored positions conflict (`circle_operator.reshape_circle`):
 /// when the patch's own mirrored footprint is what disagrees, that refusal replaces the
 /// conflict. A time limit or another refusal of the footprint keeps the conflict.
-#[allow(clippy::too_many_arguments)]
 fn footprint(
     ctx: &RegionContext,
-    py: Python<'_>,
     request: &CircleRequest,
     patch: &CirclePatch,
-    maps: &Bound<'_, PyAny>,
-    error: PyErr,
+    maps: &MapsInput,
+    error: Fault,
     budget: &Budget,
-) -> PyResult<PyErr> {
-    let value = error.value(py);
-    let mismatch = !value.is_instance_of::<crate::errors::ReflectionError>()
-        && match crate::errors::failure_details(value.as_any())? {
-            Some(details) => details.bind(py).borrow().mirrored_disagreement(py)?,
-            None => false,
-        };
+) -> Result<Fault, Fault> {
+    let mismatch = !error.is_reflection()
+        && error
+            .details
+            .as_ref()
+            .is_some_and(|details| details.mirrored_disagreement());
     if !request.constrained || !mismatch {
         return Ok(error);
     }
-    let maps = crate::source_constraints::read_maps(
-        py,
-        maps,
-        &ctx.mesh.topology,
-        ctx.flags.hidden_vertices.len(),
-        budget,
-    )?;
-    let region = vec![(patch.ring.clone(), patch.faces.clone())];
-    let Err(problem) = py.detach(|| images::resolve(ctx, region, &maps, budget)) else {
+    let maps = maps.clone().validated_for(ctx, budget)?;
+    let region = vec![crate::region_context::route::Region {
+        ring: patch.ring.clone(),
+        faces: patch.faces.clone(),
+    }];
+    let Err(problem) = images::resolve(ctx, region, &maps, budget) else {
         return Ok(error);
     };
     // Python raises a symmetry refusal of the footprint and keeps the conflict for a time
     // limit or any other refusal; anything else propagates.
     let kept = route::refusal(&problem) || matches!(problem, Problem::Calculation(Error::Timeout));
-    let found = problem.exception(py);
-    let value = found.value(py);
-    let symmetry = value.is_instance_of::<crate::errors::ReflectionError>()
-        || value.is_instance_of::<SolveError>()
-            && crate::errors::failure_details(value.as_any())?
-                .is_some_and(|details| details.bind(py).borrow().symmetry);
+    let found = Fault::from(problem);
+    let symmetry = found.is_reflection()
+        || found.is_solve()
+            && found
+                .details
+                .as_ref()
+                .is_some_and(|details| details.symmetry);
     Ok(if symmetry || !kept { found } else { error })
 }

@@ -2,7 +2,7 @@
 param([string]$Target = 'x86_64-pc-windows-msvc')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$manifest = Join-Path $root 'native/Cargo.toml'
+$manifest = Join-Path $root 'native/crates/extension/Cargo.toml'
 $tree = & cargo tree --locked --manifest-path $manifest --target $Target --features pyo3/extension-module `
     --edges normal,build --prefix none --format '{p}'
 if ($LASTEXITCODE -ne 0) { throw 'Could not enumerate active dependencies' }
@@ -16,7 +16,7 @@ $packages = ($metadata | ConvertFrom-Json).packages
 $groups = [ordered]@{}
 foreach ($package in ($packages | Sort-Object name,version)) {
     $key = $package.name + ' ' + $package.version
-    if (-not $active.ContainsKey($key) -or $package.name -eq 'topopatch-analysis') { continue }
+    if (-not $active.ContainsKey($key) -or ($package.name -like 'topopatch-*' -and $package.name -ne 'topopatch-geometry')) { continue }
     $dir = Split-Path -Parent $package.manifest_path
     $files = @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object Name -Match '^(LICENSE|LICENCE|NOTICE|COPYING|COPYRIGHT|AUTHORS)([._-]|$)' | Sort-Object FullName)
     if (-not $files) { throw "Inspect license notices for $key" }

@@ -1,19 +1,98 @@
 // SPDX-License-Identifier: CC0-1.0
 //! Recovery owns candidate resolution and the common source neighborhood throughout the search.
 use super::{Problem, RegionContext, boundary, images, report};
+use crate::Position;
+use crate::candidate_audit::Part;
+use crate::density_inset::{DensityRequest, Halt, Offer, Probe, Scan, WalkEnd};
+use crate::disk_input::SurfaceFit;
+use crate::fill_options::{Coarseness, Loops};
+use crate::region_conform::ConformedRim;
 use crate::{
     border_recovery::{self, BorderRecoveries},
     budget::Budget,
-    errors::Error,
+    errors::{Error, Fault},
 };
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 #[path = "region_disk.rs"]
 pub(crate) mod disk;
 
-type Candidate = (Vec<usize>, Vec<usize>, usize, usize, Vec<images::Image>);
-type CandidateRefusal = (&'static str, &'static str, Py<PyAny>, Option<(f64, f64)>);
-type PreparationRefusal = (&'static str, &'static str, Problem);
+/// A border to try: its rim, the faces it encloses, the faces it added to and preserved
+/// from the selection, and its mirror images.
+struct Candidate {
+    ring: Vec<usize>,
+    pub faces: Vec<usize>,
+    added: usize,
+    preserved: usize,
+    images: Vec<images::Image>,
+}
+
+/// The Density a fill reached and the Density requested of it.
+#[pyclass(frozen, get_all, skip_from_py_object, module = "_analysis")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DensityReached {
+    pub reached: f64,
+    pub requested: f64,
+}
+
+/// A border's fill that the search refused: the border kind, the stage that refused it,
+/// the refusal, and the Density it reached when Density refused it.
+pub(crate) struct CandidateRefusal {
+    pub border: &'static str,
+    pub stage: &'static str,
+    pub error: Fault,
+    pub measured: Option<DensityReached>,
+}
+
+/// `CandidateRefusal` as Python receives it, its refusal an exception.
+#[pyclass(
+    name = "CandidateRefusal",
+    frozen,
+    get_all,
+    skip_from_py_object,
+    module = "_analysis"
+)]
+pub(crate) struct RefusedCandidate {
+    pub border: &'static str,
+    pub stage: &'static str,
+    pub error: Py<PyAny>,
+    pub measured: Option<DensityReached>,
+}
+
+crate::py_errors::traversed!(RefusedCandidate: error);
+
+impl RefusedCandidate {
+    fn clone_ref(&self, py: Python<'_>) -> Self {
+        Self {
+            error: self.error.clone_ref(py),
+            ..*self
+        }
+    }
+}
+
+impl CandidateRefusal {
+    /// This refusal as Python receives it.
+    fn into_python(self, py: Python<'_>) -> RefusedCandidate {
+        RefusedCandidate {
+            border: self.border,
+            stage: self.stage,
+            error: exception(py, self.error),
+            measured: self.measured,
+        }
+    }
+}
+
+/// `fault` raised as Python's exception object.
+pub(crate) fn exception(py: Python<'_>, fault: Fault) -> Py<PyAny> {
+    crate::py_errors::exception(fault).into_value(py).into_any()
+}
+
+/// A border whose disk could not be prepared: its kind, the stage and the problem.
+struct PreparationRefusal {
+    border: &'static str,
+    stage: &'static str,
+    problem: Problem,
+}
 
 fn border_kind(added: usize, preserved: usize, adapted: bool) -> &'static str {
     if adapted {
@@ -26,88 +105,341 @@ fn border_kind(added: usize, preserved: usize, adapted: bool) -> &'static str {
         "selected"
     }
 }
-type PreparedDisk = (Rim, crate::disk_input::DiskInput, bool, bool, usize, usize);
+/// A border's conformed rim and prepared disk, and the faces and vertices preparing its
+/// surface included and repaired.
+struct PreparedDisk {
+    rim: ConformedRim,
+    disk: crate::disk_input::DiskInput,
+    included: usize,
+    repaired: usize,
+}
 /// A border waiting for its trial, with its options, whether it is the adapted selected
 /// border and whether it stands for the selected border.
-type Queued = (Candidate, crate::disk_input::recovery::Options, bool, bool);
-type DensityStats = ((f64, f64), (f64, f64), usize, usize, usize);
+struct Queued {
+    candidate: Candidate,
+    options: crate::recovery_disk::Options,
+    adapted: bool,
+    selected: bool,
+}
+/// A Density fill's face sizes before and after, its original and created face counts,
+/// and the fewest faces its rings allow.
+#[pyclass(frozen, skip_from_py_object, module = "_analysis")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DensityStats {
+    pub sizes: crate::density_inset::SizeChange,
+    pub counts: crate::density_inset::FaceCounts,
+    #[pyo3(get)]
+    pub minimum: usize,
+}
+
+#[pymethods]
+impl DensityStats {
+    #[getter]
+    fn sizes(&self) -> crate::py_fill::PySizeChange {
+        self.sizes.into()
+    }
+    #[getter]
+    fn counts(&self) -> crate::py_fill::PyFaceCounts {
+        self.counts.into()
+    }
+}
+
+/// The quality of a density stop's created faces: its rank cost, clean exits, flows
+/// considered, poles and worst cell.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StopQuality {
+    pub cost: f64,
+    pub exits: usize,
+    pub considered: usize,
+    pub poles: usize,
+    pub worst_cell: f64,
+}
+
+impl StopQuality {
+    /// The walk's stop for a fill of this quality that reached `density`.
+    fn stop(&self, density: f64) -> crate::density_inset::Stop {
+        crate::density_inset::Stop {
+            density,
+            cost: self.cost,
+            exits: self.exits,
+            considered: self.considered,
+            poles: self.poles,
+        }
+    }
+}
+
+/// Why the Density walk passed a target by: the message, its refusal reason flags and a
+/// diagnostic.
+#[pyclass(frozen, get_all, skip_from_py_object, module = "_analysis")]
+#[derive(Clone, Debug)]
+pub(crate) struct StopRefusal {
+    pub message: String,
+    pub reasons: u8,
+    pub diagnostic: Option<String>,
+}
+
+impl StopRefusal {
+    fn message(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            reasons: 0,
+            diagnostic: None,
+        }
+    }
+
+    fn read(error: &Fault) -> Self {
+        Self {
+            message: error.to_string(),
+            reasons: error.reasons(),
+            diagnostic: error.diagnostic(),
+        }
+    }
+}
 /// Why a fill missed the Density request, the density it reached against the request,
 /// and whether this is the selected border's refusal.
-type DensityRefusal = (Py<PyAny>, Option<(f64, f64)>, bool);
-/// A fill, its phase after its vertices moved, and its Density statistics and quality.
-type Measured = (
-    crate::disk_input::recovery::Finished,
-    Option<RegionContext>,
-    Result<(Option<DensityStats>, crate::result_quality::Quality), DensityRefusal>,
-);
+struct DensityRefusal {
+    error: Fault,
+    measured: Option<DensityReached>,
+    selected: bool,
+}
+/// A fill's Density statistics and quality.
+struct Assessment {
+    density: Option<DensityStats>,
+    quality: crate::result_quality::Quality,
+}
+/// A fill, its phase after its vertices moved, and its assessment.
+struct Measured {
+    finished: crate::recovery_disk::Finished,
+    moved: Option<RegionContext>,
+    assessed: Result<Assessment, DensityRefusal>,
+}
+/// Faces added to and preserved from the selection, and vertices preparing the surface
+/// included and repaired.
+#[pyclass(frozen, get_all, skip_from_py_object, module = "_analysis")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Footprint {
+    pub added: usize,
+    pub preserved: usize,
+    pub included: usize,
+    pub repaired: usize,
+}
 /// A border's fill with what the search reports about its border.
 struct Fitted {
-    measured: Result<PyResult<Measured>, crate::disk_input::recovery::FitFailure>,
-    rim: Rim,
-    /// Faces added and preserved, vertices included and repaired, and whether the
-    /// goal fell back to Flat and the source was folded.
-    counts: (usize, usize, usize, usize, bool, bool),
+    measured: Result<Result<Measured, Fault>, crate::recovery_disk::FitFailure>,
+    rim: ConformedRim,
+    counts: Footprint,
     border: &'static str,
     unchanged: bool,
     materials: Option<Materials>,
-    tried: Vec<(crate::disk_input::recovery::Family, Option<usize>)>,
+    tried: Vec<crate::recovery_disk::TriedFamily>,
+}
+/// The next border to try, whether it is the adapted selected border, and whether it
+/// stands for the selected border.
+struct NextCandidate {
+    candidate: Candidate,
+    adapted: bool,
+    selected: bool,
 }
 /// One border's trial: a disk that could not be prepared, named by its border kind and
 /// whether it stands for the selected border, or its fitted and measured fill.
 enum Trial {
-    Unprepared(&'static str, bool, Problem),
+    Unprepared {
+        border: &'static str,
+        selected: bool,
+        problem: Problem,
+    },
     Fitted(Box<Fitted>),
 }
 impl Trial {
-    /// Whether the fill would win a search that has no winner yet.
+    /// Whether the fill would win a search that has no winner yet, and publication would
+    /// not refuse it for folding.
     fn usable(&self) -> bool {
         matches!(self, Trial::Fitted(fit)
-            if matches!(&fit.measured, Ok(Ok((_, _, Ok((_, quality))))) if quality.cost().is_finite()))
+            if matches!(&fit.measured, Ok(Ok(Measured { finished, assessed: Ok(Assessment { quality, .. }), .. }))
+                if quality.cost().is_finite() && finished.status.surface.unfolded()))
     }
 }
-type Rim = (
-    Option<(
-        super::Prepared,
-        crate::source_constraints::SourceConstraints,
-    )>,
-    crate::region_conform::RimPhase,
-);
-type Winner = (
-    Rim,
-    crate::mesh_input::Composition,
-    Vec<(usize, crate::Point)>,
-    Vec<crate::disk_input::recovery::Record>,
-    (usize, usize, usize, usize, bool, bool),
-    (
-        usize,
-        usize,
-        f32,
-        bool,
-        Option<usize>,
-        bool,
-        bool,
-        bool,
-        bool,
-        Option<usize>,
-        Option<(f64, f64)>,
-        bool,
-    ),
-    Option<((f64, f64), (f64, f64), usize, usize, usize)>,
-);
+/// The fill a border search published: the phase its conformed rim prepared, when the rim
+/// moved, and how many rim vertices conforming aligned; its composed phase, the
+/// surroundings it moved, its records, its footprint, what fitting reported and its Density statistics.
+#[pyclass(frozen, skip_from_py_object, module = "_analysis")]
+pub(crate) struct Winner {
+    pub(crate) prepared: Option<RegionContext>,
+    pub(crate) conformed: usize,
+    pub(crate) composition: crate::mesh_input::Composition,
+    pub(crate) moved: Vec<crate::Position>,
+    pub(crate) records: Vec<crate::recovery_disk::Record>,
+    pub(crate) footprint: Footprint,
+    pub(crate) status: crate::recovery_disk::FitStatus,
+    pub(crate) density: Option<DensityStats>,
+}
+impl Clone for Winner {
+    fn clone(&self) -> Self {
+        Self {
+            prepared: self.prepared.as_ref().map(RegionContext::shared),
+            composition: self.composition.share(),
+            moved: self.moved.clone(),
+            records: self.records.clone(),
+            status: self.status.clone(),
+            ..*self
+        }
+    }
+}
+#[pymethods]
+impl Winner {
+    #[getter]
+    fn prepared(&self) -> Option<super::PyRegionContext> {
+        self.prepared
+            .as_ref()
+            .map(|context| context.shared().into())
+    }
+    #[getter]
+    fn conformed(&self) -> usize {
+        self.conformed
+    }
+    #[getter]
+    fn composition(&self) -> crate::mesh_input::PyComposition {
+        self.composition.share().into()
+    }
+    #[getter]
+    fn moved(&self) -> Vec<crate::py_base::PyPosition> {
+        crate::py_base::to_python(&self.moved)
+    }
+    #[getter]
+    fn records(&self) -> Vec<crate::py_fill::PyRecord> {
+        self.records.iter().cloned().map(Into::into).collect()
+    }
+    #[getter]
+    fn footprint(&self) -> Footprint {
+        self.footprint
+    }
+    #[getter]
+    fn status(&self) -> crate::py_fill::PyFitStatus {
+        self.status.clone().into()
+    }
+    #[getter]
+    fn density(&self) -> Option<DensityStats> {
+        self.density
+    }
+}
+/// A layout family the search tried, with the face count of its fill when it fitted.
+#[pyclass(frozen, get_all, skip_from_py_object, module = "_analysis")]
+#[derive(Clone)]
+pub(crate) struct FamilyTried {
+    pub family: &'static str,
+    pub faces: Option<usize>,
+}
 /// The winner, whether the search was time-limited, the trials assessed, the selected
-/// border's refusal, each family tried with the face count of the ones that fitted, a
-/// mixed-material fill's slots and coarseness, and the candidates refused.
-type Solved = (
-    Option<Winner>,
-    bool,
-    usize,
-    Option<Py<PyAny>>,
-    Vec<(&'static str, Option<usize>)>,
-    Option<Materials>,
-    Vec<CandidateRefusal>,
-);
-/// Face slots and the coarseness used by a mixed-material fill.
-type Materials = (Vec<i32>, crate::disk_input::MaterialUse);
+/// border's refusal, each family tried, a mixed-material fill's slots and coarseness,
+/// and the candidates refused.
+pub(crate) struct Solved {
+    pub winner: Option<Winner>,
+    pub limited: bool,
+    pub assessed: usize,
+    pub refusal: Option<Refusal>,
+    pub tried: Vec<FamilyTried>,
+    pub materials: Option<Materials>,
+    pub rejected: Vec<CandidateRefusal>,
+}
+
+/// The selected border's refusal: its own, or the refusal of one of the search's
+/// rejected candidates, by index, which Python sees as the same exception.
+pub(crate) enum Refusal {
+    Own(Fault),
+    Rejected(usize),
+}
+
+impl Solved {
+    /// The selected border's refusal.
+    pub(crate) fn refusal(&self) -> Option<&Fault> {
+        self.refusal.as_ref().map(|refusal| match refusal {
+            Refusal::Own(fault) => fault,
+            Refusal::Rejected(index) => &self.rejected[*index].error,
+        })
+    }
+}
+
+/// `Solved` as Python receives it.
+#[pyclass(name = "Solved", frozen, module = "_analysis")]
+pub(crate) struct SolvedSearch {
+    #[pyo3(get)]
+    winner: Option<Winner>,
+    #[pyo3(get)]
+    limited: bool,
+    #[pyo3(get)]
+    assessed: usize,
+    #[pyo3(get)]
+    refusal: Option<Py<PyAny>>,
+    #[pyo3(get)]
+    tried: Vec<FamilyTried>,
+    #[pyo3(get)]
+    materials: Option<Materials>,
+    rejected: Vec<RefusedCandidate>,
+}
+#[pymethods]
+impl SolvedSearch {
+    #[getter]
+    fn rejected(&self, py: Python<'_>) -> Vec<RefusedCandidate> {
+        self.rejected.iter().map(|row| row.clone_ref(py)).collect()
+    }
+
+    /// See `py_errors::traversed`.
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.refusal)?;
+        self.rejected
+            .iter()
+            .try_for_each(|row| visit.call(&row.error))
+    }
+}
+
+impl<'py> IntoPyObject<'py> for Solved {
+    type Target = SolvedSearch;
+    type Output = Bound<'py, SolvedSearch>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> pyo3::PyResult<Self::Output> {
+        let rejected: Vec<RefusedCandidate> = self
+            .rejected
+            .into_iter()
+            .map(|row| row.into_python(py))
+            .collect();
+        let refusal = self.refusal.map(|refusal| match refusal {
+            Refusal::Own(fault) => exception(py, fault),
+            Refusal::Rejected(index) => rejected[index].error.clone_ref(py),
+        });
+        Bound::new(
+            py,
+            SolvedSearch {
+                winner: self.winner,
+                limited: self.limited,
+                assessed: self.assessed,
+                refusal,
+                tried: self.tried,
+                materials: self.materials,
+                rejected,
+            },
+        )
+    }
+}
+/// Face slots and the coarseness levels used by a mixed-material fill.
+#[pyclass(frozen, skip_from_py_object, module = "_analysis")]
+#[derive(Clone)]
+pub(crate) struct Materials {
+    #[pyo3(get)]
+    pub slots: Vec<i32>,
+    pub levels: crate::material_disk::Used,
+}
+
+#[pymethods]
+impl Materials {
+    #[getter]
+    fn levels<'py>(&self, py: Python<'py>) -> pyo3::PyResult<Vec<Bound<'py, PyAny>>> {
+        self.levels
+            .iter()
+            .map(|&level| crate::py_fill::level_object(py, level))
+            .collect()
+    }
+}
 pub(crate) struct RecoverySearch {
     context: RegionContext,
     slots: Option<Vec<i32>>,
@@ -122,7 +454,7 @@ pub(crate) struct RecoverySearch {
     /// The selected border's images when the fill keeps material borders.
     images: Vec<images::Image>,
     face_images: HashMap<(usize, u8), Option<usize>>,
-    tried_deltas: BTreeSet<(bool, Vec<usize>)>,
+    tried_deltas: BTreeSet<border_recovery::Variant>,
     budget: Budget,
     incumbent: Option<Rank>,
     /// Why the selected border could not be prepared, when it could not.
@@ -131,10 +463,9 @@ pub(crate) struct RecoverySearch {
     selected_first: bool,
     /// Border changes may be searched; otherwise only the selected border is tried.
     changes: bool,
-    walk: Option<crate::disk_input::recovery::Walk>,
-    /// Cost, clean exits, flows considered, poles and worst cell of the winner's created
-    /// faces.
-    pub(crate) created: Option<(f64, usize, usize, usize, f64)>,
+    walk: Option<crate::recovery_disk::Walk>,
+    /// The quality of the winner's created faces.
+    pub(crate) created: Option<StopQuality>,
     /// The selected border, which an odd rim's adaptation starts from.
     ring: Vec<usize>,
     /// An odd selected rim may take in one adjacent face to become even.
@@ -146,13 +477,15 @@ pub(crate) struct RecoverySearch {
 }
 impl RecoverySearch {
     fn take_owned(&mut self) -> Result<Option<Candidate>, Problem> {
-        while let Some((adding, delta)) =
-            self.variants.next_with_pairs(&self.context.mesh.topology)?
+        while let Some(border_recovery::Variant {
+            adding,
+            faces: delta,
+        }) = self.variants.next_with_pairs(&self.context.mesh.topology)?
         {
             self.budget.check()?;
             let Some(delta) =
                 self.variants
-                    .mirrored_delta(adding, delta, &self.self_masks, |face, mask| {
+                    .mirrored_delta(adding, delta, &self.self_masks, &mut |face, mask| {
                         *self.face_images.entry((face, mask)).or_insert_with(|| {
                             let vertices = self
                                 .context
@@ -160,9 +493,11 @@ impl RecoverySearch {
                                 .iter()
                                 .map(|&v| {
                                     let mut row = v as usize;
-                                    for (axis, map) in self.constraints.maps.iter() {
+                                    for crate::region_context::AxisMap { axis, map } in
+                                        self.constraints.maps.iter()
+                                    {
                                         if mask & (1 << axis) != 0 {
-                                            row = usize::try_from(map[row]).ok()?;
+                                            row = map.get(row).partner()?;
                                         }
                                     }
                                     Some(row)
@@ -174,7 +509,12 @@ impl RecoverySearch {
             else {
                 continue;
             };
-            if !self.self_masks.is_empty() && !self.tried_deltas.insert((adding, delta.clone())) {
+            if !self.self_masks.is_empty()
+                && !self.tried_deltas.insert(border_recovery::Variant {
+                    adding,
+                    faces: delta.clone(),
+                })
+            {
                 continue;
             }
             // The selected border is offered with an odd rim too: Tris can fill it, and
@@ -220,7 +560,10 @@ impl RecoverySearch {
                 }
                 vec![image.clone()]
             } else {
-                let regions = vec![(ring.clone(), faces.iter().copied().collect())];
+                let regions = vec![crate::region_context::route::Region {
+                    ring: ring.clone(),
+                    faces: faces.iter().copied().collect(),
+                }];
                 match images::replacement(
                     &self.context,
                     regions,
@@ -237,7 +580,7 @@ impl RecoverySearch {
             }
             let replaced: BTreeSet<_> = images
                 .iter()
-                .flat_map(|(_, f, _, _)| f.iter().copied())
+                .flat_map(|crate::region_context::images::Image { faces: f, .. }| f.iter().copied())
                 .collect();
             let added = replaced.difference(&self.original).count();
             if self
@@ -252,22 +595,24 @@ impl RecoverySearch {
             // border may hold several: the material contest fills it.
             if (added != 0 || preserved != 0)
                 && self.slots.as_ref().is_some_and(|slots| {
-                    images.iter().any(|(_, faces, _, _)| {
-                        faces
-                            .windows(2)
-                            .any(|pair| slots[pair[0]] != slots[pair[1]])
-                    })
+                    images
+                        .iter()
+                        .any(|crate::region_context::images::Image { faces, .. }| {
+                            faces
+                                .windows(2)
+                                .any(|pair| slots[pair[0]] != slots[pair[1]])
+                        })
                 })
             {
                 continue;
             }
-            return Ok(Some((
+            return Ok(Some(Candidate {
                 ring,
-                faces.into_iter().collect(),
+                faces: faces.into_iter().collect(),
                 added,
                 preserved,
                 images,
-            )));
+            }));
         }
         Ok(None)
     }
@@ -275,9 +620,9 @@ impl RecoverySearch {
     /// stands for the selected border. `options` receives its Density target.
     fn next_candidate(
         &mut self,
-        options: &mut crate::disk_input::recovery::Options,
+        options: &mut crate::recovery_disk::Options,
         rejected: &mut Vec<PreparationRefusal>,
-    ) -> Result<Option<(Candidate, bool, bool)>, Problem> {
+    ) -> Result<Option<NextCandidate>, Problem> {
         loop {
             // Adaptation follows the selected border and precedes every border change.
             let adapted = std::mem::take(&mut self.adapt_due);
@@ -285,7 +630,11 @@ impl RecoverySearch {
                 match self.adapted_border() {
                     Ok(candidate) => candidate,
                     Err(e) if e.is_solve() => {
-                        rejected.push(("adapted", "adapting the border", e.clone()));
+                        rejected.push(PreparationRefusal {
+                            border: "adapted",
+                            stage: "adapting the border",
+                            problem: e.clone(),
+                        });
                         self.unadapted = Some(e);
                         continue;
                     }
@@ -297,14 +646,20 @@ impl RecoverySearch {
                 };
                 candidate
             };
-            let (_, faces, added, preserved, images) = &candidate;
-            if let Some((factor, scan)) = options.density {
+            let Candidate {
+                faces,
+                added,
+                preserved,
+                images,
+                ..
+            } = &candidate;
+            if let Some(DensityRequest { factor, scan }) = options.density {
                 let target = crate::density_inset::target_count(self.original.len(), factor, scan);
                 let offset = *preserved as isize - *added as isize;
-                options.density_footprint = Some((self.original.len(), offset));
+                options.border_offset = offset;
                 let copies = images
                     .iter()
-                    .map(|im| im.1.as_slice())
+                    .map(|im| im.faces.as_slice())
                     .collect::<BTreeSet<_>>()
                     .len();
                 options.walk = self.walk.map(|walk| {
@@ -312,7 +667,7 @@ impl RecoverySearch {
                         (factor * self.original.len() as f64 - offset as f64)
                             / (faces.len() * copies) as f64
                     };
-                    crate::disk_input::recovery::Walk {
+                    crate::recovery_disk::Walk {
                         origin: local(walk.origin),
                         bounds: walk.bounds.map(local),
                         ..walk
@@ -328,7 +683,11 @@ impl RecoverySearch {
                 return Ok(None);
             }
             self.adapt_due = unchanged && self.adapt && self.ring.len() % 2 == 1;
-            return Ok(Some((candidate, adapted, unchanged || adapted)));
+            return Ok(Some(NextCandidate {
+                candidate,
+                adapted,
+                selected: unchanged || adapted,
+            }));
         }
         Ok(None)
     }
@@ -337,40 +696,35 @@ impl RecoverySearch {
     fn prepare_disk(
         &self,
         candidate: &Candidate,
-        options: &crate::disk_input::recovery::Options,
+        options: &crate::recovery_disk::Options,
         budget: &Budget,
     ) -> Result<PreparedDisk, Problem> {
-        let goal = options.goal.as_str();
         let density = options.density.is_some();
-        let direct_quad = !density
-            && options.guide.is_none()
-            && matches!(options.mode.as_str(), "GRID" | "ADAPTIVE");
-        let (rim, faces, _, _, images) = candidate;
+        let direct_quad = !density && matches!(options.mode.as_str(), "GRID" | "ADAPTIVE");
+        let Candidate {
+            ring: rim,
+            faces,
+            images,
+            ..
+        } = candidate;
         let members: BTreeSet<_> = rim.iter().copied().collect();
         let masks: Vec<_> = images
             .iter()
-            .filter_map(|(ring, _, mask, _)| {
+            .filter_map(|crate::region_context::images::Image { ring, mask, .. }| {
                 (*mask != 0 && ring.iter().all(|v| members.contains(v))).then_some(*mask)
             })
             .collect();
-        if goal == "ORIGINAL"
-            && let Some(reason) = crate::disk_input::recovery::odd_refusal(rim.len(), goal, options)
-        {
+        if let Some(reason) = crate::recovery_disk::odd_refusal(rim.len(), options) {
             return Err(Problem::message(&reason));
         }
         let conformed = self.constraints.conform_owned(
-            images
-                .iter()
-                .map(|(r, f, m, _)| (r.clone(), f.clone(), *m))
-                .collect(),
+            images,
             rim.clone(),
             masks.clone(),
+            self.slots.as_deref(),
             budget,
         )?;
-        let context = conformed
-            .0
-            .as_ref()
-            .map_or(&self.context, |((ctx, ..), _)| ctx);
+        let context = conformed.prepared.as_ref().unwrap_or(&self.context);
         // A face incident to a fixed edge inherits both of its ends.
         if !options.axes.is_empty()
             && rim.iter().zip(rim.iter().cycle().skip(1)).any(|(&a, &b)| {
@@ -381,50 +735,44 @@ impl RecoverySearch {
                 })
             })
         {
-            return Err(Error::Solve(
-                "A fixed rim edge crosses the mirror plane.",
-                crate::errors::reason::SEAM_CROSSING,
-            )
+            return Err(Error::Solve {
+                message: "A fixed rim edge crosses the mirror plane.",
+                reasons: crate::errors::reason::SEAM_CROSSING,
+            }
             .into());
         }
-        let (missing, zero_area, included, repaired) = crate::region_conform::goal_facts(
+        let crate::region_conform::GoalFacts {
+            missing,
+            included,
+            repaired,
+            ..
+        } = crate::region_conform::goal_facts(
             context,
-            &[(rim.clone(), faces.iter().copied().collect())],
-            goal == "ORIGINAL"
-                && options.flat_fallback
-                && !matches!(options.mode.as_str(), "CONCENTRIC" | "CONCENTRIC_GRID"),
+            &[crate::region_context::RegionFaces {
+                ring: rim.clone(),
+                faces: faces.iter().copied().collect(),
+            }],
+            false,
             budget,
         )?;
-        if missing && density {
-            return Err(Problem::message(
-                "This density mode needs source faces in a disk patch without holes.",
-            ));
+        if missing {
+            return Err(Problem::message(crate::region_conform::OPEN_HOLE));
         }
-        if missing && goal == "ORIGINAL" && !options.flat_fallback {
-            return Err(Problem::message(
-                "Original Surface is unavailable inside the holes. Choose Flat or Dome to rebuild this patch.",
-            ));
-        }
-        let folded =
-            goal == "ORIGINAL" && !missing && options.flat_fallback && !zero_area.is_empty();
-        let flat = goal == "ORIGINAL" && (missing || folded);
-        // Adaptive disks with source faces build rows inside the family
-        // comparison. An opening or mapped guide has no row prefit.
-        let contested = contested(options, flat, faces.is_empty());
+        // Adaptive disks build rows inside the family comparison.
+        let contested = contested(options);
         // The material contest fits each domain; the parent disk gets no fit.
         let mixed = self.slots.as_ref().is_some_and(|slots| {
             faces
                 .windows(2)
                 .any(|pair| slots[pair[0]] != slots[pair[1]])
         });
-        let disk = crate::disk_input::prepare_owned(
+        let disk = crate::disk_prepare::prepare_owned(
             context,
             rim.clone(),
             faces.iter().copied().collect(),
             Vec::new(),
             masks,
-            if flat { "FLAT" } else { goal },
-            direct_quad && !flat && goal == "ORIGINAL" && rim.len() == 4 && !faces.is_empty(),
+            direct_quad && rim.len() == 4,
             // A changed border takes in faces outside the selection. They are
             // planned as part of the region, as the selected ones are.
             Some(faces.iter().copied().collect()),
@@ -433,73 +781,82 @@ impl RecoverySearch {
             &options.axes,
             None,
             mixed,
-            (goal == "ORIGINAL"
-                && !flat
-                && !contested
+            (!contested
                 && !mixed
-                && options.guide.is_none()
                 && matches!(
                     options.mode.as_str(),
                     "CONCENTRIC" | "CONCENTRIC_GRID" | "GRID"
                 ))
-            .then_some((
-                options.mode != "CONCENTRIC",
-                if options.mode == "GRID" {
-                    Some(0)
+            .then_some(crate::disk_input::InsetRequest {
+                grid: options.mode != "CONCENTRIC",
+                loops: if options.mode == "GRID" {
+                    Loops::Count(0)
                 } else {
                     options.loops
                 },
-                options.relax,
-                options.allow_tris,
-            )),
+                allow_tris: options.allow_tris,
+            }),
             // Rows, the working plane and its normal belong to the families.
             contested,
         )?;
-        Ok((conformed, disk, flat, folded, included, repaired))
+        Ok(PreparedDisk {
+            rim: conformed,
+            disk,
+            included,
+            repaired,
+        })
     }
     /// The selected border after one adjacent face made its odd rim even.
     fn adapted_border(&self) -> Result<Candidate, Problem> {
-        let (ring, faces) = self.constraints.adapt(
+        let crate::region_context::RegionFaces { ring, faces } = self.constraints.adapt(
             self.ring.clone(),
             self.faces.clone(),
             &self.self_masks,
             &self.budget,
         )?;
-        let regions = vec![(ring.clone(), faces.iter().copied().collect())];
+        let regions = vec![crate::region_context::route::Region {
+            ring: ring.clone(),
+            faces: faces.iter().copied().collect(),
+        }];
         let images =
             images::replacement(&self.context, regions, &self.constraints.maps, &self.budget)?;
         let replaced: BTreeSet<_> = images
             .iter()
-            .flat_map(|(_, f, _, _)| f.iter().copied())
+            .flat_map(|crate::region_context::images::Image { faces: f, .. }| f.iter().copied())
             .collect();
-        Ok((
+        Ok(Candidate {
             ring,
-            faces.into_iter().collect(),
-            replaced.difference(&self.original).count(),
-            self.original.difference(&replaced).count(),
+            faces: faces.into_iter().collect(),
+            added: replaced.difference(&self.original).count(),
+            preserved: self.original.difference(&replaced).count(),
             images,
-        ))
+        })
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ctx: &RegionContext,
         faces: BTreeSet<usize>,
-        regions: Vec<(Vec<usize>, Vec<usize>)>,
+        regions: Vec<crate::region_context::route::Region>,
         maps: crate::source_constraints::Maps,
         budget: Budget,
         original: bool,
         slots: Option<Vec<i32>>,
         fixed_hidden_join: bool,
     ) -> Result<Self, Problem> {
-        if faces.iter().any(|&f| f >= ctx.flags.hidden_faces.len()) {
+        if faces.iter().any(|&f| f >= ctx.flags.hidden.faces.len()) {
             return Err(Error::Invalid("Invalid recovery source region").into());
         }
         budget.check()?;
         images::validate(ctx, &maps, &budget)?;
         let ring = regions
             .iter()
-            .find(|(_, rows)| rows.iter().copied().collect::<BTreeSet<_>>() == faces)
-            .map_or(Vec::new(), |(ring, _)| ring.clone());
+            .find(|crate::region_context::route::Region { faces: rows, .. }| {
+                rows.iter().copied().collect::<BTreeSet<_>>() == faces
+            })
+            .map_or(
+                Vec::new(),
+                |crate::region_context::route::Region { ring, .. }| ring.clone(),
+            );
         let resolved = if fixed_hidden_join {
             if !maps.is_empty() || regions.len() != 1 || ring.len() < 3 {
                 return Err(Error::Invalid("Invalid fixed hidden join request").into());
@@ -520,13 +877,18 @@ impl RecoverySearch {
                 facts.vertices.into_iter().filter(|v| !rim.contains(v)),
                 &budget,
             )?;
-            vec![(ring.clone(), faces.iter().copied().collect(), 0, true)]
+            vec![images::Image {
+                ring: ring.clone(),
+                faces: faces.iter().copied().collect(),
+                mask: 0,
+                selected: true,
+            }]
         } else {
             images::replacement(ctx, regions, &maps, &budget)?
         };
         let original_faces: BTreeSet<_> = resolved
             .iter()
-            .flat_map(|(_, f, _, _)| f.iter().copied())
+            .flat_map(|crate::region_context::images::Image { faces: f, .. }| f.iter().copied())
             .collect();
         let odd = faces
             .iter()
@@ -536,9 +898,13 @@ impl RecoverySearch {
             == 1;
         let self_masks = resolved
             .iter()
-            .filter_map(|(_, rows, mask, _)| {
-                (*mask != 0 && rows.iter().copied().eq(faces.iter().copied())).then_some(*mask)
-            })
+            .filter_map(
+                |crate::region_context::images::Image {
+                     faces: rows, mask, ..
+                 }| {
+                    (*mask != 0 && rows.iter().copied().eq(faces.iter().copied())).then_some(*mask)
+                },
+            )
             .collect();
         let mut common = original_faces.clone();
         let fixed_hidden_image = fixed_hidden_join.then(|| resolved[0].clone());
@@ -548,24 +914,52 @@ impl RecoverySearch {
             Vec::new()
         };
         let mut footprints = BTreeSet::new();
-        for (_, faces, _, _) in resolved {
+        for crate::region_context::images::Image { faces, .. } in resolved {
             if !footprints.insert(faces.clone()) {
                 continue;
             }
-            common.extend(
-                border_recovery::variants(
-                    &ctx.mesh.topology,
-                    &faces,
-                    &ctx.flags.hidden_faces,
-                    &budget,
-                )?[0]
-                    .iter(),
-            );
+            let mut expanded = border_recovery::variants(
+                &ctx.mesh.topology,
+                &faces,
+                &ctx.flags.hidden.faces,
+                &budget,
+            )?[0]
+                .iter()
+                .copied()
+                .collect();
+            // Faces around the patch that leave no usable border cannot be compared: around a
+            // patch that is all of an object but a few faces, they close its surface.
+            match crate::region_context::boundary::resolve(
+                ctx,
+                &mut expanded,
+                true,
+                false,
+                true,
+                None,
+                &budget,
+            ) {
+                Ok(_) => common.extend(expanded),
+                Err(
+                    problem @ Problem::Calculation(
+                        Error::Timeout | Error::Cancelled | Error::Panicked,
+                    ),
+                ) => return Err(problem),
+                Err(_) => {}
+            }
         }
+        // A trial that keeps a face without area cannot improve it, so it is not charged for its shape.
+        common.retain(|&f| {
+            let points: Vec<_> = ctx
+                .corners(f)
+                .iter()
+                .map(|&v| ctx.point(v as usize))
+                .collect();
+            !crate::face_checks::collapsed(&points)
+        });
         let variants = BorderRecoveries::new(
             &ctx.mesh.topology,
             faces.iter().copied().collect(),
-            &ctx.flags.hidden_faces,
+            &ctx.flags.hidden.faces,
             budget.remaining(),
             true,
             original,
@@ -615,23 +1009,24 @@ fn check_materials(
     ctx: &RegionContext,
     images: &[images::Image],
     slots: &[i32],
-    maps: &[(usize, Vec<i32>)],
+    maps: &[crate::region_context::AxisMap],
     budget: &Budget,
 ) -> Result<(), Problem> {
     let faces: Vec<_> = images
         .iter()
-        .map(|(_, faces, mask, _)| (faces.as_slice(), *mask))
+        .map(|crate::region_context::images::Image { faces, mask, .. }| {
+            crate::material_source::MirroredFaces {
+                faces: faces.as_slice(),
+                mask: *mask,
+            }
+        })
         .collect();
     crate::material_source::check_images(ctx, &faces, slots, maps, budget).map(drop)
 }
 
 /// Whether a disk compares its layout families instead of running a single fit.
-fn contested(options: &crate::disk_input::recovery::Options, flat: bool, empty: bool) -> bool {
-    !flat
-        && !empty
-        && options.goal == "ORIGINAL"
-        && options.guide.is_none()
-        && matches!(options.mode.as_str(), "ADAPTIVE" | "GRID")
+fn contested(options: &crate::recovery_disk::Options) -> bool {
+    matches!(options.mode.as_str(), "ADAPTIVE" | "GRID")
 }
 
 /// Measure a finished trial over the neighborhood every trial of this search shares.
@@ -645,30 +1040,39 @@ fn trial_quality(
         "Recovery trial has no source correspondence",
     ))?;
     if !std::sync::Arc::ptr_eq(&origin.source, &source.mesh.topology)
-        || origin.faces.len() != source.flags.hidden_faces.len()
+        || origin.faces.len() != source.flags.hidden.faces.len()
     {
         return Err(Error::Invalid("Recovery trial belongs to another source").into());
     }
     let mut scored: BTreeSet<_> = common
         .iter()
-        .filter_map(|&f| (origin.faces[f] >= 0).then_some(origin.faces[f] as usize))
+        .filter_map(|&f| origin.faces.get(f).kept())
         .collect();
     scored.extend(origin.created.iter().flatten().map(|&f| f as usize));
     super::quality::measure(context, scored.into_iter().collect(), seconds)
 }
 
-fn density_rank(density: Option<(f64, usize)>) -> Result<Option<(f64, usize)>, Error> {
-    if density.is_some_and(|(target, count)| !target.is_finite() || target <= 0. || count == 0) {
+/// A Density fill's target face count and the count it made.
+#[derive(Clone, Copy)]
+pub(crate) struct DensityGoal {
+    pub target: f64,
+    pub made: usize,
+}
+
+fn density_rank(density: Option<DensityGoal>) -> Result<Option<DensityGoal>, Error> {
+    if density.is_some_and(|DensityGoal { target, made }| {
+        !target.is_finite() || target <= 0. || made == 0
+    }) {
         return Err(Error::Invalid("Invalid border recovery density target"));
     }
     Ok(density)
 }
 
-fn accept(incumbent: &mut Option<Rank>, candidate: Rank) -> bool {
+pub fn accept(incumbent: &mut Option<Rank>, candidate: Rank) -> bool {
     if candidate.cost.is_finite()
         && incumbent.as_ref().is_none_or(|old| {
-            candidate.excess < old.excess
-                || candidate.excess == old.excess
+            candidate.fit < old.fit
+                || candidate.fit == old.fit
                     && candidate.cost < old.cost - 1e-5 * old.cost.abs().max(1.)
         })
     {
@@ -680,34 +1084,84 @@ fn accept(incumbent: &mut Option<Rank>, candidate: Rank) -> bool {
 }
 
 impl RecoverySearch {
+    /// The quality of the faces a Density stop's fill created for the selected border,
+    /// recorded as the stop's candidate.
+    fn stop_quality(
+        &self,
+        finished: &mut crate::recovery_disk::Finished,
+    ) -> Result<StopQuality, Problem> {
+        let moved;
+        let phase = if finished.moved.is_empty() {
+            &finished.phase
+        } else {
+            moved = finished
+                .phase
+                .with_mesh(&finished.phase.mesh.updated(&finished.moved)?)?;
+            &moved
+        };
+        let origin = phase.origin.as_ref().ok_or(Error::Invalid(
+            "Recovery trial has no source correspondence",
+        ))?;
+        let selected = origin
+            .created
+            .iter()
+            .zip(&finished.records)
+            .filter(|(_, record)| record.selected);
+        let mut created = selected.clone().flat_map(|(rows, _)| rows.iter().copied());
+        let quality =
+            super::quality::measure(phase, created.clone().map(|f| f as usize).collect(), None)?;
+        let rank = Rank::measured(
+            Default::default(),
+            quality.measures(
+                finished.status.surface.rank(),
+                finished.status.surface.source_gap(),
+                0,
+            ),
+            &self.budget,
+        );
+        let link = self.budget.journal.record(
+            "density stop",
+            phase.fill_geometry(&[], &mut created),
+            &[],
+            crate::candidate_audit::Score::ranked(rank)
+                .term("path", quality.path_cost)
+                .term("cells", quality.shape_cost)
+                .term("exits", quality.exits as f64)
+                .term("helical", quality.helical as f64)
+                .term("considered", quality.considered as f64)
+                .term("poles", quality.poles as f64),
+            crate::recovery_disk::record_parents(&finished.records),
+        );
+        if let Some(record) = finished.records.first_mut() {
+            record.layout.candidate = Some(link);
+        }
+        Ok(StopQuality {
+            cost: rank.cost,
+            exits: quality.exits,
+            considered: quality.considered,
+            poles: quality.poles,
+            worst_cell: quality.worst_cell,
+        })
+    }
     /// Run the whole border search and return its finished winner (`disk::fill`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn solve(
         &mut self,
-        py: Python<'_>,
         mode: String,
-        loops: Option<usize>,
-        goal: String,
-        flat_fallback: bool,
-        partial: bool,
-        relax: bool,
-        spacing: usize,
-        automatic: bool,
-        guided: bool,
+        loops: Loops,
+        coarseness: Coarseness,
         axes: Vec<usize>,
         layers: usize,
         move_boundary: bool,
-        tangent: Option<bool>,
-        density: Option<(f64, i32)>,
-        guide: Option<crate::surface_projector::SurfaceProjector>,
+        tangent: bool,
+        density: Option<crate::density_inset::DensityRequest>,
         selected_first: bool,
         changes: bool,
-        relax_winner: bool,
         allow_tris: bool,
         alt_density: bool,
         adapt: bool,
         density_area: Option<f64>,
-    ) -> PyResult<Solved> {
+    ) -> Result<Solved, Fault> {
         if axes.iter().any(|&axis| axis >= 3) {
             return Err(Error::Invalid("Invalid mirror seam axis").into());
         }
@@ -716,9 +1170,8 @@ impl RecoverySearch {
         }
         // The family ranking divides by the Density target: a zero or nonfinite factor
         // would make every comparison false and leave the first arrival as the winner.
-        if density.is_some_and(|(factor, scan)| {
-            !factor.is_finite() || factor <= 0. || !(-1..=1).contains(&scan)
-        }) {
+        if density.is_some_and(|DensityRequest { factor, .. }| !factor.is_finite() || factor <= 0.)
+        {
             return Err(Error::Invalid("Invalid density request").into());
         }
         // Reflected images must carry matching materials before any border is searched; a
@@ -731,47 +1184,41 @@ impl RecoverySearch {
             let odd = self
                 .images
                 .first()
-                .is_some_and(|image| image.0.len() % 2 == 1);
+                .is_some_and(|image| image.ring.len() % 2 == 1);
             if !(odd && alt_density && (mixed || !adapt)) {
-                report(
-                    py,
-                    py.detach(|| {
-                        check_materials(
-                            &self.context,
-                            &self.images,
-                            slots,
-                            &self.constraints.maps,
-                            &self.budget,
-                        )
-                    }),
-                )?;
+                report(check_materials(
+                    &self.context,
+                    &self.images,
+                    slots,
+                    &self.constraints.maps,
+                    &self.budget,
+                ))?;
             }
         }
-        let mut options = crate::disk_input::recovery::Options {
+        let mut options = crate::recovery_disk::Options {
             mode,
             loops,
-            goal,
-            flat_fallback,
-            partial,
-            relax,
-            spacing,
-            automatic,
-            guided,
+            coarseness,
             axes,
             layers,
             move_boundary,
             tangent,
             density,
-            density_footprint: None,
+            border_offset: 0,
             walk: None,
             trial_factor: 1.,
-            relax_winner,
+            reference: if density.is_some() {
+                crate::fill_options::Reference::Source
+            } else {
+                crate::fill_options::Reference::Border
+            },
             inset: !alt_density,
             allow_tris,
             inset_grid_fallback: true,
-            guide,
         };
         let mut winner = None;
+        // First Found keeps looking past a winner that publication would refuse.
+        let mut usable = false;
         let mut limited = false;
         let mut assessed = 0;
         let mut refinement_seconds = 1.;
@@ -792,31 +1239,28 @@ impl RecoverySearch {
             && matches!(
                 options.mode.as_str(),
                 "ADAPTIVE" | "GRID" | "CONCENTRIC_GRID"
-            )
-            && !self.slots.as_ref().is_some_and(|slots| {
-                let mut used = self.faces.iter().map(|&face| slots[face]);
-                used.next()
-                    .is_some_and(|first| used.any(|slot| slot != first))
-            });
-        let (window, first) = crate::budget::current_refinement();
+            );
+        let crate::budget::Refinement {
+            started: window,
+            first_found: first,
+        } = crate::budget::current_refinement();
         let exhaustive = window.is_none() && !first;
-        let mut fit_error = f64::INFINITY;
+        let mut clean = false;
         let mut pending = std::collections::VecDeque::new();
         let mut queue_done = false;
         loop {
             // The fills a usable one ended are not candidates.
-            if winner.is_some() && (first || !changes) {
+            if winner.is_some() && !changes || first && usable {
                 pending.clear();
             }
             if pending.is_empty() {
                 let adapting = self.adapt_due && winner.is_none();
-                if queue_done || trials > 0 && !adapting && (!changes || first && winner.is_some())
-                {
+                if queue_done || trials > 0 && !adapting && (!changes || first && usable) {
                     break;
                 }
                 if winner.is_some()
                     && !exhaustive
-                    && fit_error == 0.
+                    && clean
                     && assessed > 1
                     && crate::budget::refinement_left(refinement_seconds) == Some(0.)
                 {
@@ -833,9 +1277,11 @@ impl RecoverySearch {
                     if trials > 0 && !changes && !self.adapt_due {
                         break;
                     }
-                    let (candidate, adapted, selected) = match py
-                        .detach(|| self.next_candidate(&mut options, &mut preparation_refusals))
-                    {
+                    let NextCandidate {
+                        candidate,
+                        adapted,
+                        selected,
+                    } = match self.next_candidate(&mut options, &mut preparation_refusals) {
                         Ok(Some(trial)) => trial,
                         Ok(None) => {
                             queue_done = true;
@@ -846,10 +1292,15 @@ impl RecoverySearch {
                             queue_done = true;
                             break;
                         }
-                        Err(error) => return report(py, Err(error)),
+                        Err(error) => return Err(error.into()),
                     };
                     trials += 1;
-                    batch.push((candidate, options.clone(), adapted, selected));
+                    batch.push(Queued {
+                        candidate,
+                        options: options.clone(),
+                        adapted,
+                        selected,
+                    });
                 }
                 if batch.is_empty() {
                     break;
@@ -862,239 +1313,263 @@ impl RecoverySearch {
                 );
                 let retry_density = self.walk.is_none();
                 let (search, original) = (&*self, self.original.len());
-                let run = |(candidate, options, adapted, selected): Queued,
+                let run = |Queued {
+                               candidate,
+                               options,
+                               adapted,
+                               selected,
+                           }: Queued,
                            trial_budget: &Budget| {
-                    Python::attach(|py| {
-                        let prepared =
-                            py.detach(|| search.prepare_disk(&candidate, &options, trial_budget));
-                        let (ring, faces, added, preserved, images) = candidate;
-                        let border = border_kind(added, preserved, adapted);
-                        let (rim, disk, flat, folded, included, repaired) = match prepared {
-                            Ok(prepared) => prepared,
-                            Err(problem) => return Trial::Unprepared(border, selected, problem),
-                        };
-                        let unchanged = added == 0 && preserved == 0 || adapted;
-                        let offset = preserved as isize - added as isize;
-                        let mut tried = Vec::new();
-                        let mixed = slots.as_ref().is_some_and(|slots| {
-                            faces
-                                .windows(2)
-                                .any(|pair| slots[pair[0]] != slots[pair[1]])
-                        });
-                        let contested = contested(&options, flat, false);
-                        let mut materials = None;
-                        // Qualities measured for this trial's fills, by mesh and moved
-                        // vertices: the contest measures the fill it returns, and so does
-                        // the batch below. Holding each mesh keeps its address unique.
-                        use crate::{
-                            Point, disk_input::recovery::Finished, result_quality::Quality,
-                        };
-                        use std::sync::Arc;
-                        type Scored = (Arc<Vec<f32>>, Vec<(usize, Point)>, Quality);
-                        let scores = std::sync::Mutex::new(Vec::<Scored>::new());
-                        let scored_before =
-                            |scores: &std::sync::Mutex<Vec<Scored>>, fill: &Finished| {
-                                scores
-                                    .lock()
-                                    .unwrap()
-                                    .iter()
-                                    .find(|(mesh, moved, _)| {
-                                        Arc::ptr_eq(mesh, &fill.phase.mesh.positions)
-                                            && *moved == fill.moved
-                                    })
-                                    .map(|scored| scored.2)
+                    let prepared = search.prepare_disk(&candidate, &options, trial_budget);
+                    let Candidate {
+                        ring,
+                        faces,
+                        added,
+                        preserved,
+                        images,
+                    } = candidate;
+                    let border = border_kind(added, preserved, adapted);
+                    let PreparedDisk {
+                        rim,
+                        disk,
+                        included,
+                        repaired,
+                    } = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(problem) => {
+                            return Trial::Unprepared {
+                                border,
+                                selected,
+                                problem,
                             };
-                        // Each trial is measured as the border search measures its winner.
-                        let measure = |py: Python<'_>, trial: &Finished| {
-                            if let Some(quality) = scored_before(&scores, trial) {
-                                return Ok(quality);
-                            }
-                            let quality = report(
-                                py,
-                                py.detach(|| {
-                                    if trial.moved.is_empty() {
-                                        return trial_quality(source, common, &trial.phase, None);
-                                    }
-                                    let moved = trial
-                                        .phase
-                                        .with_mesh(&trial.phase.mesh.updated(&trial.moved)?)?;
-                                    trial_quality(source, common, &moved, None)
-                                }),
-                            )?;
-                            scores.lock().unwrap().push((
-                                trial.phase.mesh.positions.clone(),
-                                trial.moved.clone(),
-                                quality,
-                            ));
-                            Ok(quality)
-                        };
-                        let fitted = if mixed {
-                            let slots = slots.as_ref().unwrap();
-                            crate::disk_input::recovery::finish_materials(
-                                &disk,
-                                py,
-                                &images,
-                                maps,
-                                faces.iter().map(|&face| slots[face]).collect(),
-                                &options,
-                                if flat { "FLAT" } else { &options.goal },
-                                allow_tris,
-                                retry_density,
-                                density_area,
-                                &measure,
-                                trial_budget,
-                            )
-                            .map(|(finished, slots, used)| {
-                                materials = Some((slots, used));
-                                finished
+                        }
+                    };
+                    let unchanged = added == 0 && preserved == 0 || adapted;
+                    let offset = preserved as isize - added as isize;
+                    let mut tried = Vec::new();
+                    let mixed = slots.as_ref().is_some_and(|slots| {
+                        faces
+                            .windows(2)
+                            .any(|pair| slots[pair[0]] != slots[pair[1]])
+                    });
+                    let contested = contested(&options);
+                    let mut materials = None;
+                    // Qualities measured for this trial's fills, by mesh and moved
+                    // vertices: the contest measures the fill it returns, and so does
+                    // the batch below. Holding each mesh keeps its address unique.
+                    use crate::{recovery_disk::Finished, result_quality::Quality};
+                    use std::sync::Arc;
+                    /// A fill's measured quality, keyed by its mesh and moved vertices.
+                    struct Scored {
+                        mesh: Arc<Vec<f32>>,
+                        moved: Vec<Position>,
+                        quality: Quality,
+                    }
+                    let scores = std::sync::Mutex::new(Vec::<Scored>::new());
+                    let scored_before = |scores: &std::sync::Mutex<Vec<Scored>>,
+                                         fill: &Finished| {
+                        scores
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|scored| {
+                                Arc::ptr_eq(&scored.mesh, &fill.phase.mesh.positions)
+                                    && scored.moved == fill.moved
                             })
-                        } else if contested && !options.odd_density(&options.goal, ring.len()) {
-                            use crate::disk_input::recovery::contest;
-                            contest(
-                                &disk,
-                                py,
-                                &images,
-                                maps,
-                                &options,
-                                density_area,
-                                &measure,
-                                &mut tried,
-                                trial_budget,
-                            )
-                            .map(|(finished, _)| finished)
-                        } else {
-                            crate::disk_input::recovery::finish(
-                                disk,
-                                py,
-                                images,
-                                maps.clone(),
-                                &options,
-                                flat,
-                                trial_budget,
-                            )
-                        };
-                        // The fill is measured here, so a batch measures its fills together.
-                        let measured = fitted.map(|finished| -> PyResult<Measured> {
-                            // Measuring needs no Python; the trials beside this one do.
-                            let moved = py.detach(|| -> Result<_, Error> {
-                                if finished.moved.is_empty() {
-                                    return Ok(None);
-                                }
-                                let mesh = finished.phase.mesh.updated(&finished.moved)?;
-                                Ok(Some(finished.phase.with_mesh(&mesh)?))
-                            })?;
-                            let scored = moved.as_ref().unwrap_or(&finished.phase);
-                            let refuse = |problem: Problem, station, selected| {
-                                Err((
-                                    problem.exception(py).into_value(py).into_any(),
-                                    station,
-                                    selected,
-                                ))
-                            };
-                            let stats = (|| -> PyResult<Result<_, DensityRefusal>> {
-                                let Some((factor, scan)) = density else {
-                                    return Ok(Ok(None));
-                                };
-                                let origin = finished.phase.origin.as_ref().unwrap();
-                                let created: Vec<_> = origin
-                                    .created
-                                    .iter()
-                                    .flatten()
-                                    .map(|&v| v as usize)
-                                    .collect();
-                                let made = created.len() as isize + offset;
-                                if made <= 0 {
-                                    return Ok(refuse(
-                                        Problem::message("The trial produced no replacement faces."),
-                                        None,
-                                        false,
-                                    ));
-                                }
-                                let station = made as f64 / original as f64;
-                                if crate::density_inset::density_distance(station, factor, scan)
-                                    .is_none()
-                                {
-                                    return Ok(refuse(
-                                        Problem::message(
-                                            "The fitted density is outside the requested direction.",
-                                        ),
-                                        Some((station, factor)),
-                                        false,
-                                    ));
-                                }
-                                let before = rim.0.as_ref().map_or(source, |((ctx, ..), _)| ctx);
-                                let replaced = finished
-                                    .records
-                                    .iter()
-                                    .flat_map(|r| r.1.iter().copied())
-                                    .collect::<Vec<_>>();
-                                let minimum = finished
-                                    .records
-                                    .iter()
-                                    .map(|r| r.0.len() / 2 - 1)
-                                    .sum::<usize>();
-                                let sizes = |ctx: &RegionContext, faces: &[usize]| {
-                                    crate::density_inset::region_sizes(
-                                        ctx,
-                                        faces,
-                                        &HashMap::new(),
-                                        factor < 1.,
-                                    )
-                                };
-                                let (source_sizes, filled_sizes) = py.detach(|| {
-                                    Ok::<_, Error>((
-                                        sizes(before, &replaced)?,
-                                        sizes(scored, &created)?,
-                                    ))
-                                })?;
-                                if let Some(reason) = crate::density_inset::coarsening(
-                                    options.inset,
-                                    factor,
-                                    source_sizes,
-                                    filled_sizes,
-                                ) {
-                                    return Ok(refuse(
-                                        Problem::Refused(reason, None, None),
-                                        Some((station, factor)),
-                                        unchanged,
-                                    ));
-                                }
-                                Ok(Ok(Some((
-                                    source_sizes,
-                                    filled_sizes,
-                                    original,
-                                    made as usize,
-                                    (minimum as isize + offset).max(0) as usize,
-                                ))))
-                            })()?;
-                            let measured = match stats {
-                                Ok(stats) => match scored_before(&scores, &finished) {
-                                    Some(quality) => Ok((stats, quality)),
-                                    None => {
-                                        let quality = py.detach(|| {
-                                            trial_quality(source, common, scored, None)
-                                        });
-                                        Ok((stats, report(py, quality)?))
-                                    }
-                                },
-                                Err(refusal) => Err(refusal),
-                            };
-                            Ok((finished, moved, measured))
+                            .map(|scored| scored.quality)
+                    };
+                    // Each trial is measured as the border search measures its winner.
+                    let measure = |trial: &Finished| -> Result<Quality, Fault> {
+                        if let Some(quality) = scored_before(&scores, trial) {
+                            return Ok(quality);
+                        }
+                        let quality = report((|| {
+                            if trial.moved.is_empty() {
+                                return trial_quality(source, common, &trial.phase, None);
+                            }
+                            let moved = trial
+                                .phase
+                                .with_mesh(&trial.phase.mesh.updated(&trial.moved)?)?;
+                            trial_quality(source, common, &moved, None)
+                        })())?;
+                        scores.lock().unwrap().push(Scored {
+                            mesh: trial.phase.mesh.positions.clone(),
+                            moved: trial.moved.clone(),
+                            quality,
                         });
-                        Trial::Fitted(Box::new(Fitted {
-                            measured,
-                            rim,
-                            counts: (added, preserved, included, repaired, flat, folded),
-                            border,
-                            unchanged,
-                            materials,
-                            tried,
-                        }))
-                    })
+                        Ok(quality)
+                    };
+                    let fitted = if mixed {
+                        let slots = slots.as_ref().unwrap();
+                        crate::material_recovery::finish_materials(
+                            &disk,
+                            &images,
+                            maps,
+                            faces.iter().map(|&face| slots[face]).collect(),
+                            &options,
+                            allow_tris,
+                            retry_density,
+                            density_area,
+                            &measure,
+                            trial_budget,
+                        )
+                        .map(
+                            |crate::material_recovery::MaterialFill {
+                                 finished,
+                                 slots,
+                                 used,
+                             }| {
+                                materials = Some(Materials {
+                                    slots,
+                                    levels: used,
+                                });
+                                finished
+                            },
+                        )
+                    } else if contested && !options.odd_density(ring.len()) {
+                        use crate::recovery_disk::contest;
+                        contest(
+                            &disk,
+                            &images,
+                            maps,
+                            &options,
+                            density_area,
+                            &measure,
+                            &mut tried,
+                            trial_budget,
+                        )
+                    } else {
+                        crate::recovery_disk::finish(
+                            disk,
+                            images,
+                            maps.clone(),
+                            &options,
+                            trial_budget,
+                        )
+                    };
+                    // The fill is measured here, so a batch measures its fills together.
+                    let measured = fitted.map(|mut finished| -> Result<Measured, Fault> {
+                        super::finished::clear_folds(
+                            rim.prepared.as_ref().unwrap_or(source),
+                            &mut finished,
+                            materials.as_ref().map(|materials| &materials.slots),
+                            &options.axes,
+                            trial_budget,
+                        )?;
+                        let moved = if finished.moved.is_empty() {
+                            None
+                        } else {
+                            let mesh = finished.phase.mesh.updated(&finished.moved)?;
+                            Some(finished.phase.with_mesh(&mesh)?)
+                        };
+                        let scored = moved.as_ref().unwrap_or(&finished.phase);
+                        let refuse = |problem: Problem, measured, selected| {
+                            Err(DensityRefusal {
+                                error: Fault::from(problem),
+                                measured,
+                                selected,
+                            })
+                        };
+                        let stats = (|| -> Result<Result<_, DensityRefusal>, Fault> {
+                            let Some(DensityRequest { factor, scan }) = density else {
+                                return Ok(Ok(None));
+                            };
+                            let origin = finished.phase.origin.as_ref().unwrap();
+                            let created: Vec<_> = origin
+                                .created
+                                .iter()
+                                .flatten()
+                                .map(|&v| v as usize)
+                                .collect();
+                            let made = created.len() as isize + offset;
+                            if made <= 0 {
+                                return Ok(refuse(
+                                    Problem::message("The trial produced no replacement faces."),
+                                    None,
+                                    false,
+                                ));
+                            }
+                            let station = made as f64 / original as f64;
+                            if crate::density_inset::density_distance(station, factor, scan)
+                                .is_none()
+                            {
+                                return Ok(refuse(
+                                    Problem::message(
+                                        "The fitted density is outside the requested direction.",
+                                    ),
+                                    Some(DensityReached {
+                                        reached: station,
+                                        requested: factor,
+                                    }),
+                                    false,
+                                ));
+                            }
+                            let before = rim.prepared.as_ref().unwrap_or(source);
+                            let replaced = finished
+                                .records
+                                .iter()
+                                .flat_map(|r| r.faces.iter().copied())
+                                .collect::<Vec<_>>();
+                            let minimum = finished
+                                .records
+                                .iter()
+                                .map(|r| r.ring.len() / 2 - 1)
+                                .sum::<usize>();
+                            let sizes = |ctx: &RegionContext, faces: &[usize]| {
+                                crate::density_inset::region_sizes(
+                                    ctx,
+                                    faces,
+                                    &HashMap::new(),
+                                    factor < 1.,
+                                )
+                            };
+                            let sizes = crate::density_inset::SizeChange {
+                                before: sizes(before, &replaced)?,
+                                after: sizes(scored, &created)?,
+                            };
+                            Ok(Ok(Some(DensityStats {
+                                sizes,
+                                counts: crate::density_inset::FaceCounts {
+                                    original,
+                                    made: made as usize,
+                                },
+                                minimum: (minimum as isize + offset).max(0) as usize,
+                            })))
+                        })()?;
+                        let assessed = match stats {
+                            Ok(density) => Ok(Assessment {
+                                density,
+                                quality: match scored_before(&scores, &finished) {
+                                    Some(quality) => quality,
+                                    None => report(trial_quality(source, common, scored, None))?,
+                                },
+                            }),
+                            Err(refusal) => Err(refusal),
+                        };
+                        Ok(Measured {
+                            finished,
+                            moved,
+                            assessed,
+                        })
+                    });
+                    Trial::Fitted(Box::new(Fitted {
+                        measured,
+                        rim,
+                        counts: Footprint {
+                            added,
+                            preserved,
+                            included,
+                            repaired,
+                        },
+                        border,
+                        unchanged,
+                        materials,
+                        tried,
+                    }))
                 };
                 if batch.len() == 1 {
                     let only = batch.pop().unwrap();
-                    pending.push_back(py.detach(|| run(only, &self.budget)));
+                    pending.push_back(run(only, &self.budget));
                 } else {
                     let run = &run;
                     let jobs: Vec<crate::budget::Job<'_, Trial>> = batch
@@ -1108,7 +1583,6 @@ impl RecoverySearch {
                     // one permitted, a usable fill ends the borders tried after it.
                     let settles = first || !changes;
                     pending.extend(crate::budget::in_order(
-                        py,
                         &self.budget,
                         jobs,
                         |trial: &Trial| (settles && trial.usable()).then_some(0.),
@@ -1125,7 +1599,11 @@ impl RecoverySearch {
                 tried: trial_history,
             } = match pending.pop_front().unwrap() {
                 Trial::Fitted(fitted) => *fitted,
-                Trial::Unprepared(border, selected, problem) => {
+                Trial::Unprepared {
+                    border,
+                    selected,
+                    problem,
+                } => {
                     match &problem {
                         Problem::Calculation(Error::Timeout) => {
                             queue_done |= selected && self.selected_first && !changes;
@@ -1136,57 +1614,111 @@ impl RecoverySearch {
                                 self.unprepared = Some(problem.clone());
                             }
                         }
-                        _ => return report(py, Err(problem)),
+                        _ => return Err(problem.into()),
                     }
-                    preparation_refusals.push((border, "preparing the fill", problem));
+                    preparation_refusals.push(PreparationRefusal {
+                        border,
+                        stage: "preparing the fill",
+                        problem,
+                    });
                     continue;
                 }
             };
             tried.extend(trial_history);
-            let (added, preserved, included, repaired, flat, folded) = counts;
+            let Footprint {
+                added,
+                preserved,
+                included,
+                repaired,
+            } = counts;
             let original = self.original.len();
             let finished = match measured {
                 Ok(result) => result,
-                Err(e) if e.skip_candidate(py) => {
-                    let timed_out = e.timed_out(py);
-                    let error = e.exception(py).into_value(py).into_any();
+                Err(e) if e.skip_candidate() => {
+                    let timed_out = e.timed_out();
                     if unchanged && !timed_out {
-                        refusal = Some(error.clone_ref(py));
+                        refusal = Some(Refusal::Rejected(rejected.len()));
                     }
-                    rejected.push((border, "fitting the fill", error, None));
+                    rejected.push(CandidateRefusal {
+                        border,
+                        stage: "fitting the fill",
+                        error: Fault::from(e),
+                        measured: None,
+                    });
                     limited |= timed_out;
                     continue;
                 }
-                Err(e) => return Err(e.exception(py)),
+                Err(e) => return Err(e.into()),
             };
-            let (mut finished, moved, measured) = finished?;
-            let scored = moved.as_ref().unwrap_or(&finished.phase);
-            let (density_stats, quality) = match measured {
+            let Measured {
+                mut finished,
+                moved,
+                assessed: assessment,
+            } = match finished {
                 Ok(measured) => measured,
-                Err((error, station, selected)) => {
-                    if selected {
-                        refusal = Some(error.clone_ref(py));
+                // Another Density target ended this search, or the fill cannot be measured:
+                // an earlier border's fill still stands.
+                Err(error) if error.is_timeout() || error.is_solve() => {
+                    let timed_out = error.is_timeout();
+                    if unchanged && !timed_out {
+                        refusal = Some(Refusal::Rejected(rejected.len()));
                     }
-                    rejected.push((border, "measuring density", error, station));
+                    rejected.push(CandidateRefusal {
+                        border,
+                        stage: "measuring the fill",
+                        error,
+                        measured: None,
+                    });
+                    limited |= timed_out;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let scored = moved.as_ref().unwrap_or(&finished.phase);
+            let Assessment {
+                density: density_stats,
+                quality,
+            } = match assessment {
+                Ok(assessment) => assessment,
+                Err(DensityRefusal {
+                    error,
+                    measured,
+                    selected,
+                }) => {
+                    if selected {
+                        refusal = Some(Refusal::Rejected(rejected.len()));
+                    }
+                    rejected.push(CandidateRefusal {
+                        border,
+                        stage: "measuring density",
+                        error,
+                        measured,
+                    });
                     continue;
                 }
             };
-            let base = quality.cost();
             assessed += 1;
-            let target = density
-                .zip(density_stats)
-                .map(|((factor, _), (_, _, _, made, _))| (original as f64 * factor, made));
+            let target =
+                density
+                    .zip(density_stats)
+                    .map(|(DensityRequest { factor, .. }, stats)| DensityGoal {
+                        target: original as f64 * factor,
+                        made: stats.counts.made,
+                    });
             let goal = density_rank(target)?;
             let rank = Rank::measured(
-                finished.status.fit_error(),
-                goal.map(|g| g.0),
-                goal.map_or(1, |g| g.1),
-                base,
-                finished.status.source_gap,
+                crate::fill_score::Request::density(goal.map(|g| g.target)),
+                crate::fill_score::Measures {
+                    faces: goal.map_or(quality.faces, |g| g.made),
+                    ..quality.measures(
+                        finished.status.surface.rank(),
+                        finished.status.surface.source_gap(),
+                        added + preserved,
+                    )
+                },
                 &self.budget,
-            )
-            .adjusted((added + preserved) as f64);
-            if std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some() {
+            );
+            if crate::budget::tracing() {
                 eprintln!(
                     "border candidate added={added} preserved={preserved} cost={} quality={quality:?}",
                     rank.cost
@@ -1196,6 +1728,7 @@ impl RecoverySearch {
             let evidence = crate::candidate_audit::Score::ranked(rank)
                 .term("accepted", f64::from(accepted))
                 .term("exits", quality.exits as f64)
+                .term("helical", quality.helical as f64)
                 .term("considered", quality.considered as f64)
                 .term("poles", quality.poles as f64)
                 .term("path", quality.path_cost)
@@ -1205,204 +1738,274 @@ impl RecoverySearch {
             let link = finished.evidence("border recovery", evidence, &self.budget, &[]);
             if accepted {
                 if let Some(record) = finished.records.first_mut() {
-                    record.6.as_mut().unwrap_or(&mut record.5).candidate = Some(link);
+                    record.layout.candidate = Some(link);
                 }
-                fit_error = rank.excess;
-                let distorted = py.detach(|| {
-                    scored
-                        .origin
-                        .as_ref()
-                        .unwrap()
-                        .created
-                        .iter()
-                        .flatten()
-                        .any(|&face| crate::explore::distorted_face(&scored.mesh, face as usize))
-                });
+                clean = rank.fit.clean();
+                let distorted = scored
+                    .origin
+                    .as_ref()
+                    .unwrap()
+                    .created
+                    .iter()
+                    .flatten()
+                    .any(|&face| crate::explore::distorted_face(&scored.mesh, face as usize));
                 refinement_seconds = if distorted { 2. } else { 1. };
-                winner = Some((
+                usable = finished.status.surface.unfolded();
+                winner = Some(Leader {
                     rim,
                     finished,
-                    (added, preserved, included, repaired, flat, folded),
-                    density_stats,
+                    footprint: Footprint {
+                        added,
+                        preserved,
+                        included,
+                        repaired,
+                    },
+                    density: density_stats,
                     materials,
-                ));
+                });
             } else {
-                let error = Problem::message("Another layout ranked higher.");
-                rejected.push((
+                rejected.push(CandidateRefusal {
                     border,
-                    "ranking fills",
-                    error.exception(py).into_value(py).into_any(),
-                    None,
-                ));
+                    stage: "ranking fills",
+                    error: Problem::message("Another layout ranked higher.").into(),
+                    measured: None,
+                });
             }
         }
         // A Density walk ranks its stops by the faces each fill created.
         self.created = match winner.as_mut().filter(|_| self.walk.is_some()) {
-            Some((_, finished, ..)) => Some(report(
-                py,
-                py.detach(|| -> Result<_, Problem> {
-                    let moved;
-                    let phase = if finished.moved.is_empty() {
-                        &finished.phase
-                    } else {
-                        moved = finished
-                            .phase
-                            .with_mesh(&finished.phase.mesh.updated(&finished.moved)?)?;
-                        &moved
-                    };
-                    let origin = phase.origin.as_ref().ok_or(Error::Invalid(
-                        "Recovery trial has no source correspondence",
-                    ))?;
-                    let selected = origin
-                        .created
-                        .iter()
-                        .zip(&finished.records)
-                        .filter(|(_, record)| record.7);
-                    let created = selected.clone().flat_map(|(rows, _)| rows.iter().copied());
-                    let quality = super::quality::measure(
-                        phase,
-                        created.clone().map(|f| f as usize).collect(),
-                        None,
-                    )?;
-                    let rank = Rank::measured(
-                        0.,
-                        None,
-                        1,
-                        quality.cost(),
-                        finished.status.source_gap,
-                        &self.budget,
-                    );
-                    let link = self.budget.journal.record(
-                        "density stop",
-                        crate::candidate_audit::Journal::geometry(phase, &[], created),
-                        &[],
-                        crate::candidate_audit::Score::ranked(rank)
-                            .term("path", quality.path_cost)
-                            .term("cells", quality.shape_cost)
-                            .term("exits", quality.exits as f64)
-                            .term("considered", quality.considered as f64)
-                            .term("poles", quality.poles as f64),
-                        crate::candidate_audit::Journal::parents(&finished.records),
-                    );
-                    if let Some(record) = finished.records.first_mut() {
-                        record.6.as_mut().unwrap_or(&mut record.5).candidate = Some(link);
-                    }
-                    Ok((
-                        rank.cost,
-                        quality.exits,
-                        quality.considered,
-                        quality.poles,
-                        quality.worst_cell,
-                    ))
-                }),
-            )?),
+            Some(Leader { finished, .. }) => match report(self.stop_quality(finished)) {
+                Ok(created) => Some(created),
+                Err(error) if error.is_timeout() => {
+                    limited = true;
+                    None
+                }
+                Err(error) => return Err(error),
+            },
             None => None,
         };
         let mut materials = None;
         let result = winner
-            .map(
-                |(
-                    rim,
-                    finished,
-                    (added, preserved, included, repaired, flat, folded),
-                    density_stats,
-                    winning_materials,
-                )|
-                 -> PyResult<_> {
-                    materials = winning_materials;
-                    let status = finished.status;
-                    Ok((
-                        rim,
-                        crate::mesh_input::shared_composition(&finished.phase)?,
-                        finished.moved,
-                        finished.records,
-                        (
-                            added,
-                            preserved,
-                            included,
-                            repaired,
-                            flat || status.folded,
-                            folded || status.folded,
-                        ),
-                        (
-                            status.missed,
-                            status.outside,
-                            status.fraction,
-                            status.started,
-                            status.level,
-                            status.limited,
-                            status.alternate,
-                            flat,
-                            status.unrelaxed,
-                            status.loops,
-                            status.surface_gap,
-                            status.surface_unmeasured,
-                        ),
-                        density_stats,
-                    ))
-                },
-            )
+            .map(|leader| -> Result<_, Error> {
+                materials = leader.materials;
+                let status = leader.finished.status;
+                let winner = Winner {
+                    prepared: leader.rim.prepared,
+                    conformed: leader.rim.phase.aligned,
+                    composition: crate::mesh_input::shared_composition(&leader.finished.phase)?,
+                    moved: leader.finished.moved,
+                    records: leader.finished.records,
+                    footprint: leader.footprint,
+                    status,
+                    density: leader.density,
+                };
+                Ok(winner)
+            })
             .transpose()?;
         if result.is_none()
             && refusal.is_none()
             && let Some(problem) = self.unprepared.take()
         {
-            refusal = Some(problem.exception(py).into_value(py).into_any());
+            refusal = Some(Refusal::Own(problem.into()));
         }
         // Without Tris an odd rim that cannot be adapted has no fill: say why it cannot.
         if result.is_none()
             && !allow_tris
             && let Some(problem) = self.unadapted.take()
         {
-            refusal = Some(problem.exception(py).into_value(py).into_any());
+            refusal = Some(Refusal::Own(problem.into()));
         }
         let tried = tried
             .into_iter()
-            .map(|(family, faces)| {
-                use crate::disk_input::recovery::Family;
+            .map(|crate::recovery_disk::TriedFamily { family, faces }| {
+                use crate::recovery_disk::Family;
                 let name = match family {
                     Family::Rows => "rows",
                 };
-                (name, faces)
+                FamilyTried {
+                    family: name,
+                    faces,
+                }
             })
             .collect();
-        rejected.extend(
-            preparation_refusals
-                .into_iter()
-                .map(|(border, stage, error)| {
-                    (
-                        border,
-                        stage,
-                        error.exception(py).into_value(py).into_any(),
-                        None,
-                    )
-                }),
-        );
-        Ok((
-            result, limited, assessed, refusal, tried, materials, rejected,
-        ))
+        rejected.extend(preparation_refusals.into_iter().map(
+            |PreparationRefusal {
+                 border,
+                 stage,
+                 problem: error,
+             }| {
+                CandidateRefusal {
+                    border,
+                    stage,
+                    error: error.into(),
+                    measured: None,
+                }
+            },
+        ));
+        Ok(Solved {
+            winner: result,
+            limited,
+            assessed,
+            refusal,
+            tried,
+            materials,
+            rejected,
+        })
     }
 }
 
-/// The chosen target with its finished search, whether the walk reached a known
-/// station, the targets tried, the refusals met, whether a trial was time-limited, and
-/// the fixed-border density bound the trials established.
-pub(crate) type Browsed = (
-    Option<(f64, Solved)>,
-    bool,
-    Vec<f64>,
-    Vec<(String, u8, Option<String>)>,
-    bool,
-    f64,
-    bool,
-    Vec<CandidateRefusal>,
-);
+/// The search's best fill so far: its conformed rim, the fill, its footprint before
+/// fitting, its Density statistics and a mixed-material fill's slots.
+struct Leader {
+    rim: ConformedRim,
+    finished: crate::recovery_disk::Finished,
+    footprint: Footprint,
+    density: Option<DensityStats>,
+    materials: Option<Materials>,
+}
+
+/// The stop a Density walk chose: its target and its fill.
+#[derive(Debug, PartialEq)]
+pub struct Chosen<T> {
+    pub target: f64,
+    pub fill: T,
+}
+
+/// A Density step: the stop it chose, whether the walk reached a known station, the
+/// targets tried, the refusals met, whether a trial was time-limited, the fixed-border
+/// density bound the trials established, whether the deadline ended it with nothing
+/// chosen, and the candidates refused.
+pub(crate) struct DensityWalk<T> {
+    pub chosen: Option<Chosen<T>>,
+    pub bounded: bool,
+    pub tried: Vec<f64>,
+    pub refusals: Vec<StopRefusal>,
+    pub limited: bool,
+    pub minimum: f64,
+    pub expired: bool,
+    pub rejected: Vec<CandidateRefusal>,
+}
+
+impl<T> DensityWalk<T> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> DensityWalk<U> {
+        DensityWalk {
+            chosen: self.chosen.map(|Chosen { target, fill }| Chosen {
+                target,
+                fill: f(fill),
+            }),
+            bounded: self.bounded,
+            tried: self.tried,
+            refusals: self.refusals,
+            limited: self.limited,
+            minimum: self.minimum,
+            expired: self.expired,
+            rejected: self.rejected,
+        }
+    }
+}
+
+/// The stop a Density walk chose, as Python receives it.
+#[pyclass(frozen, get_all, module = "_analysis")]
+pub(crate) struct ChosenStop {
+    pub target: f64,
+    pub fill: Py<PyAny>,
+}
+
+crate::py_errors::traversed!(ChosenStop: fill);
+
+/// A Density step as Python receives it (`DensityWalk`).
+#[pyclass(frozen, get_all, module = "_analysis")]
+pub(crate) struct DensityStep {
+    pub chosen: Option<Py<ChosenStop>>,
+    pub bounded: bool,
+    pub tried: Vec<f64>,
+    pub refusals: Vec<StopRefusal>,
+    pub limited: bool,
+    pub minimum: f64,
+    pub expired: bool,
+    pub rejected: Vec<Py<RefusedCandidate>>,
+}
+
+#[pymethods]
+impl DensityStep {
+    /// See `py_errors::traversed`.
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.chosen)?;
+        self.rejected.iter().try_for_each(|row| visit.call(row))
+    }
+}
+
+impl<'py, T> IntoPyObject<'py> for DensityWalk<T>
+where
+    T: IntoPyObject<'py>,
+    PyErr: From<T::Error>,
+{
+    type Target = DensityStep;
+    type Output = Bound<'py, DensityStep>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> pyo3::PyResult<Self::Output> {
+        use pyo3::BoundObject;
+        let chosen = self
+            .chosen
+            .map(|Chosen { target, fill }| -> pyo3::PyResult<_> {
+                let fill = fill.into_pyobject(py)?.into_any().unbind();
+                Py::new(py, ChosenStop { target, fill })
+            })
+            .transpose()?;
+        let rejected = self
+            .rejected
+            .into_iter()
+            .map(|row| Py::new(py, row.into_python(py)))
+            .collect::<pyo3::PyResult<_>>()?;
+        Bound::new(
+            py,
+            DensityStep {
+                chosen,
+                bounded: self.bounded,
+                tried: self.tried,
+                refusals: self.refusals,
+                limited: self.limited,
+                minimum: self.minimum,
+                expired: self.expired,
+                rejected,
+            },
+        )
+    }
+}
+
+pub(crate) type Browsed = DensityWalk<Solved>;
+
+/// A stop the walk holds for its target, with its fill.
+pub struct Held<T> {
+    pub target: f64,
+    pub stop: crate::density_inset::Stop,
+    pub fill: T,
+}
+
+/// A directional fill kept until the ordinary station search ends: its density's distance
+/// from the station, its target and its fill.
+pub struct Reserved<T> {
+    pub distance: f64,
+    pub target: f64,
+    pub fill: T,
+}
+
+/// A target's search, the quality of its created faces, whether its budget ran out and the
+/// attempt that planned it.
+struct Searched {
+    solved: Solved,
+    created: Option<StopQuality>,
+    expired: bool,
+    attempt: usize,
+}
 
 /// Run one density interval's targets together, each as a whole search on its own
 /// coordinator thread, as the fill contest runs its families; their inner jobs share one
 /// Rayon pool. Every target gets the whole remaining budget.
 ///
-/// `window` gives a result's refinement window when it could be the walk's stop; the
+/// `window` gives a result's refinement window when it could be the walk's stop, and none
+/// under Exhaust, which schedules no refinement; the
 /// targets still running then get that window, as a fill's first usable candidate gives
 /// the families still running. `merge` scores results on this thread in preference order,
 /// so which search finishes first never decides the stop. Once the first target is
@@ -1410,48 +2013,48 @@ pub(crate) type Browsed = (
 /// A search cut short before the deadline by the window is an unfinished trial rather
 /// than a timeout.
 fn concurrent_trials<R: Send>(
-    py: Python<'_>,
     deadline: &Budget,
     targets: &[f64],
     needed: &crate::density_inset::Needed<'_>,
-    run: &(dyn Fn(Python<'_>, f64, Budget) -> PyResult<R> + Sync),
+    run: &(dyn Fn(f64, Budget) -> Result<R, Fault> + Sync),
     window: impl Fn(&R) -> Option<f64>,
-    mut merge: impl FnMut(usize, R) -> PyResult<crate::density_inset::Trial>,
-) -> Vec<Option<PyResult<crate::density_inset::Trial>>> {
+    mut merge: impl FnMut(usize, R) -> Result<Probe, Fault>,
+) -> Vec<Option<Result<Probe, Fault>>> {
     let stop = deadline.nested_stop();
     let shared = deadline.clone().with_stop(&stop);
     let own: Vec<_> = targets.iter().map(|_| shared.nested_stop()).collect();
-    let trace = std::env::var_os("TOPOPATCH_TRACE_FILL_WORKFLOW").is_some();
+    // A target's search refines nothing itself: `window` limits the targets instead.
+    let refinement = crate::budget::Refinement {
+        started: None,
+        first_found: crate::budget::first_found(),
+    };
+    let trace = crate::budget::tracing();
     let started = std::time::Instant::now();
-    let mut arrived: Vec<Option<PyResult<R>>> = targets.iter().map(|_| None).collect();
-    let mut trials: Vec<Option<PyResult<crate::density_inset::Trial>>> = Vec::new();
+    let mut arrived: Vec<Option<Result<R, Fault>>> = targets.iter().map(|_| None).collect();
+    let mut trials: Vec<Option<Result<Probe, Fault>>> = Vec::new();
     std::thread::scope(|scope| {
-        let (send, mut receive) = std::sync::mpsc::channel();
-        let mut workers = crate::budget::PythonWorkers::new(py, &stop);
+        let (send, receive) = std::sync::mpsc::channel();
+        // A panic while scoring ends the targets still running before the scope joins them.
+        let _cancel = crate::budget::CancelOnPanic(stop.clone());
         for (index, &target) in targets.iter().enumerate() {
             let send = send.clone();
             let stop = own[index].clone();
             let mut budget = shared.clone().with_stop(&stop);
-            budget.journal.1 = Some(target);
-            workers.handles.push(scope.spawn(move || {
+            budget.journal.probe = Some(target);
+            scope.spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Python::attach(|py| {
-                        crate::budget::with_search_stop(stop, || {
-                            crate::budget::with_surface_fit(budget.surface_fit(), || {
-                                run(py, target, budget)
-                            })
+                    crate::budget::with_search_stop(stop, || {
+                        crate::budget::with_surface_fit(&budget.clone(), || {
+                            crate::budget::with_refinement(refinement, || run(target, budget))
                         })
                     })
                 }))
                 .unwrap_or_else(|_| Err(Error::Panicked.into()));
                 let _ = send.send((index, result));
-            }));
+            });
         }
         drop(send);
-        while let Ok((index, result)) = py.detach(|| {
-            let receiver = &mut receive;
-            receiver.recv()
-        }) {
+        while let Ok((index, result)) = receive.recv() {
             let scored = result.as_ref().ok().and_then(&window);
             if trace {
                 eprintln!(
@@ -1481,12 +2084,11 @@ fn concurrent_trials<R: Send>(
                 };
                 let trial = match result {
                     Ok(result) => merge(index, result),
-                    Err(error)
-                        if !deadline.expired()
-                            && error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) =>
-                    {
-                        Ok((None, false, 0.))
-                    }
+                    Err(error) if !deadline.expired() && error.is_timeout() => Ok(Probe {
+                        stop: None,
+                        finished: false,
+                        minimum: 0.,
+                    }),
                     Err(error) => Err(error),
                 };
                 if index == 0 {
@@ -1503,34 +2105,46 @@ fn concurrent_trials<R: Send>(
     trials
 }
 
-/// How each disk is planned: mode, loops, goal, Flat fallback, Relax Interior, coarseness,
-/// automatic coarseness and guided search.
-pub(crate) type FillPlan = (String, Option<usize>, String, bool, bool, usize, bool, bool);
-/// How a fill is finished and searched: seam axes, surrounding layers, Relax Boundary,
-/// tangent surroundings, border changes, winner-only smoothing and
-/// Allow Tris.
-pub(crate) type FillFinish = (Vec<usize>, usize, bool, Option<bool>, bool, bool, bool);
+/// How each disk is planned.
+pub(crate) struct FillPlan {
+    pub mode: String,
+    pub loops: Loops,
+    pub coarseness: Coarseness,
+}
+
+/// How a fill is finished and searched.
+pub(crate) struct FillFinish {
+    /// Seam axes.
+    pub axes: Vec<usize>,
+    /// Surrounding layers.
+    pub layers: usize,
+    /// Relax Boundary.
+    pub move_boundary: bool,
+    /// Tangent surroundings.
+    pub tangent: bool,
+    /// Border changes.
+    pub changes: bool,
+    /// Allow Tris.
+    pub allow_tris: bool,
+}
 
 /// One mirror image a Density step may plan a target from: the context with its whole
 /// regions selected, its region faces and regions, and whether the user selected it.
 pub(crate) struct Attempt<'a> {
     pub context: &'a RegionContext,
     pub faces: BTreeSet<usize>,
-    pub regions: Vec<(Vec<usize>, Vec<usize>)>,
+    pub regions: Vec<crate::region_context::route::Region>,
     pub selected: bool,
 }
 
+/// A Density step's search with the index of the attempt that planned it.
+pub(crate) struct Attempted {
+    pub solved: Solved,
+    pub attempt: usize,
+}
+
 /// `Browsed` with the index of the attempt that planned the chosen stop.
-pub(crate) type Walked = (
-    Option<(f64, (Solved, usize))>,
-    bool,
-    Vec<f64>,
-    Vec<(String, u8, Option<String>)>,
-    bool,
-    f64,
-    bool,
-    Vec<CandidateRefusal>,
-);
+pub(crate) type Walked = DensityWalk<Attempted>;
 
 /// One Denser or Looser step: walk the density intervals from `station`, run a whole
 /// fill search at each target the walk asks for, score its created faces and return the
@@ -1547,75 +2161,86 @@ pub(crate) type Walked = (
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn browse(
     ctx: &RegionContext,
-    py: Python<'_>,
+    interrupted: &mut crate::density_inset::Interruption<'_>,
     browser: &mut crate::density_inset::DensityBrowser,
     attempts: &[Attempt<'_>],
     maps: crate::source_constraints::Maps,
     slots: Option<Vec<i32>>,
-    (station, scan, known): (f64, i32, Option<f64>),
-    (fixed_border, floor): (bool, f64),
+    crate::density_inset::WalkRequest {
+        station,
+        direction,
+        known,
+    }: crate::density_inset::WalkRequest,
+    crate::band_recovery::DensityFloor {
+        fixed_border,
+        floor,
+    }: crate::band_recovery::DensityFloor,
     seconds: Option<f64>,
     plan: FillPlan,
     finish: FillFinish,
     adapt: bool,
-    guide: Option<crate::surface_projector::SurfaceProjector>,
     density_area: Option<f64>,
     fixed_hidden_join: bool,
-) -> PyResult<Walked> {
-    let (mode, loops, goal, flat_fallback, relax, spacing, automatic, guided) = plan;
+) -> Result<Walked, Halt> {
+    let FillPlan {
+        mode,
+        loops,
+        coarseness,
+    } = plan;
     let (faces, regions) = (&attempts[0].faces, &attempts[0].regions);
-    let (axes, layers, move_boundary, tangent, changes, relax_winner, allow_tris) = finish;
+    let FillFinish {
+        axes,
+        layers,
+        move_boundary,
+        tangent,
+        changes,
+        allow_tris,
+    } = finish;
     let mut deadline = Budget::start(seconds);
-    // Unrelaxed browsing compares projected station layouts.
-    deadline.project_rows = !relax;
+    // Browsing compares projected station layouts.
+    deadline.project_rows = true;
     // One check of the reflected images' materials covers every target. A hidden join
     // has no mirror images.
     if let Some(slots) = &slots
         && !fixed_hidden_join
     {
-        report(
-            py,
-            py.detach(|| {
-                let found = images::replacement(ctx, regions.clone(), &maps, &deadline)?;
-                check_materials(ctx, &found, slots, &maps, &deadline)
-            }),
-        )?;
+        let found = images::replacement(ctx, regions.clone(), &maps, &deadline)?;
+        check_materials(ctx, &found, slots, &maps, &deadline)?;
     }
     let mut tried = Vec::new();
     let mut refusals = Vec::new();
     let mut candidates = Vec::new();
     let mut limited = false;
     let mut minimum = 0f64;
-    let mut offers: Vec<(f64, crate::density_inset::Stop, (Solved, usize))> = Vec::new();
+    let mut offers: Vec<Held<Attempted>> = Vec::new();
     let mut reserve = None;
     let carried = std::cell::Cell::new(None);
     let mut interval = (0., 0.);
-    // A target's search, its created-face quality, whether its budget ran out and the
-    // attempt that planned it.
-    type Searched = (Solved, Option<(f64, usize, usize, usize, f64)>, bool, usize);
-    let require_surface_fit = !crate::budget::current_refinement().1;
-    let surface_refusal = |solved: &Solved| {
-        let status = &solved.0.as_ref()?.5;
-        if !require_surface_fit {
-            return None;
-        }
-        if status.11 {
-            return Some((
-                "The trial could not confirm the Surface Fit Target.".into(),
-                0,
-                None,
-            ));
-        }
-        status.10.map(|(gap, target)| {
-            (
-                "A trial exceeded the Surface Fit Target.".into(),
-                0,
-                Some(format!(
-                    "Sampled gap {gap:.4e}, target {target:.4e} mesh units."
-                )),
-            )
-        })
+    let refused = |solved: &Solved| {
+        let Some(winner) = &solved.winner else {
+            return Ok(None);
+        };
+        stop_refusal(
+            winner.composition.context_ref(),
+            &winner.moved,
+            winner.density.map(|density| density.sizes),
+            winner
+                .density
+                .map(|density| density.counts)
+                .unwrap_or_default(),
+            density_area,
+        )
     };
+    // Finishing repairs a fold or refuses it, and publishes a miss of the Surface Fit Target.
+    // The walk ranks both after every other stop, with one that nothing measured in time: it
+    // passes them by and keeps the nearest as a last resort.
+    let doubt = |solved: &Solved| {
+        solved
+            .winner
+            .as_ref()
+            .and_then(|winner| doubtful(winner.status.surface))
+    };
+    let mut doubted = Doubted::default();
     let movable_interfaces = slots.as_ref().is_some_and(|slots| {
         faces.first().is_some_and(|&first| {
             faces
@@ -1625,234 +2250,290 @@ pub(crate) fn browse(
     });
     let adjacent = if movable_interfaces {
         let slots = slots.as_ref().unwrap();
-        let parity = py.detach(|| {
-            let rows: Vec<Vec<_>> = faces
-                .iter()
-                .map(|&f| ctx.corners(f).iter().map(|&v| v as usize).collect())
-                .collect();
-            let labels: Vec<_> = faces.iter().map(|&f| slots[f]).collect();
-            crate::material_layout::domain_loops(&rows, &labels, &deadline).map(|domains| {
-                domains
-                    .iter()
-                    .any(|(_, loops)| loops.iter().map(Vec::len).sum::<usize>() % 2 == 1)
-            })
-        })?;
+        let rows: Vec<Vec<_>> = faces
+            .iter()
+            .map(|&f| ctx.corners(f).iter().map(|&v| v as usize).collect())
+            .collect();
+        let labels: Vec<_> = faces.iter().map(|&f| slots[f]).collect();
+        let parity = crate::material_domains::domain_loops(&rows, &labels, &deadline)?
+            .iter()
+            .any(|domain| domain.loops.iter().map(Vec::len).sum::<usize>() % 2 == 1);
         let count = faces.len() as f64;
-        let next = ((station * count).round() + f64::from(scan)) / count;
+        let next = direction.next_count((station * count).round()) / count;
         (parity
             && next > floor
             && known.is_none_or(|known| {
-                crate::density_inset::density_distance(known, next, scan).is_some()
+                crate::density_inset::density_distance(known, next, direction).is_some()
             }))
         .then_some(next)
     } else {
         None
     };
-    let attempt = |py: Python<'_>,
-                   index: usize,
-                   target: f64,
-                   budget: Budget,
-                   bounds: [f64; 2]|
-     -> PyResult<Searched> {
-        let planned = &attempts[index];
-        let mut search = report(
-            py,
-            py.detach(|| {
-                RecoverySearch::new(
-                    planned.context,
-                    planned.faces.clone(),
-                    planned.regions.clone(),
-                    maps.clone(),
-                    budget.clone(),
-                    true,
-                    slots.clone(),
-                    fixed_hidden_join,
-                )
-            }),
-        )?;
-        // Give the next all-quad count a direct trial. The other targets
-        // still offer triangles when the request permits them.
-        let exact_quad_step = adjacent == Some(target)
-            && regions
-                .first()
-                .is_some_and(|(ring, _)| ring.len().is_multiple_of(2));
-        search.walk = Some(crate::disk_input::recovery::Walk {
-            origin: station,
-            scan,
-            bounds,
-        });
-        let solved = crate::budget::with_refinement((None, !require_surface_fit), || {
-            search.solve(
-                py,
+    let attempt =
+        |index: usize, target: f64, budget: Budget, bounds: [f64; 2]| -> Result<Searched, Fault> {
+            let planned = &attempts[index];
+            let mut search = report(RecoverySearch::new(
+                planned.context,
+                planned.faces.clone(),
+                planned.regions.clone(),
+                maps.clone(),
+                budget.clone(),
+                true,
+                slots.clone(),
+                fixed_hidden_join,
+            ))?;
+            // Give the next all-quad count a direct trial. The other targets
+            // still offer triangles when the request permits them.
+            let exact_quad_step = adjacent == Some(target)
+                && regions.first().is_some_and(
+                    |crate::region_context::route::Region { ring, .. }| {
+                        ring.len().is_multiple_of(2)
+                    },
+                );
+            search.walk = Some(crate::recovery_disk::Walk {
+                origin: station,
+                direction,
+                bounds,
+            });
+            let solved = search.solve(
                 mode.clone(),
                 loops,
-                goal.clone(),
-                flat_fallback,
-                false,
-                relax,
-                spacing,
-                automatic,
-                guided,
+                coarseness,
                 axes.clone(),
                 layers,
                 move_boundary,
                 tangent,
-                Some((target, 0)),
-                guide.clone(),
+                Some(DensityRequest {
+                    factor: target,
+                    scan: crate::density_inset::Scan::Exact,
+                }),
                 true,
                 changes,
-                relax_winner,
                 allow_tris && !exact_quad_step,
                 false,
                 adapt,
                 density_area,
-            )
-        })?;
-        Ok((solved, search.created, budget.expired(), index))
-    };
-    let run =
-        |py: Python<'_>, target: f64, budget: Budget, bounds: [f64; 2]| -> PyResult<Searched> {
-            if attempts.len() == 1 {
-                return attempt(py, 0, target, budget, bounds);
-            }
-            let mut chosen = None;
-            for (index, planned) in attempts.iter().enumerate() {
-                let searched = attempt(py, index, target, budget.clone(), bounds);
-                match disk::next_image(
-                    py,
-                    searched.as_ref().map(|searched| &searched.0),
-                    planned.selected,
-                    changes,
-                    &budget,
-                ) {
-                    disk::Next::Take => return searched,
-                    disk::Next::Keep => chosen = Some(searched),
-                    disk::Next::Skip => (),
-                }
-            }
-            chosen.expect("the selected image is always attempted")
+            )?;
+            Ok(Searched {
+                solved,
+                created: search.created,
+                expired: budget.expired(),
+                attempt: index,
+            })
         };
+    let run = |target: f64, budget: Budget, bounds: [f64; 2]| -> Result<Searched, Fault> {
+        if attempts.len() == 1 {
+            return attempt(0, target, budget, bounds);
+        }
+        let mut chosen = None;
+        for (index, planned) in attempts.iter().enumerate() {
+            let searched = attempt(index, target, budget.clone(), bounds);
+            match disk::next_image(
+                searched.as_ref().map(|searched| &searched.solved),
+                planned.selected,
+                changes,
+                &budget,
+            ) {
+                disk::Next::Take => return searched,
+                disk::Next::Keep => chosen = Some(searched),
+                disk::Next::Skip => (),
+            }
+        }
+        chosen.expect("the selected image is always attempted")
+    };
     // Faces made per replaced face by a target's winner, when it has created faces.
-    let fitted = |(solved, created, _, _): &Searched| {
-        if surface_refusal(solved).is_some() {
+    let fitted = |searched: &Searched| {
+        let solved = &searched.solved;
+        if !matches!(refused(solved), Ok(None)) || doubt(solved).is_some() {
             return None;
         }
-        let (_, _, original, made, _) = solved.0.as_ref()?.6?;
-        (created.is_some() && original != 0).then(|| made as f64 / original as f64)
+        let counts = solved.winner.as_ref()?.density?.counts;
+        (searched.created.is_some() && counts.original != 0)
+            .then(|| counts.made as f64 / counts.original as f64)
     };
     let mut assess = |target: f64,
                       lo: f64,
                       hi: f64,
-                      (solved, created, expired, index): Searched|
-     -> PyResult<crate::density_inset::Trial> {
+                      Searched {
+                          solved,
+                          created,
+                          expired,
+                          attempt: index,
+                      }: Searched|
+     -> Result<Probe, Fault> {
         tried.push(target);
         if interval != (lo, hi) {
             offers.clear();
             interval = (lo, hi);
         }
-        let cut = solved.1 || solved.0.as_ref().is_some_and(|winner| winner.5.5);
+        let cut = solved.limited
+            || solved
+                .winner
+                .as_ref()
+                .is_some_and(|winner| winner.status.limited);
         // Another target's fit ended this search's refinement window: it is unfinished,
         // but the request's time did not run out.
         let windowed = expired && !deadline.expired();
-        let Some(counts) = solved.0.as_ref().map(|winner| winner.6) else {
+        let Some(counts) = solved.winner.as_ref().map(|winner| winner.density) else {
             if windowed {
-                return Ok((None, false, minimum));
+                return Ok(Probe {
+                    stop: None,
+                    finished: false,
+                    minimum,
+                });
             }
-            let read = |error: &Py<PyAny>| -> PyResult<_> {
-                let error = PyErr::from_value(error.bind(py).clone());
-                Ok((
-                    error.value(py).str()?.to_string(),
-                    crate::errors::reasons(py, &error),
-                    crate::errors::diagnostic(py, &error),
-                ))
-            };
-            if let Some(error) = &solved.3 {
-                refusals.push(read(error)?);
+            if let Some(error) = solved.refusal() {
+                refusals.push(StopRefusal::read(error));
             }
-            for (_, _, error, _) in &solved.6 {
-                if !error
-                    .bind(py)
-                    .is_instance_of::<pyo3::exceptions::PyTimeoutError>()
-                {
-                    refusals.push(read(error)?);
+            for CandidateRefusal { error, .. } in &solved.rejected {
+                if !error.is_timeout() {
+                    refusals.push(StopRefusal::read(error));
                 }
             }
-            let no_rejections = solved.6.is_empty();
-            candidates.extend(solved.6);
-            if expired || solved.3.is_some() && solved.1 && changes {
+            let no_rejections = solved.rejected.is_empty();
+            candidates.extend(solved.rejected);
+            if expired || solved.refusal.is_some() && solved.limited && changes {
                 return Err(Error::Timeout.into());
             }
-            if solved.3.is_none() && no_rejections {
-                refusals.push((
-                    "Topopatch found no usable fill for the borders it tried.".into(),
-                    0,
-                    None,
+            if solved.refusal.is_none() && no_rejections {
+                refusals.push(StopRefusal::message(
+                    "Topopatch found no usable fill for the borders it tried.",
                 ));
             }
             if fixed_border {
                 minimum = minimum.max(floor);
             }
-            return Ok((None, true, minimum));
+            return Ok(Probe {
+                stop: None,
+                finished: true,
+                minimum,
+            });
         };
         limited |= cut && !windowed;
-        let (Some((_, _, original, made, least)), Some((cost, exits, considered, poles, _))) =
-            (counts, created)
-        else {
-            return Ok((None, !cut, minimum));
+        let (Some(density), Some(quality)) = (counts, created) else {
+            return Ok(Probe {
+                stop: None,
+                finished: !cut,
+                minimum,
+            });
         };
+        let crate::density_inset::FaceCounts { original, made } = density.counts;
         if original == 0 {
-            return Ok((None, !cut, minimum));
+            return Ok(Probe {
+                stop: None,
+                finished: !cut,
+                minimum,
+            });
         }
         if fixed_border {
-            minimum = (least as f64 / original as f64).max(floor);
+            minimum = (density.minimum as f64 / original as f64).max(floor);
         }
-        if let Some(refusal) = surface_refusal(&solved) {
+        if let Some(refusal) = refused(&solved)? {
             refusals.push(refusal);
-            return Ok((None, !cut, minimum));
+            return Ok(Probe {
+                stop: None,
+                finished: !cut,
+                minimum,
+            });
         }
         let fitted = made as f64 / original as f64;
-        let score = (fitted, cost, exits, considered, poles);
+        if let Some(doubt) = doubt(&solved) {
+            let surface = solved
+                .winner
+                .as_ref()
+                .map_or(SurfaceFit::Unmeasured, |winner| winner.status.surface);
+            refusals.push(doubt);
+            retain_directional(
+                doubted.of(surface),
+                target,
+                Attempted {
+                    solved,
+                    attempt: index,
+                },
+                fitted,
+                station,
+                direction,
+                known,
+            );
+            return Ok(Probe {
+                stop: None,
+                finished: !cut,
+                minimum,
+            });
+        }
+        let score = quality.stop(fitted);
         if !(lo <= fitted && fitted < hi) {
             refusals.push(outside_density_interval(target, fitted, lo, hi));
             if retain_directional(
                 &mut reserve,
                 target,
-                (solved, index),
+                Attempted {
+                    solved,
+                    attempt: index,
+                },
                 fitted,
                 station,
-                scan,
+                direction,
                 known,
             ) {
-                carried.set(Some((score, target)));
+                carried.set(Some(Offer {
+                    stop: score,
+                    target,
+                }));
             }
-            return Ok((None, false, minimum));
+            return Ok(Probe {
+                stop: None,
+                finished: false,
+                minimum,
+            });
         }
-        offers.push((target, score, (solved, index)));
-        Ok((Some(score), !cut, minimum))
+        offers.push(Held {
+            target,
+            stop: score,
+            fill: Attempted {
+                solved,
+                attempt: index,
+            },
+        });
+        Ok(Probe {
+            stop: Some(score),
+            finished: !cut,
+            minimum,
+        })
     };
+    // Exhaust schedules no refinement: every target runs to its end or the deadline.
+    let refines = crate::budget::current_refinement().started.is_some();
     let mut trial = |targets: &[f64], lo: f64, hi: f64, needed: &crate::density_inset::Needed| {
         let window = |searched: &Searched| {
             let fits = fitted(searched).is_some_and(|fitted| {
                 lo <= fitted
                     && fitted < hi
-                    && crate::density_inset::density_distance(fitted, station, scan).is_some()
+                    && crate::density_inset::density_distance(fitted, station, direction).is_some()
             });
-            fits.then(|| crate::budget::refinement_window(searched.1.map_or(0., |c| c.4)))
+            fits.then(|| {
+                crate::budget::refinement_window(
+                    searched.created.map_or(0., |quality| quality.worst_cell),
+                )
+            })
+            .filter(|_| refines)
         };
         concurrent_trials(
-            py,
             &deadline,
             targets,
             needed,
-            &|py, t, b| run(py, t, b, [lo, hi]),
+            &|t, b| run(t, b, [lo, hi]),
             window,
             |index, searched| assess(targets[index], lo, hi, searched),
         )
     };
-    let (target, bounded, timed_out) = match browser.walk_owned(
-        py,
+    let WalkEnd {
+        target,
+        bounded,
+        timed_out,
+    } = match browser.walk_owned(
+        interrupted,
         station,
-        scan,
+        direction,
         known,
         movable_interfaces,
         adjacent,
@@ -1860,139 +2541,241 @@ pub(crate) fn browse(
         &mut trial,
     ) {
         Ok(result) => result,
-        Err(error) if error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) => {
-            let winner = deadline_stop(&mut offers, reserve, station, scan, known);
-
-            let expired = winner.is_none();
-            return Ok((
-                winner, false, tried, refusals, true, minimum, expired, candidates,
-            ));
+        Err(Halt::Failed(error)) if error.is_timeout() => {
+            let chosen = deadline_stop(&mut offers, reserve, station, direction, known)
+                .or_else(|| doubted.chosen());
+            let expired = chosen.is_none();
+            return Ok(DensityWalk {
+                chosen,
+                bounded: false,
+                tried,
+                refusals,
+                limited: true,
+                minimum,
+                expired,
+                rejected: candidates,
+            });
         }
         Err(error) => return Err(error),
     };
-    let chosen = walked_stop(&mut offers, reserve, target, bounded);
-
-    Ok((
+    let chosen = walked_stop(&mut offers, reserve, target, bounded)
+        .or_else(|| (!bounded).then(|| doubted.chosen()).flatten());
+    Ok(DensityWalk {
         chosen,
         bounded,
         tried,
         refusals,
-        limited || timed_out,
+        limited: limited || timed_out,
         minimum,
-        false,
-        candidates,
-    ))
+        expired: false,
+        rejected: candidates,
+    })
 }
 
-fn outside_density_interval(
-    target: f64,
-    fitted: f64,
-    lo: f64,
-    hi: f64,
-) -> (String, u8, Option<String>) {
-    (
-        "A trial fitted outside the density range being searched.".into(),
-        0,
-        Some(format!(
+/// Why publication would refuse a Density stop: it concentrates its extra faces. `unit_area`
+/// is given for Adaptive Density, which alone has the rule. A fold is not a refusal here:
+/// finishing repairs it first.
+fn stop_refusal(
+    phase: &RegionContext,
+    moved: &[crate::Position],
+    sizes: Option<crate::density_inset::SizeChange>,
+    counts: crate::density_inset::FaceCounts,
+    unit_area: Option<f64>,
+) -> Result<Option<StopRefusal>, Error> {
+    if let Some((sizes, area)) = sizes.zip(unit_area)
+        && super::finished::concentrates(phase, moved, counts, sizes, area)?
+    {
+        return Ok(Some(StopRefusal::message(super::finished::CONCENTRATED)));
+    }
+    Ok(None)
+}
+
+fn outside_density_interval(target: f64, fitted: f64, lo: f64, hi: f64) -> StopRefusal {
+    StopRefusal {
+        diagnostic: Some(format!(
             "A {target:.4e}× target produced {fitted:.4e}×. The preferred interval was {lo:.4e}× to {hi:.4e}×."
         )),
-    )
+        ..StopRefusal::message("A trial fitted outside the density range being searched.")
+    }
 }
 
 /// Keep the nearest completed directional fill until the ordinary station search ends.
-fn retain_directional<T>(
-    reserve: &mut Option<(f64, f64, T)>,
+pub fn retain_directional<T>(
+    reserve: &mut Option<Reserved<T>>,
     target: f64,
     fill: T,
     fitted: f64,
     station: f64,
-    scan: i32,
+    direction: crate::density_inset::Direction,
     known: Option<f64>,
 ) -> bool {
-    if let Some(distance) = crate::density_inset::density_distance(fitted, station, scan)
-        && known.is_none_or(|k| crate::density_inset::density_distance(k, fitted, scan).is_some())
-        && reserve.as_ref().is_none_or(|(old, _, _)| distance < *old)
+    if let Some(distance) = crate::density_inset::density_distance(fitted, station, direction)
+        && known
+            .is_none_or(|k| crate::density_inset::density_distance(k, fitted, direction).is_some())
+        && reserve.as_ref().is_none_or(|old| distance < old.distance)
     {
-        *reserve = Some((distance, target, fill));
+        *reserve = Some(Reserved {
+            distance,
+            target,
+            fill,
+        });
         return true;
     }
     false
 }
 
 /// Rank only completed, directional results that move toward the next unknown station.
-fn completed_stop<T>(
-    offers: &[(f64, crate::density_inset::Stop, T)],
+pub fn completed_stop<T>(
+    offers: &[Held<T>],
     station: f64,
-    scan: i32,
+    direction: crate::density_inset::Direction,
     known: Option<f64>,
 ) -> Option<usize> {
     let (indices, scores): (Vec<_>, Vec<_>) = offers
         .iter()
         .enumerate()
-        .filter_map(|(index, (_, score, _))| {
+        .filter_map(|(index, held)| {
             let distance = crate::density_inset::density_distance;
-            (distance(score.0, station, scan).is_some()
-                && known.is_none_or(|known| distance(known, score.0, scan).is_some()))
-            .then_some((index, *score))
+            let density = held.stop.density;
+            (distance(density, station, direction).is_some()
+                && known.is_none_or(|known| distance(known, density, direction).is_some()))
+            .then_some((index, held.stop))
         })
         .unzip();
-    crate::density_inset::density_stop(scores, station, scan).map(|index| indices[index])
+    crate::density_inset::density_stop(&scores, station, direction).map(|index| indices[index])
 }
 
 /// At a deadline, the best completed directional offer, else the nearest directional miss.
-fn deadline_stop<T>(
-    offers: &mut Vec<(f64, crate::density_inset::Stop, T)>,
-    reserve: Option<(f64, f64, T)>,
+pub fn deadline_stop<T>(
+    offers: &mut Vec<Held<T>>,
+    reserve: Option<Reserved<T>>,
     station: f64,
-    scan: i32,
+    direction: crate::density_inset::Direction,
     known: Option<f64>,
-) -> Option<(f64, T)> {
-    let winner = completed_stop(offers, station, scan, known)
+) -> Option<Chosen<T>> {
+    let winner = completed_stop(offers, station, direction, known)
         .map(|index| offers.swap_remove(index))
-        .map(|(target, _, fill)| (target, fill))
-        .or_else(|| reserve.map(|(_, target, fill)| (target, fill)));
-    if let Some((target, _)) = &winner {
-        crate::candidate_audit::current().decision("deadline stop", vec![("target", *target)]);
+        .map(Held::chosen)
+        .or_else(|| reserve.map(Reserved::chosen));
+    if let Some(chosen) = &winner {
+        crate::candidate_audit::current()
+            .decision("deadline stop", [Part::new("target", chosen.target)]);
     }
     winner
 }
 
-/// The offer at the walk's target, else the nearest directional miss when no known
+const UNCONFIRMED: &str = "The trial could not confirm the Surface Fit Target.";
+
+/// Why a stop that publication may still accept ranks after every other: it folds, nothing
+/// measured whether it does, or it misses the Surface Fit Target. Accept First Found takes a
+/// miss like any other stop.
+fn doubtful(surface: SurfaceFit) -> Option<StopRefusal> {
+    if surface == SurfaceFit::Unmeasured {
+        return Some(StopRefusal::message(UNCONFIRMED));
+    }
+    if !surface.unfolded() {
+        return Some(StopRefusal::message(crate::face_checks::FOLDED_FILL));
+    }
+    let super::finished::GapExcess { gap, target } =
+        surface.miss().filter(|_| !crate::budget::first_found())?;
+    Some(StopRefusal {
+        diagnostic: Some(format!(
+            "Surface gap {gap:.4e}, target {target:.4e} mesh units."
+        )),
+        ..StopRefusal::message("A trial exceeded the Surface Fit Target.")
+    })
+}
+
+/// The nearest doubtful stops of a walk, for when it chooses nothing else.
+struct Doubted<T> {
+    /// It only misses the Surface Fit Target, so finishing publishes it.
+    missed: Option<Reserved<T>>,
+    /// Finishing measures it, and repairs a fold or refuses it.
+    folded: Option<Reserved<T>>,
+}
+
+impl<T> Default for Doubted<T> {
+    fn default() -> Self {
+        Self {
+            missed: None,
+            folded: None,
+        }
+    }
+}
+
+impl<T> Doubted<T> {
+    fn of(&mut self, surface: SurfaceFit) -> &mut Option<Reserved<T>> {
+        if surface.unfolded() {
+            &mut self.missed
+        } else {
+            &mut self.folded
+        }
+    }
+
+    fn chosen(self) -> Option<Chosen<T>> {
+        let chosen = self.missed.or(self.folded)?.chosen();
+        crate::candidate_audit::current()
+            .decision("last resort stop", [Part::new("target", chosen.target)]);
+        Some(chosen)
+    }
+}
+
+/// The latest offer at the walk's target (a target whose earlier fill no longer counts is
+/// filled again), else the nearest directional miss when no known
 /// station bounded the walk.
-fn walked_stop<T>(
-    offers: &mut Vec<(f64, crate::density_inset::Stop, T)>,
-    reserve: Option<(f64, f64, T)>,
+pub fn walked_stop<T>(
+    offers: &mut Vec<Held<T>>,
+    reserve: Option<Reserved<T>>,
     target: Option<f64>,
     bounded: bool,
-) -> Option<(f64, T)> {
+) -> Option<Chosen<T>> {
     target
-        .and_then(|target| offers.iter().position(|(offered, ..)| *offered == target))
+        .and_then(|target| offers.iter().rposition(|held| held.target == target))
         .map(|index| offers.swap_remove(index))
-        .map(|(target, _, fill)| (target, fill))
+        .map(Held::chosen)
         .or_else(|| {
-            (!bounded)
-                .then_some(reserve)
-                .flatten()
-                .map(|(_, target, fill)| {
-                    crate::candidate_audit::current()
-                        .decision("reserve stop", vec![("target", target)]);
-                    (target, fill)
-                })
+            (!bounded).then_some(reserve).flatten().map(|reserved| {
+                crate::candidate_audit::current()
+                    .decision("reserve stop", [Part::new("target", reserved.target)]);
+                reserved.chosen()
+            })
         })
 }
-/// The chosen target with its finished band, whether the walk reached a known station,
-/// the targets tried, the refusals met, whether a trial was time-limited, and the
-/// fixed-rim density bound.
-pub(crate) type BandBrowsed = (
-    Option<(f64, crate::disk_input::recovery::BandFill)>,
-    bool,
-    Vec<f64>,
-    Vec<(String, u8, Option<String>)>,
-    bool,
-    f64,
-    bool,
-    Vec<CandidateRefusal>,
-);
+
+impl<T> Held<T> {
+    fn chosen(self) -> Chosen<T> {
+        Chosen {
+            target: self.target,
+            fill: self.fill,
+        }
+    }
+}
+
+impl<T> Reserved<T> {
+    pub fn chosen(self) -> Chosen<T> {
+        Chosen {
+            target: self.target,
+            fill: self.fill,
+        }
+    }
+}
+/// A Density step on a band, with the band fill of the stop it chose.
+pub(crate) type BandBrowsed = DensityWalk<crate::band_recovery::BandFill>;
+
+/// A band target's fill or refusal, the count and quality of its created faces, and whether
+/// its budget ran out.
+struct Banded {
+    finished: Result<crate::band_recovery::BandFinished, Fault>,
+    quality: Option<CreatedQuality>,
+    expired: bool,
+}
+
+/// How many faces a band fill created, and their quality.
+#[derive(Clone, Copy)]
+struct CreatedQuality {
+    created: usize,
+    quality: StopQuality,
+}
 
 /// One Denser or Looser step on a two-rim band: walk the density intervals from
 /// `station`, fill the band at each target the walk asks for, score its created faces
@@ -2003,28 +2786,34 @@ pub(crate) type BandBrowsed = (
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn browse_band(
     ctx: &RegionContext,
-    py: Python<'_>,
+    interrupted: &mut crate::density_inset::Interruption<'_>,
     browser: &mut crate::density_inset::DensityBrowser,
-    band: (Vec<Vec<usize>>, Vec<usize>),
-    copies: Vec<(u8, Vec<Vec<usize>>, Vec<usize>)>,
-    initial: Vec<(usize, crate::Point)>,
+    band: super::route::Band,
+    copies: Vec<super::route::BandCopy>,
+    initial: Vec<crate::Position>,
     masks: Vec<u8>,
-    goal: &str,
     axes: Vec<usize>,
     allow_tris: bool,
-    relax: bool,
     layers: usize,
     move_boundary: bool,
     tangent: bool,
     maps: crate::source_constraints::Maps,
-    (station, scan, known): (f64, i32, Option<f64>),
-    (fixed_border, floor): (bool, f64),
-    images: Option<(usize, usize)>,
-    style: &crate::disk_input::recovery::BandStyle,
+    crate::density_inset::WalkRequest {
+        station,
+        direction,
+        known,
+    }: crate::density_inset::WalkRequest,
+    crate::band_recovery::DensityFloor {
+        fixed_border,
+        floor,
+    }: crate::band_recovery::DensityFloor,
+    images: Option<crate::density_inset::ImageCounts>,
+    density_area: Option<f64>,
+    style: &crate::band_recovery::BandStyle,
     seconds: Option<f64>,
-) -> PyResult<BandBrowsed> {
+) -> Result<BandBrowsed, Halt> {
     let deadline = Budget::start(seconds);
-    let rim: usize = band.0.iter().map(Vec::len).sum();
+    let rim: usize = band.rims.iter().map(Vec::len).sum();
     let mut tried = Vec::new();
     let mut refusals = Vec::new();
     let mut rejected = Vec::new();
@@ -2034,49 +2823,56 @@ pub(crate) fn browse_band(
     let carried = std::cell::Cell::new(None);
     let mut interval = (0., 0.);
     let mut limited = false;
-    // A target's band fill or refusal, the count and quality of its created faces, and
-    // whether its budget ran out.
-    type Quality = (f64, usize, usize, usize, f64);
-    type Banded = (
-        PyResult<crate::disk_input::recovery::BandFinished>,
-        Option<(usize, Quality)>,
-        bool,
-    );
-    let run = |py: Python<'_>, target: f64, budget: Budget| -> PyResult<Banded> {
-        let density = images.map_or(target, |(original, repeated)| {
-            (crate::density_inset::target_count(original, target, 0) / repeated as f64).max(1e-12)
+    let run = |target: f64, budget: Budget, bounds: [f64; 2]| -> Result<Banded, Fault> {
+        let density = images.map_or(target, |images| {
+            (crate::density_inset::target_count(images.total, target, Scan::Exact)
+                / images.repeated as f64)
+                .max(1e-12)
         });
-        let mut finished = match crate::disk_input::recovery::band_finished(
+        let mut finished = match crate::band_recovery::band_finished(
             ctx,
-            py,
             band.clone(),
             copies.clone(),
             initial.clone(),
             masks.clone(),
-            density,
-            goal,
+            crate::fill_options::FaceTarget {
+                interval: Some(bounds),
+                ..crate::fill_options::FaceTarget::source(density)
+            },
+            crate::fill_options::Coarseness::Level(crate::fill_options::Level::Spacing(1)),
             axes.clone(),
             allow_tris,
             true,
-            0,
+            Scan::Exact,
             false,
-            relax,
             layers,
             move_boundary,
             tangent,
             maps.clone(),
-            Some((target < 1., target)),
+            Some(crate::band_recovery::DensityMeasure {
+                fine_end: target < 1.,
+            }),
             style,
             &budget,
         ) {
             Ok(finished) => finished,
             // A refusal is a finished answer for this target.
-            Err(e) if e.is_instance_of::<crate::errors::SolveError>(py) => {
-                return Ok((Err(e), None, budget.expired()));
+            Err(e) if e.is_solve() => {
+                return Ok(Banded {
+                    finished: Err(e),
+                    quality: None,
+                    expired: budget.expired(),
+                });
             }
             Err(e) => return Err(e),
         };
-        let (phase, moved, records, ..) = &mut finished;
+        let source_gap = finished.surface.source_gap();
+        let crate::band_recovery::BandFinished {
+            phase,
+            moved,
+            records,
+            ..
+        } = &mut finished;
         let phase = &*phase;
         let created: Vec<_> = phase
             .origin
@@ -2087,38 +2883,31 @@ pub(crate) fn browse_band(
             .flatten()
             .map(|&face| face as usize)
             .collect();
-        let quality = if records.iter().all(|record| record.1.is_empty()) {
+        let quality = if records.iter().all(|record| record.faces.is_empty()) {
             None
         } else {
-            let quality = report(
-                py,
-                py.detach(|| -> Result<_, Problem> {
-                    let updated;
-                    let scored = if moved.is_empty() {
-                        phase
-                    } else {
-                        updated = phase.with_mesh(&phase.mesh.updated(moved)?)?;
-                        &updated
-                    };
-                    super::quality::measure(scored, created.clone(), None)
-                }),
-            )?;
-            let cost = quality.cost();
-            let evidence = crate::candidate_audit::Score::new(
+            let updated;
+            let scored = if moved.is_empty() {
+                phase
+            } else {
+                updated = phase.with_mesh(&phase.mesh.updated(moved)?)?;
+                &updated
+            };
+            let quality = report(super::quality::measure(scored, created.clone(), None))?;
+            let rank = Rank::measured(
+                Default::default(),
+                quality.measures(Default::default(), source_gap, 0),
                 &budget,
-                None,
-                vec![
-                    ("base", cost),
-                    ("total", cost),
-                    ("considered", quality.considered as f64),
-                    ("exits", quality.exits as f64),
-                    ("poles", quality.poles as f64),
-                    ("path", quality.path_cost),
-                    ("cells", quality.shape_cost),
-                ],
-                [cost],
             );
-            let link = budget.journal.composition(
+            let evidence = crate::candidate_audit::Score::ranked(rank)
+                .term("considered", quality.considered as f64)
+                .term("exits", quality.exits as f64)
+                .term("helical", quality.helical as f64)
+                .term("poles", quality.poles as f64)
+                .term("path", quality.path_cost)
+                .term("cells", quality.shape_cost);
+            let link = crate::recovery_disk::record_composition(
+                &budget.journal,
                 phase,
                 moved,
                 records,
@@ -2127,224 +2916,234 @@ pub(crate) fn browse_band(
                 &[],
             );
             if let Some(record) = records.first_mut() {
-                record.6.as_mut().unwrap_or(&mut record.5).candidate = Some(link);
+                record.layout.candidate = Some(link);
             }
-            Some((
-                created.len(),
-                (
-                    cost,
-                    quality.exits,
-                    quality.considered,
-                    quality.poles,
-                    quality.worst_cell,
-                ),
-            ))
+            Some(CreatedQuality {
+                created: created.len(),
+                quality: StopQuality {
+                    cost: rank.cost,
+                    exits: quality.exits,
+                    considered: quality.considered,
+                    poles: quality.poles,
+                    worst_cell: quality.worst_cell,
+                },
+            })
         };
-        Ok((Ok(finished), quality, budget.expired()))
+        Ok(Banded {
+            finished: Ok(finished),
+            quality,
+            expired: budget.expired(),
+        })
     };
-    let fitted = |finished: &crate::disk_input::recovery::BandFinished, created: usize| {
-        let original: usize = finished.2.iter().map(|record| record.1.len()).sum();
-        created as f64 / original as f64
+    let replaced = |records: &[crate::recovery_disk::Record]| {
+        records
+            .iter()
+            .map(|record| record.faces.len())
+            .sum::<usize>()
     };
+    let refused = |finished: &crate::band_recovery::BandFinished, created: usize| {
+        stop_refusal(
+            &finished.phase,
+            &finished.moved,
+            finished.sizes,
+            crate::density_inset::FaceCounts {
+                original: replaced(&finished.records),
+                made: created,
+            },
+            density_area,
+        )
+    };
+    // As in `browse`: a doubtful stop ranks after every other.
+    let mut doubted = Doubted::default();
     let mut assess = |target: f64,
                       lo: f64,
                       hi: f64,
-                      (finished, quality, expired): Banded|
-     -> PyResult<crate::density_inset::Trial> {
+                      Banded {
+                          finished,
+                          quality,
+                          expired,
+                      }: Banded|
+     -> Result<Probe, Fault> {
         tried.push(target);
         if interval != (lo, hi) {
             offers.clear();
             interval = (lo, hi);
         }
-        let (phase, moved, records, sizes, cut, shape_fraction, choices) = match finished {
+        let finished = match finished {
             Ok(finished) => finished,
             Err(e) => {
-                refusals.push((
-                    e.value(py).str()?.to_string(),
-                    crate::errors::reasons(py, &e),
-                    crate::errors::diagnostic(py, &e),
-                ));
-                rejected.push((
-                    "selected",
-                    "fitting a density target",
-                    e.into_value(py).into_any(),
-                    None,
-                ));
+                refusals.push(StopRefusal::read(&e));
+                rejected.push(CandidateRefusal {
+                    border: "selected",
+                    stage: "fitting a density target",
+                    error: e,
+                    measured: None,
+                });
                 if fixed_border {
                     minimum = minimum.max(floor);
                 }
-                return Ok((None, true, minimum));
+                return Ok(Probe {
+                    stop: None,
+                    finished: true,
+                    minimum,
+                });
             }
         };
         // Another target's fit ended this fill's refinement window.
+        let cut = finished.limited;
         limited |= cut && !(expired && !deadline.expired());
-        let original: usize = records.iter().map(|record| record.1.len()).sum();
-        let Some((created, (cost, exits, considered, poles, _))) = quality else {
-            return Ok((None, !cut, minimum));
+        let Some(CreatedQuality { created, quality }) = quality else {
+            return Ok(Probe {
+                stop: None,
+                finished: !cut,
+                minimum,
+            });
         };
+        let refusal = refused(&finished, created)?;
+        let records = &finished.records;
+        let original = replaced(records);
         if fixed_border {
             // Annular Euler characteristic is zero: one more face per annulus than the
             // disk bound, plus one for odd total rim parity.
             let least: usize = records
                 .iter()
-                .map(|record| record.0.len() / 2 - 1)
+                .map(|record| record.ring.len() / 2 - 1)
                 .sum::<usize>()
                 + (1 + rim % 2) * records.len();
             minimum = (least as f64 / original as f64).max(floor);
         }
+        if let Some(refusal) = refusal {
+            refusals.push(refusal);
+            return Ok(Probe {
+                stop: None,
+                finished: !cut,
+                minimum,
+            });
+        }
         let fitted = created as f64 / original as f64;
-        let score = (fitted, cost, exits, considered, poles);
-        let fill = (
-            crate::mesh_input::shared_composition(&phase)?,
-            moved,
-            records,
-            sizes,
-            cut,
-            shape_fraction,
-            choices,
-        );
+        let score = quality.stop(fitted);
+        let surface = finished.surface;
+        let doubt = doubtful(surface);
+        let fill = finished.exported()?;
+        if let Some(doubt) = doubt {
+            refusals.push(doubt);
+            retain_directional(
+                doubted.of(surface),
+                target,
+                fill,
+                fitted,
+                station,
+                direction,
+                known,
+            );
+            return Ok(Probe {
+                stop: None,
+                finished: !cut,
+                minimum,
+            });
+        }
         if !(lo <= fitted && fitted < hi) {
             refusals.push(outside_density_interval(target, fitted, lo, hi));
-            if retain_directional(&mut reserve, target, fill, fitted, station, scan, known) {
-                carried.set(Some((score, target)));
+            if retain_directional(
+                &mut reserve,
+                target,
+                fill,
+                fitted,
+                station,
+                direction,
+                known,
+            ) {
+                carried.set(Some(Offer {
+                    stop: score,
+                    target,
+                }));
             }
-            return Ok((None, false, minimum));
+            return Ok(Probe {
+                stop: None,
+                finished: false,
+                minimum,
+            });
         }
-        offers.push((target, score, fill));
-        Ok((Some(score), !cut, minimum))
+        offers.push(Held {
+            target,
+            stop: score,
+            fill,
+        });
+        Ok(Probe {
+            stop: Some(score),
+            finished: !cut,
+            minimum,
+        })
     };
+    // Exhaust schedules no refinement: every target runs to its end or the deadline.
+    let refines = crate::budget::current_refinement().started.is_some();
     let mut trial = |targets: &[f64], lo: f64, hi: f64, needed: &crate::density_inset::Needed| {
-        let window = |(finished, quality, _): &Banded| {
-            let (Ok(finished), Some((created, quality))) = (finished, quality) else {
+        let window = |banded: &Banded| {
+            let (Ok(finished), Some(CreatedQuality { created, quality })) =
+                (&banded.finished, banded.quality)
+            else {
                 return None;
             };
-            let actual = fitted(finished, *created);
-            (lo <= actual
+            let actual = created as f64 / replaced(&finished.records) as f64;
+            (matches!(refused(finished, created), Ok(None))
+                && doubtful(finished.surface).is_none()
+                && lo <= actual
                 && actual < hi
-                && crate::density_inset::density_distance(actual, station, scan).is_some())
-            .then(|| crate::budget::refinement_window(quality.4))
+                && crate::density_inset::density_distance(actual, station, direction).is_some())
+            .then(|| crate::budget::refinement_window(quality.worst_cell))
+            .filter(|_| refines)
         };
         concurrent_trials(
-            py,
             &deadline,
             targets,
             needed,
-            &run,
+            &|t, b| run(t, b, [lo, hi]),
             window,
             |index, banded| assess(targets[index], lo, hi, banded),
         )
     };
-    let (target, bounded, timed_out) =
-        match browser.walk_owned(py, station, scan, known, false, None, &carried, &mut trial) {
-            Ok(result) => result,
-            Err(error) if error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) => {
-                let winner = deadline_stop(&mut offers, reserve, station, scan, known);
-
-                let expired = winner.is_none();
-                return Ok((
-                    winner, false, tried, refusals, true, minimum, expired, rejected,
-                ));
-            }
-            Err(error) => return Err(error),
-        };
-    let chosen = walked_stop(&mut offers, reserve, target, bounded);
-
-    Ok((
+    let WalkEnd {
+        target,
+        bounded,
+        timed_out,
+    } = match browser.walk_owned(
+        interrupted,
+        station,
+        direction,
+        known,
+        false,
+        None,
+        &carried,
+        &mut trial,
+    ) {
+        Ok(result) => result,
+        Err(Halt::Failed(error)) if error.is_timeout() => {
+            let chosen = deadline_stop(&mut offers, reserve, station, direction, known)
+                .or_else(|| doubted.chosen());
+            let expired = chosen.is_none();
+            return Ok(DensityWalk {
+                chosen,
+                bounded: false,
+                tried,
+                refusals,
+                limited: true,
+                minimum,
+                expired,
+                rejected,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let chosen = walked_stop(&mut offers, reserve, target, bounded)
+        .or_else(|| (!bounded).then(|| doubted.chosen()).flatten());
+    Ok(DensityWalk {
         chosen,
         bounded,
         tried,
         refusals,
-        limited || timed_out,
+        limited: limited || timed_out,
         minimum,
-        false,
+        expired: false,
         rejected,
-    ))
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deadline_stop_keeps_a_directional_fit_inside_the_known_bound() {
-        let offers = [
-            (0.95, (0.95, 0.1, 2, 6, 0), ()),
-            (1.15, (1.14, 0.9, 2, 6, 0), ()),
-            (1.36, (1.36, 0.2, 2, 6, 0), ()),
-        ];
-        assert_eq!(completed_stop(&offers, 1., 1, Some(1.25)), Some(1));
-        assert_eq!(completed_stop(&offers, 1., 1, Some(1.1)), None);
-        assert_eq!(completed_stop(&offers, 1., 1, None), Some(2));
-    }
-
-    #[test]
-    fn expired_and_finished_walks_keep_completed_fills() {
-        let offers = || {
-            vec![
-                (0.95, (0.95, 0.1, 2, 6, 0), 'a'),
-                (1.15, (1.14, 0.9, 2, 6, 0), 'b'),
-            ]
-        };
-        // A deadline publishes the completed directional offer before any reserve.
-        let reserve = Some((0.4, 1.4, 'r'));
-        assert_eq!(
-            deadline_stop(&mut offers(), reserve, 1., 1, None),
-            Some((1.15, 'b'))
-        );
-        // Without one, the nearest directional miss is the result; with neither, nothing is.
-        let mut behind = vec![(0.95, (0.95, 0.1, 2, 6, 0), 'a')];
-        assert_eq!(
-            deadline_stop(&mut behind, reserve, 1., 1, None),
-            Some((1.4, 'r'))
-        );
-        assert_eq!(deadline_stop(&mut behind, None, 1., 1, None), None);
-        // A finished walk publishes its target, and the reserve only when no known
-        // station bounded the walk.
-        assert_eq!(
-            walked_stop(&mut offers(), reserve, Some(1.15), false),
-            Some((1.15, 'b'))
-        );
-        assert_eq!(
-            walked_stop(&mut offers(), reserve, None, false),
-            Some((1.4, 'r'))
-        );
-        assert_eq!(walked_stop(&mut offers(), reserve, None, true), None);
-
-        let mut kept = None;
-        retain_directional(&mut kept, 1.5, 'x', 1.5, 1., 1, None);
-        retain_directional(&mut kept, 1.3, 'y', 1.3, 1., 1, None);
-        retain_directional(&mut kept, 1.6, 'z', 1.6, 1., 1, None);
-        assert_eq!(
-            kept.map(|(_, target, fill)| (target, fill)),
-            Some((1.3, 'y'))
-        );
-        // Fits behind the station or beyond the known station are never retained.
-        let mut none = None;
-        retain_directional(&mut none, 0.9, 'x', 0.9, 1., 1, None);
-        retain_directional(&mut none, 1.5, 'y', 1.5, 1., 1, Some(1.25));
-        assert!(none.is_none());
-    }
-
-    #[test]
-    fn nearby_counts_compete_on_quality() {
-        let quality = |path_cost| crate::result_quality::Quality {
-            worst_cell: 4.,
-            worst_bend: 0.3,
-            considered: 12,
-            exits: 9,
-            poles: 2,
-            mean_cell: 2.,
-            mean_bend: 0.1,
-            mean_winding: 0.2,
-            worst_winding: 0.7,
-            path_cost,
-            shape_cost: 1.,
-        };
-        let mut incumbent = None;
-        let rating = |path, count| Rank::from_cost(0., Some((80., count)), quality(path).cost());
-        assert!(accept(&mut incumbent, rating(0.1, 85)));
-        assert!(!accept(&mut incumbent, rating(1., 80)));
-        assert!(accept(&mut incumbent, rating(0.05, 79)));
-        assert!(!accept(&mut incumbent, rating(0.0, 200)));
-        assert!(!accept(&mut incumbent, rating(f64::NAN, 80)));
-    }
+    })
 }

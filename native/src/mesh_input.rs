@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: CC0-1.0
-//! Owned bulk input and lazy graph incidence; no Blender objects survive upload.
+//! Python views of the owned mesh: buffers without copies, the mesh class and the
+//! composed phase.
 use crate::errors::Error;
+use crate::py_errors::PyResult;
+use crate::row_case::Mirrored;
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyBufferError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use std::ffi::c_int;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+pub use topopatch_mesh::mesh_input::*;
 
-pub(crate) fn read<T: Element>(
+pub fn read<T: Element>(
     py: Python<'_>,
     buffer: PyBuffer<T>,
     width: usize,
-) -> PyResult<Vec<T>> {
+) -> pyo3::PyResult<Vec<T>> {
     let shape = buffer.shape();
     if !buffer.is_c_contiguous()
         || (width == 1 && shape.len() != 1)
@@ -23,28 +27,6 @@ pub(crate) fn read<T: Element>(
     buffer.to_vec(py)
 }
 
-#[pyclass(frozen)]
-pub struct MeshInput {
-    pub(crate) positions: Arc<Vec<f32>>,
-    pub(crate) topology: Arc<Topology>,
-}
-
-pub(crate) struct Topology {
-    vertices: usize,
-    pub(crate) edges: Vec<i32>,
-    pub(crate) offsets: Vec<i32>,
-    pub(crate) corners: Vec<i32>,
-    pub(crate) corner_edges: Vec<i32>,
-    vertex_edges: OnceLock<Incidence>,
-    vertex_faces: OnceLock<Incidence>,
-    edge_faces: OnceLock<Incidence>,
-}
-
-pub(crate) struct Incidence {
-    offsets: Arc<Vec<i32>>,
-    edges: Arc<Vec<i32>>,
-}
-
 /// An immutable allocation shared by Rust topology and Python array views.
 #[pyclass(frozen)]
 pub(crate) struct IndexBuffer {
@@ -52,7 +34,11 @@ pub(crate) struct IndexBuffer {
 }
 enum IndexValues {
     Owned(Arc<Vec<i32>>),
-    Correspondence(crate::source_constraints::Maps, usize),
+    /// The row map of the `column`th symmetry axis in `maps`.
+    Correspondence {
+        maps: crate::source_constraints::Maps,
+        column: usize,
+    },
 }
 
 impl IndexBuffer {
@@ -66,90 +52,117 @@ impl IndexBuffer {
     }
     pub(crate) fn correspondence(values: crate::source_constraints::Maps, column: usize) -> Self {
         Self {
-            values: IndexValues::Correspondence(values, column),
+            values: IndexValues::Correspondence {
+                maps: values,
+                column,
+            },
         }
     }
     fn slice(&self) -> &[i32] {
         match &self.values {
             IndexValues::Owned(values) => values,
-            IndexValues::Correspondence(values, column) => &values[*column].1,
+            IndexValues::Correspondence { maps, column } => maps[*column].map.buffer(),
         }
     }
 }
 
-pub(crate) type Composition = (
-    MeshInput,
-    Vec<MeshBuffer>,
-    Vec<MeshBuffer>,
-    Vec<IndexBuffer>,
-    Vec<Vec<i32>>,
-    Vec<Vec<i32>>,
-    crate::region_context::RegionContext,
-);
+/// A composed phase for Python: its mesh as named buffers, its visibility and selection
+/// columns by attribute name, the row maps to its source and the rows each edit created.
+#[pyclass(name = "Composition", frozen, module = "_analysis")]
+pub struct PyComposition(pub Composition);
 
-pub(crate) fn composed_context(
-    result: crate::splice::Composed,
-) -> Result<crate::region_context::RegionContext, Error> {
-    let mut flags: Vec<_> = result.flags.into_iter().map(Some).collect();
-    let mut context = crate::region_context::RegionContext::new(
-        &result.mesh,
-        [0, 2, 4, 1, 3, 5]
-            .into_iter()
-            .map(|i| flags[i].take().unwrap())
-            .collect(),
-        &crate::budget::Budget::start(None),
-    )?;
-    let maps: Vec<_> = result.maps.into_iter().map(Arc::new).collect();
-    context.origin = Some(crate::region_context::Origin {
-        source: result.source,
-        faces: maps[2].clone(),
-        originals: maps[0].clone(),
-        vertices: maps[1].clone(),
-        created: Arc::new(result.faces),
-        created_vertices: Arc::new(result.vertices),
-        rings: Arc::new(result.rings),
-    });
-    Ok(context)
+impl From<Composition> for PyComposition {
+    fn from(composition: Composition) -> Self {
+        Self(composition)
+    }
 }
-pub(crate) fn shared_composition(
-    context: &crate::region_context::RegionContext,
-) -> PyResult<Composition> {
-    let origin = context
-        .origin
-        .as_ref()
-        .ok_or(Error::Invalid("Composed phase lost its source maps"))?;
-    let mesh = MeshInput {
-        positions: context.mesh.positions.clone(),
-        topology: context.mesh.topology.clone(),
-    };
-    let buffers = mesh.shared_buffers();
-    let flags = context
-        .flags
-        .mesh_columns()
-        .into_iter()
-        .map(|values| MeshBuffer::flags(values.clone()))
-        .collect();
-    let maps = [
-        origin.originals.clone(),
-        origin.vertices.clone(),
-        origin.faces.clone(),
-    ]
-    .into_iter()
-    .map(IndexBuffer::shared)
-    .collect();
-    Ok((
-        mesh,
-        buffers,
-        flags,
-        maps,
-        origin.created_vertices.as_ref().clone(),
-        origin.created.as_ref().clone(),
-        context.shared(),
-    ))
+
+impl std::ops::Deref for PyComposition {
+    type Target = Composition;
+    fn deref(&self) -> &Composition {
+        &self.0
+    }
+}
+
+#[pymethods]
+impl PyComposition {
+    #[getter]
+    fn context(&self) -> crate::region_context::PyRegionContext {
+        self.context.shared().into()
+    }
+    #[getter]
+    fn mesh(&self) -> PyMeshInput {
+        PyMeshInput(self.context.mesh.clone())
+    }
+    #[getter]
+    fn positions(&self) -> MeshBuffer {
+        MeshBuffer::positions(self.context.mesh.positions.clone())
+    }
+    #[getter]
+    fn edges(&self) -> MeshBuffer {
+        column(&self.context.mesh, TopologyColumn::Edges)
+    }
+    #[getter]
+    fn face_offsets(&self) -> MeshBuffer {
+        column(&self.context.mesh, TopologyColumn::Offsets)
+    }
+    #[getter]
+    fn corner_vertices(&self) -> MeshBuffer {
+        column(&self.context.mesh, TopologyColumn::Corners)
+    }
+    #[getter]
+    fn corner_edges(&self) -> MeshBuffer {
+        column(&self.context.mesh, TopologyColumn::CornerEdges)
+    }
+    #[getter]
+    fn flags(&self) -> std::collections::HashMap<&'static str, MeshBuffer> {
+        crate::region_context::flag_views(&self.context.flags)
+    }
+    /// Each composed vertex's source vertex, as `batch_arrays.SourceRows` reads it.
+    #[getter]
+    fn originals(&self) -> PyResult<IndexBuffer> {
+        Ok(IndexBuffer::shared(
+            self.origin()?.originals.buffer().clone(),
+        ))
+    }
+    /// Each source vertex's composed vertex, as `batch_arrays.KeptRows` reads it.
+    #[getter]
+    fn vertex_rows(&self) -> PyResult<IndexBuffer> {
+        Ok(IndexBuffer::shared(
+            self.origin()?.vertices.buffer().clone(),
+        ))
+    }
+    /// Each source face's composed face, as `batch_arrays.KeptRows` reads it.
+    #[getter]
+    fn face_rows(&self) -> PyResult<IndexBuffer> {
+        Ok(IndexBuffer::shared(self.origin()?.faces.buffer().clone()))
+    }
+    /// The vertices each edit created.
+    #[getter]
+    fn created_vertices(&self) -> PyResult<Vec<Vec<i32>>> {
+        Ok(self.origin()?.created_vertices.as_ref().clone())
+    }
+    /// The faces each edit created.
+    #[getter]
+    fn created_faces(&self) -> PyResult<Vec<Vec<i32>>> {
+        Ok(self.origin()?.created.as_ref().clone())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TopologyColumn {
+    Edges,
+    Offsets,
+    Corners,
+    CornerEdges,
 }
 enum MeshStorage {
     Positions(Arc<Vec<f32>>),
-    Topology(Arc<Topology>, usize),
+    /// One index column of shared topology.
+    Topology {
+        topology: Arc<Topology>,
+        column: TopologyColumn,
+    },
     Flags(Arc<Vec<u8>>),
 }
 
@@ -177,19 +190,19 @@ impl MeshBuffer {
         slf: Bound<'_, Self>,
         view: *mut ffi::Py_buffer,
         flags: c_int,
-    ) -> PyResult<()> {
+    ) -> pyo3::PyResult<()> {
         if view.is_null() {
             return Err(PyBufferError::new_err("Buffer view is null"));
         }
         let (pointer, count, width) = match &slf.get().owner {
             MeshStorage::Positions(values) => (values.as_ptr().cast::<u8>(), values.len(), 4),
             MeshStorage::Flags(values) => (values.as_ptr(), values.len(), 1),
-            MeshStorage::Topology(owner, table) => {
-                let values = match table {
-                    0 => &owner.edges,
-                    1 => &owner.offsets,
-                    2 => &owner.corners,
-                    _ => &owner.corner_edges,
+            MeshStorage::Topology { topology, column } => {
+                let values = match column {
+                    TopologyColumn::Edges => &topology.edges,
+                    TopologyColumn::Offsets => &topology.offsets,
+                    TopologyColumn::Corners => &topology.corners,
+                    TopologyColumn::CornerEdges => &topology.corner_edges,
                 };
                 (values.as_ptr().cast::<u8>(), values.len(), 4)
             }
@@ -218,46 +231,23 @@ impl MeshBuffer {
     }
 }
 
-impl MeshInput {
-    pub(crate) fn updated(&self, updates: &[(usize, crate::Point)]) -> Result<Self, Error> {
-        if updates
-            .iter()
-            .any(|(v, p)| *v >= self.positions.len() / 3 || p.iter().any(|x| !x.is_finite()))
-        {
-            return Err(Error::Invalid("Invalid sparse coordinate update"));
-        }
-        let mut changed = None;
-        for &(v, p) in updates {
-            let current = changed.as_ref().unwrap_or(self.positions.as_ref());
-            if (0..3).any(|a| current[3 * v + a].to_bits() != p[a].to_bits()) {
-                let points = changed.get_or_insert_with(|| self.positions.as_ref().clone());
-                points[3 * v..3 * v + 3].copy_from_slice(&p);
-            }
-        }
-        Ok(Self {
-            positions: changed
-                .map(Arc::new)
-                .unwrap_or_else(|| self.positions.clone()),
-            topology: self.topology.clone(),
-        })
-    }
-    pub(crate) fn shared_buffers(&self) -> Vec<MeshBuffer> {
-        std::iter::once(MeshBuffer {
-            owner: MeshStorage::Positions(self.positions.clone()),
-        })
-        .chain((0..4).map(|i| MeshBuffer {
-            owner: MeshStorage::Topology(self.topology.clone(), i),
-        }))
-        .collect()
+/// A view of one index column of mesh's topology.
+fn column(mesh: &MeshInput, column: TopologyColumn) -> MeshBuffer {
+    MeshBuffer {
+        owner: MeshStorage::Topology {
+            topology: mesh.topology.clone(),
+            column,
+        },
     }
 }
+
 #[pymethods]
 impl IndexBuffer {
     unsafe fn __getbuffer__(
         slf: Bound<'_, Self>,
         view: *mut ffi::Py_buffer,
         flags: c_int,
-    ) -> PyResult<()> {
+    ) -> pyo3::PyResult<()> {
         if view.is_null() {
             return Err(PyBufferError::new_err("Buffer view is null"));
         }
@@ -285,152 +275,19 @@ impl IndexBuffer {
     }
 }
 
-impl Incidence {
-    fn build(vertices: usize, edges: &[i32]) -> Self {
-        Self::from_rows(vertices, edges, (0..edges.len()).map(|i| i / 2))
-    }
+/// The owned mesh as Python holds it.
+#[pyclass(name = "MeshInput", frozen)]
+pub struct PyMeshInput(pub MeshInput);
 
-    /// For tables `Topology::validate` has bounded to i32 sizes; without a deadline nothing
-    /// else can fail.
-    pub(crate) fn from_rows(
-        vertices: usize,
-        owners: &[i32],
-        rows: impl Iterator<Item = usize>,
-    ) -> Self {
-        Self::try_from_rows(vertices, owners, rows, &|| Ok(()))
-            .expect("validated topology fits i32 incidence and has no deadline")
-    }
-
-    pub(crate) fn try_from_rows(
-        vertices: usize,
-        owners: &[i32],
-        rows: impl Iterator<Item = usize>,
-        check: &impl Fn() -> Result<(), Error>,
-    ) -> Result<Self, Error> {
-        if vertices > i32::MAX as usize || owners.len() > i32::MAX as usize {
-            return Err(Error::Invalid("Incidence exceeds i32 capacity"));
-        }
-        let mut offsets = vec![0i32; vertices + 1];
-        for (i, &vertex) in owners.iter().enumerate() {
-            if i % 4096 == 0 {
-                check()?;
-            }
-            offsets[vertex as usize + 1] += 1;
-        }
-        for vertex in 0..vertices {
-            if vertex % 4096 == 0 {
-                check()?;
-            }
-            offsets[vertex + 1] += offsets[vertex];
-        }
-        let mut cursor = offsets[..vertices].to_vec();
-        let mut packed = vec![0; owners.len()];
-        for (i, (&vertex, row)) in owners.iter().zip(rows).enumerate() {
-            if i % 4096 == 0 {
-                check()?;
-            }
-            let vertex = vertex as usize;
-            packed[cursor[vertex] as usize] = i32::try_from(row)
-                .map_err(|_| Error::Invalid("Incidence row exceeds i32 capacity"))?;
-            cursor[vertex] += 1;
-        }
-        check()?;
-        Ok(Self {
-            offsets: Arc::new(offsets),
-            edges: Arc::new(packed),
-        })
-    }
-
-    pub(crate) fn at(&self, row: usize) -> &[i32] {
-        &self.edges[self.offsets[row] as usize..self.offsets[row + 1] as usize]
+impl std::ops::Deref for PyMeshInput {
+    type Target = MeshInput;
+    fn deref(&self) -> &MeshInput {
+        &self.0
     }
 }
 
-/// Packed polygon rows: offsets start at 0, end at the corner count, every polygon has at
-/// least three corners, and every corner indexes one of `vertices` rows.
-pub(crate) fn valid_polygons(offsets: &[i32], corners: &[i32], vertices: usize) -> bool {
-    offsets.first() == Some(&0)
-        && offsets.last().copied().map(i64::from) == Some(corners.len() as i64)
-        && offsets
-            .windows(2)
-            .all(|pair| pair[0] >= 0 && i64::from(pair[1]) - i64::from(pair[0]) >= 3)
-        && corners.iter().all(|&v| v >= 0 && (v as usize) < vertices)
-}
-
-/// Blender's displayed polygon area: half the float32 Newell normal's length.
-/// `corners` index vertex rows of `positions` and form one polygon in winding order.
-pub(crate) fn displayed_area(positions: &[f32], corners: &[i32]) -> f32 {
-    displayed_area_by(corners, |row| {
-        let start = row * 3;
-        [positions[start], positions[start + 1], positions[start + 2]]
-    })
-}
-
-pub(crate) fn displayed_area_by(corners: &[i32], point: impl Fn(usize) -> crate::Point) -> f32 {
-    newell_area(corners.iter().map(|&row| point(row as usize)))
-}
-
-/// Half the float32 Newell normal's length for a polygon given by its corner points.
-pub(crate) fn newell_area(mut points: impl Iterator<Item = crate::Point>) -> f32 {
-    let Some(first) = points.next() else {
-        return 0.;
-    };
-    let mut sums = [0f32; 3];
-    let mut a = first;
-    for b in points.chain(std::iter::once(first)) {
-        for (k, sum) in sums.iter_mut().enumerate() {
-            let (u, v) = ((k + 1) % 3, (k + 2) % 3);
-            *sum += (a[u] - b[u]) * (a[v] + b[v]);
-        }
-        a = b;
-    }
-    ((sums[0] * sums[0] + sums[1] * sums[1]) + sums[2] * sums[2]).sqrt() * 0.5
-}
-
-impl MeshInput {
-    pub(crate) fn from_owned(
-        positions: Vec<f32>,
-        edges: Vec<i32>,
-        offsets: Vec<i32>,
-        corners: Vec<i32>,
-        corner_edges: Vec<i32>,
-    ) -> Result<Self, Error> {
-        Self::from_composed(positions, edges, offsets, corners, corner_edges, 0)
-    }
-
-    /// Owned tables whose faces before `first_new_face` were carried from a validated mesh
-    /// through order-preserving row maps, so only later faces need the corner/edge check.
-    /// Every table still gets its range and offset checks.
-    pub(crate) fn from_composed(
-        positions: Vec<f32>,
-        edges: Vec<i32>,
-        offsets: Vec<i32>,
-        corners: Vec<i32>,
-        corner_edges: Vec<i32>,
-        first_new_face: usize,
-    ) -> Result<Self, Error> {
-        if !positions.len().is_multiple_of(3) {
-            return Err(Error::Invalid("Invalid owned position rows"));
-        }
-        let topology = Topology {
-            vertices: positions.len() / 3,
-            edges,
-            offsets,
-            corners,
-            corner_edges,
-            vertex_edges: OnceLock::new(),
-            vertex_faces: OnceLock::new(),
-            edge_faces: OnceLock::new(),
-        };
-        topology.validate(first_new_face)?;
-        Ok(Self {
-            positions: Arc::new(positions),
-            topology: Arc::new(topology),
-        })
-    }
-}
 #[pymethods]
-impl MeshInput {
+impl PyMeshInput {
     fn local_mirror_pairs(
         &self,
         py: Python<'_>,
@@ -438,12 +295,13 @@ impl MeshInput {
         candidates: Vec<usize>,
         seconds: Option<f64>,
     ) -> PyResult<Vec<usize>> {
-        let mapping = read(py, mapping, 1)?;
+        let mapping = crate::region_context::MirrorRows::from(read(py, mapping, 1)?);
         let n = self.topology.vertices;
         if mapping.len() != n
+            || !mapping.names_within(n)
             || candidates
                 .iter()
-                .any(|&v| v >= n || mapping[v] < 0 || mapping[v] as usize >= n)
+                .any(|&v| mapping.at(v).and_then(Mirrored::partner).is_none())
         {
             return Err(Error::Invalid("Invalid local mirror candidates").into());
         }
@@ -451,7 +309,13 @@ impl MeshInput {
         py.detach(|| -> Result<_, Error> {
             self.prepare_neighborhood(&|| budget.check())?;
             let star = |v: usize, reflect: bool| {
-                let mapped = |i: i32| if reflect { mapping[i as usize] } else { i };
+                let mapped = |i: i32| {
+                    if reflect {
+                        mapping.get(i as usize)
+                    } else {
+                        Mirrored::Partner(i as usize)
+                    }
+                };
                 let mut rows = Vec::new();
                 for &e in self.vertex_edge_rows(v) {
                     let ends = &self.topology.edges[2 * e as usize..][..2];
@@ -481,8 +345,10 @@ impl MeshInput {
             let mut matches = Vec::new();
             for v in candidates {
                 budget.check()?;
-                let other = mapping[v] as usize;
-                if mapping[other] == v as i32 && star(v, true) == star(other, false) {
+                if let Mirrored::Partner(other) = mapping.get(v)
+                    && mapping.get(other) == Mirrored::Partner(v)
+                    && star(v, true) == star(other, false)
+                {
                     matches.push(v);
                 }
             }
@@ -494,24 +360,32 @@ impl MeshInput {
     fn region_context(
         &self,
         py: Python<'_>,
-        flags: Vec<PyBuffer<u8>>,
+        flags: std::collections::HashMap<String, PyBuffer<u8>>,
+        covers: usize,
         seconds: Option<f64>,
-    ) -> PyResult<crate::region_context::RegionContext> {
+    ) -> PyResult<crate::region_context::PyRegionContext> {
         if !crate::budget::valid_seconds(seconds) {
             return Err(Error::Invalid("Invalid region capture budget").into());
         }
-        let flags = flags
-            .into_iter()
-            .map(|f| read(py, f, 1))
-            .collect::<PyResult<Vec<_>>>()?;
-        py.detach(|| {
+        if covers > self.counts().faces {
+            return Err(Error::Invalid("Invalid hole cover count").into());
+        }
+        let mut flags = flags;
+        let flags = crate::domains::FlagColumns::by_name(|name| -> PyResult<Vec<u8>> {
+            let buffer = flags
+                .remove(name)
+                .ok_or(Error::Invalid("Missing region source flags"))?;
+            Ok(read(py, buffer, 1)?)
+        })?;
+        let context = py.detach(|| {
             crate::region_context::RegionContext::new(
                 self,
                 flags,
                 &crate::budget::Budget::start(seconds),
             )
-        })
-        .map_err(Into::into)
+            .map(|context| context.with_covers(covers))
+        })?;
+        Ok(context.into())
     }
 
     #[new]
@@ -529,272 +403,35 @@ impl MeshInput {
         let corners = read(py, corners, 1)?;
         let corner_edges = read(py, corner_edges, 1)?;
         // Validation is pure; other engine threads may be waiting for Python.
-        py.detach(|| Self::from_owned(positions, edges, offsets, corners, corner_edges))
-            .map_err(Into::into)
+        let mesh =
+            py.detach(|| MeshInput::from_owned(positions, edges, offsets, corners, corner_edges))?;
+        Ok(Self(mesh))
     }
 
     /// New coordinates share immutable topology and its already constructed incidence.
     fn with_updates(
         &self,
         py: Python<'_>,
-        updates: Vec<(usize, crate::Point)>,
-    ) -> PyResult<(Self, MeshBuffer)> {
+        updates: Vec<crate::py_base::PyPosition>,
+    ) -> PyResult<UpdatedMesh> {
+        let updates = crate::py_base::from_python(updates);
         let mesh = py.detach(|| self.updated(&updates))?;
-        let buffer = MeshBuffer {
-            owner: MeshStorage::Positions(mesh.positions.clone()),
-        };
-        Ok((mesh, buffer))
-    }
-}
-
-impl Topology {
-    /// The two vertices of edge `e`.
-    pub(crate) fn ends(&self, e: usize) -> [usize; 2] {
-        [self.edges[2 * e] as usize, self.edges[2 * e + 1] as usize]
-    }
-    /// Last source edge joining the pair, including duplicate or self edges.
-    pub(crate) fn edge_between(&self, a: usize, b: usize) -> Option<usize> {
-        if a >= self.vertices || b >= self.vertices {
-            return None;
-        }
-        let incidence = self.vertex_edges();
-        let (a_edges, b_edges) = (incidence.at(a), incidence.at(b));
-        let edges = if a_edges.len() <= b_edges.len() {
-            a_edges
-        } else {
-            b_edges
-        };
-        edges.iter().rev().find_map(|&edge| {
-            let edge = edge as usize;
-            let ends = self.ends(edge);
-            (ends == [a, b] || ends == [b, a]).then_some(edge)
-        })
-    }
-    pub(crate) fn face_range(&self, face: usize) -> std::ops::Range<usize> {
-        self.offsets[face] as usize..self.offsets[face + 1] as usize
-    }
-    pub(crate) fn face_vertices(&self, face: usize) -> &[i32] {
-        &self.corners[self.face_range(face)]
-    }
-    pub(crate) fn face_edges(&self, face: usize) -> &[i32] {
-        &self.corner_edges[self.face_range(face)]
-    }
-
-    pub(crate) fn prepare_edge_faces(
-        &self,
-        check: &impl Fn() -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        if self.edge_faces.get().is_none() {
-            let rows = Incidence::try_from_rows(
-                self.edges.len() / 2,
-                &self.corner_edges,
-                self.corner_faces(),
-                check,
-            )?;
-            let _ = self.edge_faces.set(rows);
-        }
-        check()
-    }
-    pub(crate) fn edge_faces(&self) -> &Incidence {
-        self.edge_faces.get_or_init(|| {
-            Incidence::from_rows(
-                self.edges.len() / 2,
-                &self.corner_edges,
-                self.corner_faces(),
-            )
+        let positions = Py::new(
+            py,
+            MeshBuffer {
+                owner: MeshStorage::Positions(mesh.positions.clone()),
+            },
+        )?;
+        Ok(UpdatedMesh {
+            mesh: Py::new(py, Self(mesh))?,
+            positions,
         })
     }
 }
-impl Topology {
-    /// The owning face of each corner, in corner order.
-    pub(crate) fn corner_faces(&self) -> impl Iterator<Item = usize> + '_ {
-        self.offsets
-            .windows(2)
-            .enumerate()
-            .flat_map(|(f, w)| std::iter::repeat_n(f, (w[1] - w[0]) as usize))
-    }
 
-    /// Lazily built vertex-to-edge rows in source edge order, shared by every consumer.
-    pub(crate) fn vertex_edges(&self) -> &Incidence {
-        self.vertex_edges
-            .get_or_init(|| Incidence::build(self.vertices, &self.edges))
-    }
-
-    /// Lazily built vertex-to-face rows in corner order, shared by every consumer.
-    pub(crate) fn vertex_faces(&self) -> &Incidence {
-        self.vertex_faces
-            .get_or_init(|| Incidence::from_rows(self.vertices, &self.corners, self.corner_faces()))
-    }
-
-    fn validate(&self, first_checked_face: usize) -> Result<(), Error> {
-        let vertices = self.vertices;
-        let edges = self.edges.len() / 2;
-        if vertices > i32::MAX as usize
-            || self.edges.len() > i32::MAX as usize
-            || !valid_polygons(&self.offsets, &self.corners, vertices)
-            || self.corners.len() != self.corner_edges.len()
-            || self.edges.iter().any(|&v| v < 0 || v as usize >= vertices)
-            || self
-                .corner_edges
-                .iter()
-                .any(|&e| e < 0 || e as usize >= edges)
-        {
-            return Err(Error::Invalid("Invalid mesh offsets or element rows"));
-        }
-        for face in self.offsets.windows(2).skip(first_checked_face) {
-            let start = face[0] as usize;
-            let end = face[1] as usize;
-            for corner in start..end {
-                let a = self.corners[corner];
-                let b = self.corners[if corner + 1 == end { start } else { corner + 1 }];
-                let edge = self.corner_edges[corner] as usize * 2;
-                if !((self.edges[edge] == a && self.edges[edge + 1] == b)
-                    || (self.edges[edge] == b && self.edges[edge + 1] == a))
-                {
-                    return Err(Error::Invalid(
-                        "Corner edge does not join consecutive face vertices",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
+/// A mesh with updated coordinates and a read-only view of its flat positions.
+#[pyclass(frozen, get_all, skip_from_py_object, module = "_analysis")]
+pub(crate) struct UpdatedMesh {
+    mesh: Py<PyMeshInput>,
+    positions: Py<MeshBuffer>,
 }
-
-impl MeshInput {
-    pub(crate) fn prepare_neighborhood(
-        &self,
-        check: &impl Fn() -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let source = &self.topology;
-        // Publish complete indices only. A cancelled face index must not poison later reuse.
-        self.prepare_vertex_edges(check)?;
-        if source.vertex_faces.get().is_none() {
-            let index = Incidence::try_from_rows(
-                source.vertices,
-                &source.corners,
-                source.corner_faces(),
-                check,
-            )?;
-            let _ = source.vertex_faces.set(index);
-        }
-        check()
-    }
-
-    /// Build the vertex-edge index under a deadline unless it is already cached.
-    pub(crate) fn prepare_vertex_edges(
-        &self,
-        check: &impl Fn() -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let source = &self.topology;
-        if source.vertex_edges.get().is_none() {
-            let index = Incidence::try_from_rows(
-                source.vertices,
-                &source.edges,
-                (0..source.edges.len()).map(|i| i / 2),
-                check,
-            )?;
-            let _ = source.vertex_edges.set(index);
-        }
-        Ok(())
-    }
-
-    /// The other endpoint of each incident edge, in source edge order.
-    pub(crate) fn vertex_neighbors(&self, vertex: usize) -> impl Iterator<Item = usize> + '_ {
-        let edges = &self.topology.edges;
-        self.vertex_edge_rows(vertex).iter().map(move |&edge| {
-            let (a, b) = (edges[edge as usize * 2], edges[edge as usize * 2 + 1]);
-            (if a as usize == vertex { b } else { a }) as usize
-        })
-    }
-
-    /// One captured vertex position. Panics when `v` is not a captured row.
-    pub(crate) fn point(&self, v: usize) -> crate::Point {
-        std::array::from_fn(|axis| self.positions[3 * v + axis])
-    }
-
-    /// Captured coordinates widened to f64, one row per vertex.
-    pub(crate) fn points_f64(&self) -> Vec<[f64; 3]> {
-        self.positions
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|p| p.map(f64::from))
-            .collect()
-    }
-
-    pub(crate) fn vertex_edge_rows(&self, vertex: usize) -> &[i32] {
-        self.topology.vertex_edges().at(vertex)
-    }
-
-    pub(crate) fn vertex_face_rows(&self, vertex: usize) -> &[i32] {
-        self.topology.vertex_faces().at(vertex)
-    }
-
-    pub(crate) fn points(&self, rows: &[usize]) -> PyResult<Vec<crate::Point>> {
-        rows.iter()
-            .map(|&row| {
-                if row >= self.positions.len() / 3 {
-                    return Err(PyValueError::new_err("Vertex row outside captured mesh"));
-                }
-                let start = row * 3;
-                Ok([
-                    self.positions[start],
-                    self.positions[start + 1],
-                    self.positions[start + 2],
-                ])
-            })
-            .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Incidence, MeshInput};
-
-    #[test]
-    fn composed_tables_check_corner_edges_only_from_the_first_new_face() {
-        // Two triangles over four vertices; the first face's corner edges are deliberately
-        // inconsistent, as a carried face never is.
-        let positions = vec![0.; 12];
-        let edges = vec![0, 1, 1, 2, 2, 0, 2, 3, 3, 0];
-        let offsets = vec![0, 3, 6];
-        let corners = vec![0, 1, 2, 0, 2, 3];
-        let bad_first = [1, 0, 2, 2, 3, 4];
-        let good = [0, 1, 2, 2, 3, 4];
-        let compose = |corner_edges: &[i32], first: usize| {
-            MeshInput::from_composed(
-                positions.clone(),
-                edges.clone(),
-                offsets.clone(),
-                corners.clone(),
-                corner_edges.to_vec(),
-                first,
-            )
-        };
-        assert!(compose(&good, 0).is_ok());
-        assert!(compose(&bad_first, 0).is_err());
-        assert!(compose(&bad_first, 1).is_ok());
-        let bad_second = [0, 1, 2, 3, 2, 4];
-        assert!(compose(&bad_second, 1).is_err());
-        // Range checks still cover carried faces.
-        assert!(compose(&[0, 1, 9, 2, 3, 4], 2).is_err());
-    }
-
-    #[test]
-    fn packed_incidence_keeps_source_order_and_isolated_vertices() {
-        let incidence = Incidence::build(5, &[0, 2, 1, 2, 0, 3, 2, 3]);
-        assert_eq!(incidence.at(0), &[0, 2]);
-        assert_eq!(incidence.at(1), &[1]);
-        assert_eq!(incidence.at(2), &[0, 1, 3]);
-        assert_eq!(incidence.at(3), &[2, 3]);
-        assert!(incidence.at(4).is_empty());
-        let empty = Incidence::build(0, &[]);
-        assert_eq!(empty.offsets.as_slice(), &[0]);
-        assert!(empty.edges.is_empty());
-    }
-}
-
-#[cfg(test)]
-#[path = "../../tests/neighborhood.rs"]
-mod neighborhood_tests;

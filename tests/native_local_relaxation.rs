@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: CC0-1.0
-use super::*;
+use _analysis::local_relaxation::source::*;
+use _analysis::{budget::Budget, errors::Error};
+use std::collections::HashSet;
 #[test]
 fn unchanged_degenerate_face_does_not_cancel_other_moves() {
-    let mesh = crate::splice::from_patch(
+    let mesh = _analysis::splice::from_patch(
         vec![
             [0., 0., 0.],
             [1., 0., 0.],
@@ -24,12 +26,12 @@ fn unchanged_degenerate_face_does_not_cancel_other_moves() {
         .unwrap();
     assert_eq!(result[..4], owner.source[..4]);
     assert_ne!(result[4], owner.source[4]);
-    assert!(crate::face_checks::valid(&result[4..8]));
+    assert!(_analysis::face_checks::valid(&result[4..8]));
 }
 
 #[test]
 fn preserved_defects_must_remain_bitwise_unchanged() {
-    let mesh = crate::splice::from_patch(
+    let mesh = _analysis::splice::from_patch(
         vec![[0., 0., 0.], [1., 1., 0.], [0., 1., 0.], [1., 0., 0.]],
         vec![vec![0, 1, 2, 3]],
     )
@@ -40,13 +42,13 @@ fn preserved_defects_must_remain_bitwise_unchanged() {
     assert!(check(&owner, &owner.source, &[0], &preserved, &budget).is_ok());
     assert!(matches!(
         check(&owner, &owner.source, &[0], &HashSet::new(), &budget),
-        Err(Error::Solve(..))
+        Err(Error::Solve { .. })
     ));
     let mut moved = owner.source.clone();
     let row = owner.source_rows.iter().position(|&v| v == 0).unwrap();
     moved[row][0] += 0.00001;
     assert!(matches!(
         check(&owner, &moved, &[0], &preserved, &budget),
-        Err(Error::Solve(..))
+        Err(Error::Solve { .. })
     ));
 }

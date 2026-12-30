@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: CC0-1.0
 """Integer-indexed refusals and numerical predicates shared by acquisition and batch planners."""
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator
+from itertools import chain
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Flag
-from math import inf, isfinite
+from math import inf, isfinite, sqrt
 from time import monotonic
 from typing import Never
 import numpy as np
@@ -12,7 +13,7 @@ from numpy.typing import NDArray
 from mathutils import Vector
 from .mesh_utils import RefusedInput
 from .analysis_engine import NativeFailure, current_engine, failure_details
-from .batch_geometry import ngon_triangles, triangles as indexed_triangles
+from .batch_geometry import triangles as indexed_triangles
 
 type Rows = np.ndarray[tuple[int, int], np.dtype[np.float64]]
 type Point2D = tuple[float, float]
@@ -21,9 +22,10 @@ class Reason(Flag):
     """What a refusal found, for code that acts on the kind of refusal.
 
     A refusal that reports several others carries all of theirs. The values are the
-    engine's `reason` bits (native/src/errors.rs).
+    engine's `reason` bits (native/crates/base/src/errors.rs).
     """
     RELAX_INTERSECTION = 1  # The starting faces of the patch intersect.
+    INVALID_START = 2  # An existing face the relaxation starts from is concave, twisted or collapsed.
     SEAM_CROSSING = 8  # A generated face crosses a protected mirror plane.
     LISTS_LAYOUTS = 16  # The message is a heading followed by each layout's own reason.
     SEAM_ADVISED = 32  # The message already names the seam remedy (set in Python only).
@@ -37,6 +39,19 @@ NO_REASON = Reason(0)
 def odd_density_message(count: int) -> str:
     return (f'This density mode needs an even boundary. The border has {count} edges. '
             + 'Use Adaptive Density with Allow Tris, or select an even boundary.')
+
+
+def require_even(count: int) -> None:
+    if count % 2 != 0:
+        raise CircleRetry(f'This boundary has {count} edges. Adaptive Fill needs an even '
+                          + 'boundary for an all-quad fill. Choose Tris in Allowances or '
+                          + 'select an even boundary.')
+
+
+def require_grid_parity(count: int, allow_tris: bool) -> None:
+    if count % 2 and not allow_tris:
+        raise CircleRetry(f'The border has {count} edges. An all-quad fill needs an even count. '
+                          + 'Enable Allow Tris or select an even border.')
 
 
 class CircleRetry(RefusedInput):
@@ -78,8 +93,10 @@ class SymmetryError(CircleRetry):
 class SeparatePatches(CircleRetry):
     """The selection contains independent patches that cannot run as one operation."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, vertices: Collection[int] = ()) -> None:
+        """`vertices` belong to the patches that are not the largest."""
         super().__init__(message, reasons=Reason.SEPARATE_PATCHES)
+        self.vertices: tuple[int, ...] = tuple(sorted(vertices))
 
 
 class SourceSymmetryError(SymmetryError):
@@ -90,15 +107,6 @@ class SourceSymmetryError(SymmetryError):
     def __init__(self, message: str, vertices: tuple[int, ...] = ()) -> None:
         super().__init__(message)
         self.vertices = vertices
-
-
-def native_solve_failure(error: ValueError, stage: str) -> CircleRetry:
-    """The refusal matching the reference solve; re-raises anything else unchanged."""
-    engine = current_engine()
-    if engine is None or not isinstance(error, engine.SolveError):
-        raise error
-    return native_solve_evidence(SolveFailure(f'While {stage}, {str(error).rstrip(".")}.'),
-                                 failure_details(error))
 
 
 def native_reflection_failure(error: ValueError) -> SymmetryError:
@@ -146,13 +154,20 @@ class FaceFailure:
 
 
 
+def settled(votes: Iterable[bool]) -> bool:
+    """The direction most votes agree on. The first vote breaks a tie; no votes keep it as is."""
+    ballots = list(votes)
+    agreeing = 2*sum(ballots)-len(ballots)
+    return agreeing>0 or agreeing==0 and (not ballots or ballots[0])
+
+
 def check_deadline(deadline: float | None, stage: str = 'planning the shape') -> None:
     if deadline is not None and monotonic() >= deadline:
         raise CalculationLimit(stage)
 
 
 @contextmanager
-def native_call(stage: str, *, failure: str | bool = False, retry: bool = False,
+def native_call(stage: str, *, retry: bool = False,
                 refusal: Callable[[ValueError], Exception] | None = None,
                 reflection: Callable[[ValueError], Exception] | None = None,
                 handle: Callable[[ValueError], Never] | None = None) -> Generator[None]:
@@ -160,11 +175,9 @@ def native_call(stage: str, *, failure: str | bool = False, retry: bool = False,
 
     An engine timeout becomes `CalculationLimit(stage)`. With `handle`, every other
     `ValueError` is passed to it, and it raises. Reflection errors become symmetry
-    refusals, with `reflection` available for caller-specific wording. With `failure`, a
-    `ValueError` passes through `native_solve_failure` (a solve error becomes a
-    `SolveFailure` naming `failure`, or `stage` when it is True; anything else is
-    re-raised). Otherwise an engine solve error becomes `CircleRetry` with `retry`, or whatever
-    `refusal` builds from it. Errors that match none of these propagate unchanged.
+    refusals, with `reflection` available for caller-specific wording. An engine solve error
+    becomes `CircleRetry` with `retry`, or whatever `refusal` builds from it. Errors that
+    match none of these propagate unchanged.
     """
     try:
         yield
@@ -178,8 +191,6 @@ def native_call(stage: str, *, failure: str | bool = False, retry: bool = False,
         engine = current_engine()
         if engine is not None and isinstance(error, engine.ReflectionError):
             raise (reflection or native_reflection_failure)(error) from error
-        if failure is not False:
-            raise native_solve_failure(error, stage if failure is True else failure) from error
         if engine is not None and isinstance(error, engine.SolveError):
             if refusal is not None:
                 raise refusal(error) from error
@@ -193,26 +204,23 @@ def remaining_seconds(deadline: float | None) -> float | None:
     return None if deadline is None or deadline == inf else max(0., deadline - monotonic())
 
 
-def solve_diffusion(adjacent: list[list[tuple[int, float]]], diagonal: list[float],
+@dataclass(frozen=True, slots=True)
+class Coupling:
+    """An off-diagonal entry of a diffusion row: the coupled row and its weight."""
+    column: int
+    weight: float
+
+
+def solve_diffusion(adjacent: list[list[Coupling]], diagonal: list[float],
                     rhs: list[Vector] | list[tuple[float, float, float]], tolerance: float,
-                        deadline: float | None,
-                    stage: str) -> list[list[float]]:
-    """Solve an owned numerical system; neither implementation accesses mesh elements."""
-    return diffusion_reference(adjacent, diagonal, rhs, tolerance, deadline, stage)
-
-
-
-def diffusion_reference(adjacent: list[list[tuple[int, float]]], diagonal: list[float],
-                        rhs: list[Vector] | list[tuple[float, float, float]], tolerance: float,
-                        deadline: float | None,
-                        stage: str) -> list[list[float]]:
-    """NumPy conjugate-gradient fallback with fixed neighbor accumulation order."""
+                    deadline: float | None, stage: str) -> list[list[float]]:
+    """Solve by conjugate gradients with fixed neighbor accumulation order (Python Code Only)."""
     count = len(diagonal)
     rows = np.array([i for i, neighbors in enumerate(adjacent) for _ in neighbors], dtype=np.intp)
-    columns = np.array([j for neighbors in adjacent for j, _ in neighbors], dtype=np.intp)
+    columns = np.array([c.column for neighbors in adjacent for c in neighbors], dtype=np.intp)
     if columns.size and (columns.min() < -count or columns.max() >= count):
         raise IndexError('Diffusion neighbor index out of bounds')
-    weights = np.array([weight for neighbors in adjacent for _, weight in neighbors])[:, None]
+    weights = np.array([c.weight for neighbors in adjacent for c in neighbors])[:, None]
     diag = np.array(diagonal)[:, None]
     weighted = np.empty((len(columns),3), dtype=np.float64)
     result = np.empty((count,3), dtype=np.float64)
@@ -342,20 +350,138 @@ def area(points: list[Vector]) -> float:
 
 
 def triangles(points: list[Vector]) -> list[tuple[Vector, Vector, Vector]]:
-    if len(points) == 3:
-        a, b, c = points
-        return [(a, b, c)]
-    if len(points) == 4:
-        a, b, c, d = points
-        return ([(a, b, d), (b, c, d)]
-                     if (b-a).cross(c-a).dot((d-a).cross(c-a)) > 0 else
-                     [(a, b, c), (a, c, d)])
-    return ngon_triangles([points])[0]
+    """`triangle_indices` as the corner vectors themselves."""
+    return [(points[a], points[b], points[c]) for a, b, c in triangle_indices(points)]
 
 
 def triangles_forward(points: list[Vector], normal: Vector) -> bool:
-    """Every tessellated triangle must face the supplied normal with positive area."""
-    return all((b-a).cross(c-a).dot(normal) > 0 for a, b, c in triangles(points))
+    """Every triangle the polygon can show faces the supplied normal with positive area."""
+    shown = shown_triangles(points)
+    return shown is not None and all(
+        (points[b]-points[a]).cross(points[c]-points[a]).dot(normal) > 0 for a, b, c in shown)
+
+
+FLOAT32_EPSILON = float(np.finfo(np.float32).eps)
+# A face no wider than this fraction of its longest edge has collapsed: its corners
+# differ only by float32 rounding, so its consistent orientation means nothing.
+COLLAPSED_WIDTH = 16*FLOAT32_EPSILON
+
+
+def shown_triangles(points: list[Vector], deadline: float | None = None
+                    ) -> Iterator[tuple[int, int, int]] | None:
+    """Every triangle this polygon can show, whichever program splits it.
+
+    A triangle or quad has one split: the quad's follows publication. A larger polygon
+    is split differently by different programs, so judge all of their choices: every
+    triangle whose sides are edges or diagonals inside the polygon, seen flat along its
+    own Newell normal, and every triangle of the published split (`triangle_indices`).
+    On a warped polygon that split projects along another axis and can use a diagonal
+    that lies outside the Newell outline, so it is judged too. Corners in a straight line
+    give no triangle. None means no split exists, because the outline crosses itself or
+    has no area when seen flat.
+
+    Orientation, folding and validity checks use this; measuring a surface needs one
+    split that covers the polygon once, which `triangle_indices` provides. The Rust
+    helper's `face_checks::shown_triangles` is the same function.
+    """
+    n = len(points)
+    if n < 3:
+        return None
+    if n < 5:
+        return iter(triangle_indices(points))
+    if any(not isfinite(value) for point in points for value in point):
+        return None
+    ox, oy, oz = points[0]
+    local = [(p.x-ox, p.y-oy, p.z-oz) for p in points]
+    nx = ny = nz = 0.
+    for (ax, ay, az), (bx, by, bz) in zip(local, local[1:]+local[:1]):
+        nx += ay*bz-az*by
+        ny += az*bx-ax*bz
+        nz += ax*by-ay*bx
+    length = sqrt(nx*nx+ny*ny+nz*nz)
+    if not isfinite(length) or length == 0.:
+        return None
+    w = (nx/length, ny/length, nz/length)
+    # Any axis not parallel to the normal gives a basis whose outline winds positively.
+    sx, sy, sz = (1., 0., 0.) if abs(w[0]) < .9 else (0., 1., 0.)
+    cx, cy, cz = sy*w[2]-sz*w[1], sz*w[0]-sx*w[2], sx*w[1]-sy*w[0]
+    size = sqrt(cx*cx+cy*cy+cz*cz)
+    u = (cx/size, cy/size, cz/size)
+    v = (w[1]*u[2]-w[2]*u[1], w[2]*u[0]-w[0]*u[2], w[0]*u[1]-w[1]*u[0])
+    flat = [(x*u[0]+y*u[1]+z*u[2], x*v[0]+y*v[1]+z*v[2]) for x, y, z in local]
+
+    def orient(a: Point2D, b: Point2D, c: Point2D) -> float:
+        return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
+
+    def between(a: Point2D, b: Point2D, p: Point2D) -> bool:
+        return (min(a[0], b[0]) <= p[0] <= max(a[0], b[0])
+                and min(a[1], b[1]) <= p[1] <= max(a[1], b[1]))
+
+    # Closed segments: touching counts, because it also leaves no room for a split.
+    def meet(a: Point2D, b: Point2D, c: Point2D, d: Point2D) -> bool:
+        d1, d2, d3, d4 = orient(c, d, a), orient(c, d, b), orient(a, b, c), orient(a, b, d)
+        return ((d1*d2 < 0. and d3*d4 < 0.) or (d1 == 0. and between(c, d, a))
+                or (d2 == 0. and between(c, d, b)) or (d3 == 0. and between(a, b, c))
+                or (d4 == 0. and between(a, b, d)))
+
+    for i in range(n):
+        check_deadline(deadline, "checking polygon splits")
+        for j in range(i+2, n):
+            if (i, j) != (0, n-1) and meet(flat[i], flat[(i+1) % n], flat[j], flat[(j+1) % n]):
+                return None
+
+    # A diagonal is inside when it leaves both ends into the polygon and touches no
+    # edge away from them.
+    def opens(a: int, b: int) -> bool:
+        previous, here, following, there = flat[a-1], flat[a], flat[(a+1) % n], flat[b]
+        if orient(previous, here, following) >= 0.:
+            return orient(here, there, previous) > 0. and orient(there, here, following) > 0.
+        return not (orient(here, there, following) >= 0. and orient(there, here, previous) >= 0.)
+
+    usable = [bytearray(n) for _ in range(n)]
+    for i in range(n):
+        usable[i][(i+1) % n] = usable[(i+1) % n][i] = True
+    for i in range(n):
+        check_deadline(deadline, "checking polygon splits")
+        for j in range(i+2, n):
+            if (i, j) == (0, n-1):
+                continue
+            if j%32 == 0:
+                check_deadline(deadline, "checking polygon splits")
+            inside = opens(i, j) and opens(j, i) and all(
+                e in (i, j) or (e+1) % n in (i, j)
+                or not meet(flat[i], flat[j], flat[e], flat[(e+1) % n]) for e in range(n))
+            usable[i][j] = usable[j][i] = inside
+    longest = max((bx-ax)**2+(by-ay)**2+(bz-az)**2
+                  for (ax, ay, az), (bx, by, bz) in zip(local, local[1:]+local[:1]))
+    limit = (longest*COLLAPSED_WIDTH)**2
+    def spans(i: int, j: int, k: int) -> bool:
+        (ax, ay, az), (bx, by, bz), (qx, qy, qz) = local[i], local[j], local[k]
+        ux, uy, uz, vx, vy, vz = bx-ax, by-ay, bz-az, qx-ax, qy-ay, qz-az
+        c1, c2, c3 = uy*vz-uz*vy, uz*vx-ux*vz, ux*vy-uy*vx
+        return c1*c1+c2*c2+c3*c3 > limit
+
+    def splits() -> Iterator[tuple[int, int, int]]:
+        # Stream the cubic set of possible splits. Consumers can stop at the first fold.
+        for i in range(n):
+            for j in range(i+1, n):
+                if not usable[i][j]:
+                    continue
+                check_deadline(deadline, 'checking polygon splits')
+                for k in range(j+1, n):
+                    if usable[j][k] and usable[i][k] and spans(i, j, k):
+                        yield i, j, k
+
+    def extra() -> Iterator[tuple[int, int, int]]:
+        for triangle in triangle_indices(points):
+            first = triangle.index(min(triangle))
+            i, j, k = triangle[first:]+triangle[:first]
+            if not (j < k and usable[i][j] and usable[j][k] and usable[i][k]) and spans(i, j, k):
+                yield i, j, k
+
+    shown = splits()
+    first = next(shown, None)
+    return None if first is None else chain((first,), shown, extra())
 
 
 def triangle_indices(points: list[Vector]) -> list[tuple[int, int, int]]:
@@ -366,7 +492,20 @@ def triangle_indices(points: list[Vector]) -> list[tuple[int, int, int]]:
         a, b, c, d = points
         return [(0, 1, 3), (1, 2, 3)] if (b-a).cross(c-a).dot((d-a).cross(c-a)) > 0 else [
             (0, 1, 2), (0, 2, 3)]
-    rows, _ = indexed_triangles(
+    rows = indexed_triangles(
         np.array([tuple(p) for p in points], dtype=np.float32),
-        np.array((0, len(points)), dtype=np.int32), np.arange(len(points), dtype=np.int32))
+        np.array((0, len(points)), dtype=np.int32), np.arange(len(points), dtype=np.int32)).triangles
     return [(rows.item(i, 0), rows.item(i, 1), rows.item(i, 2)) for i in range(len(rows))]
+
+
+# The longest edge of the refined surface, in mean border edges.
+FINEST = .5
+# How many squares as wide as the longest edge may cover the surface. A small border around a
+# large surface would otherwise ask for millions of triangles.
+MOST = 2_500
+
+
+def finest(unit: float, size: float) -> float:
+    """The longest edge a surface of area `size` with border edges of mean length `unit` is
+    measured with, however it was cut up."""
+    return max(FINEST*unit, sqrt(size/MOST))

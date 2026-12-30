@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: CC0-1.0
 //! Known-result topology and degeneracy contracts for the Rust tessellator.
-use crate::tessellation::polygon;
+use _analysis::tessellation::polygon;
 
 #[test]
 fn checked_tessellation_stops_inside_polygon_work() {
@@ -12,15 +12,15 @@ fn checked_tessellation_stops_inside_polygon_work() {
         })
         .collect();
     let checks = std::cell::Cell::new(0);
-    let result = crate::tessellation::polygon_checked(&points, &|| {
+    let result = _analysis::tessellation::polygon_checked(&points, &|| {
         checks.set(checks.get() + 1);
         if checks.get() >= 4 {
-            Err(crate::errors::Error::Timeout)
+            Err(_analysis::errors::Error::Timeout)
         } else {
             Ok(())
         }
     });
-    assert_eq!(result, Err(crate::errors::Error::Timeout));
+    assert_eq!(result, Err(_analysis::errors::Error::Timeout));
     assert_eq!(checks.get(), 4);
 }
 
@@ -95,18 +95,14 @@ fn concave_and_collinear_edges_preserve_coverage_in_both_directions() {
 
 #[test]
 fn nearest_point_orders_equal_donors_by_id_and_handles_large_coordinates() {
-    use crate::point_index::Samples;
-    assert!(Samples::new(vec![]).is_none());
-    let tree = Samples::new(vec![
-        (5, [1., 0., 0.]),
-        (7, [-1., 0., 0.]),
-        (3, [-1., 0., 0.]),
-    ])
-    .unwrap();
-    assert_eq!(tree.closest([0.; 3]), (1., 3));
-    assert_eq!(tree.closest([-1., 0., 0.]), (0., 3));
-    let far = Samples::new(vec![(0, [-1e30, 0., 0.]), (1, [1e30, 0., 0.])]).unwrap();
-    assert_eq!(far.closest([2e30, 0., 0.]).1, 1);
+    use _analysis::point_index::{Closest, Samples};
+    assert!(Samples::new(&[]).is_none());
+    let tree = Samples::new(&[[1., 0., 0.], [-1., 0., 0.], [-1., 0., 0.]]).unwrap();
+    let found = |squared, id| Closest { squared, id };
+    assert_eq!(tree.closest([0.; 3]), found(1., 0));
+    assert_eq!(tree.closest([-1., 0., 0.]), found(0., 1));
+    let far = Samples::new(&[[-1e30, 0., 0.], [1e30, 0., 0.]]).unwrap();
+    assert_eq!(far.closest([2e30, 0., 0.]).id, 1);
 }
 
 #[test]

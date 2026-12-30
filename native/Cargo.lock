@@ -530,19 +530,144 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "topopatch-analysis"
-version = "0.2.1"
+version = "0.3.0"
+dependencies = [
+ "blake3",
+ "pyo3",
+ "rayon",
+ "topopatch-bands",
+ "topopatch-base",
+ "topopatch-disk",
+ "topopatch-fill",
+ "topopatch-mesh",
+ "topopatch-rows",
+ "topopatch-search",
+ "topopatch-shapes",
+]
+
+[[package]]
+name = "topopatch-bands"
+version = "0.3.0"
+dependencies = [
+ "rayon",
+ "topopatch-base",
+ "topopatch-mesh",
+ "topopatch-rows",
+ "topopatch-search",
+ "topopatch-shapes",
+]
+
+[[package]]
+name = "topopatch-base"
+version = "0.3.0"
+dependencies = [
+ "blake3",
+ "flate2",
+ "rayon",
+]
+
+[[package]]
+name = "topopatch-crate-tests"
+version = "0.3.0"
+dependencies = [
+ "blake3",
+ "flate2",
+ "nalgebra",
+ "rayon",
+ "topopatch-fill",
+ "topopatch-geometry",
+]
+
+[[package]]
+name = "topopatch-disk"
+version = "0.3.0"
+dependencies = [
+ "nalgebra",
+ "rayon",
+ "topopatch-base",
+ "topopatch-mesh",
+ "topopatch-rows",
+ "topopatch-search",
+ "topopatch-shapes",
+]
+
+[[package]]
+name = "topopatch-extension"
+version = "0.3.0"
+dependencies = [
+ "pyo3",
+ "topopatch-analysis",
+]
+
+[[package]]
+name = "topopatch-fill"
+version = "0.3.0"
+dependencies = [
+ "rayon",
+ "topopatch-bands",
+ "topopatch-base",
+ "topopatch-disk",
+ "topopatch-mesh",
+ "topopatch-rows",
+ "topopatch-search",
+ "topopatch-shapes",
+]
+
+[[package]]
+name = "topopatch-geometry"
+version = "0.1.0"
+
+[[package]]
+name = "topopatch-mesh"
+version = "0.3.0"
+dependencies = [
+ "rayon",
+ "topopatch-base",
+]
+
+[[package]]
+name = "topopatch-rows"
+version = "0.3.0"
+dependencies = [
+ "rayon",
+ "topopatch-base",
+ "topopatch-mesh",
+ "topopatch-search",
+ "topopatch-shapes",
+]
+
+[[package]]
+name = "topopatch-search"
+version = "0.3.0"
+dependencies = [
+ "rayon",
+ "topopatch-base",
+ "topopatch-mesh",
+]
+
+[[package]]
+name = "topopatch-shapes"
+version = "0.3.0"
+dependencies = [
+ "nalgebra",
+ "rayon",
+ "topopatch-base",
+ "topopatch-geometry",
+ "topopatch-mesh",
+ "topopatch-search",
+]
+
+[[package]]
+name = "topopatch-tests"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "flate2",
  "nalgebra",
  "pyo3",
  "rayon",
- "topopatch-geometry",
+ "topopatch-analysis",
 ]
-
-[[package]]
-name = "topopatch-geometry"
-version = "0.1.0"
 
 [[package]]
 name = "typenum"

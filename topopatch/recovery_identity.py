@@ -2,6 +2,7 @@
 """Canonical exposed BMesh custom-data values for successful-state cache identity."""
 from array import array
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from hashlib import blake2b
 import json
 from typing import TYPE_CHECKING, Protocol
@@ -416,8 +417,15 @@ def owned_geometry(mesh: Mesh, snapshot: GeometryArrays | None = None) -> bytes:
     return digest.digest()
 
 
+@dataclass(frozen=True, slots=True)
+class Identity:
+    """Digests of a mesh's geometry and of its complete custom data."""
+    geometry: bytes
+    attributes: bytes
+
+
 def complete(_mesh: Mesh, bm: BMesh, *,
-             capture: Callable[[Mesh], GeometryArrays | None] | None = None) -> tuple[bytes, bytes]:
+             capture: Callable[[Mesh], GeometryArrays | None] | None = None) -> Identity:
     """Geometry and complete custom-data identity from one coherent temporary BMesh export.
 
     Unsupported native layers retain their original BMesh encoding. No layer is omitted
@@ -430,6 +438,6 @@ def complete(_mesh: Mesh, bm: BMesh, *,
     try:
         bm.to_mesh(owned)
         snapshot = None if capture is None else capture(owned)
-        return owned_geometry(owned, snapshot), attributes(bm, owned)
+        return Identity(owned_geometry(owned, snapshot), attributes(bm, owned))
     finally:
         bpy.data.meshes.remove(owned)

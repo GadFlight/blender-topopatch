@@ -2,7 +2,7 @@
 
 **GadFlight dedicates all of its Topopatch source code and documentation to the public domain under [CC0 1.0](licenses/CC0-1.0.txt).** Use any part of it for any purpose, including commercial projects. No attribution required.
 
-[**Download the CC0 source**](https://github.com/GadFlight/blender-topopatch/releases/download/v0.2.1/topopatch-source.zip) · [Get the Blender add-on](https://github.com/GadFlight/blender-topopatch/releases/latest)
+[**Download the CC0 source**](https://github.com/GadFlight/blender-topopatch/releases/download/v0.3.0/topopatch-source.zip) · [Get the Blender add-on](https://github.com/GadFlight/blender-topopatch/releases/latest)
 
 **Good mesh, troublesome patch?** Pick the part of your Blender model that needs work. Give it fresh edge flow, fit a precise circle, or smooth a stubborn kink while the rest of the model stays in place. All in Mesh Edit Mode, with the surrounding wireframe right there to judge the result.
 
@@ -10,7 +10,7 @@
 
 ## Keep the border. Rethink what’s inside.
 
-Replace a whole tangle of edges in one go. **Adaptive Fill** looks for a quad layout that follows the shape of the patch and picks up the flow of the surrounding edges. Choose from **five algorithms** with different controls over topology and density. Press **F9** to explore alternatives.
+Replace a whole tangle of edges in one go. **Adaptive Fill** looks for a quad layout that follows the shape of the patch and picks up the flow of the surrounding edges. It weighs clean rows, few poles and well-shaped faces, and the way the old interior was cut doesn’t steer the result. Choose from **five algorithms** with different controls over topology and density. Press **F9** to explore alternatives.
 
 By default, the new mesh follows the original 3D surface. You decide how closely it must fit.
 
@@ -30,7 +30,7 @@ In Edge Select, select both complete open rims and run **Topopatch**. The new fa
 
 ## Install
 
-Topopatch requires **Blender 5.2 or newer** and works independently of other add-ons.
+Topopatch requires **Blender 5.3 or newer** and works independently of other add-ons.
 
 1. Open the [latest release](https://github.com/GadFlight/blender-topopatch/releases/latest) and download **one** installer from **Assets**.
 
@@ -68,6 +68,8 @@ The **Interior** menu gives you five ways to rebuild the same selection.
 
 **Goal Shape** controls the surface. Start with **Original Surface** to follow the existing contours. Choose **Flat** for a planar cap or **Dome** for a rounded rise or depression. You can also select the closed rim of an empty hole and fill it. With no surface inside to follow, try **Flat** first.
 
+**Flat** and **Dome** reshape the surface first, then lay the new faces out on it. A selected patch with missing faces inside gets them back along with the rest of the fill.
+
 For **Topopatch → Original Surface**, **1×** aims for the typical face area just outside the patch. **2×** aims for half that area. A fixed rim limits the available fills, so check the achieved density and face count in **Adjust Last Operation**.
 
 ## More things to try
@@ -77,6 +79,7 @@ For **Topopatch → Original Surface**, **1×** aims for the typical face area j
 - **Keep the edges you like.** Run **Relax Patch** to redistribute vertices without changing their connections. Try **Relax Outward** to soften the transition into the surrounding mesh.
 - **Work on both sides.** With mesh symmetry enabled, try a patch with a matching counterpart. **Topopatch Mirror / Unmirror Selection** lets you inspect the paired selection or return to one side.
 - **Mark a patch for later.** **Patch to New Material** gives the region a distinct color and a sculpt face set. Enable **Preserve Other Materials** to keep islands of other materials inside a patch with one material along its border. Those boundaries can also guide a remesher that respects material IDs.
+- **Decide what counts as good.** Open **Scoring Weights** in the Topopatch sidebar to change what each flaw costs, from poles and bent rows to stretched faces. One button restores the defaults.
 
 ## When a patch won’t fill
 
@@ -86,6 +89,7 @@ Read the result in **Adjust Last Operation**. It tells you when Topopatch kept a
 - **Need the exact border?** Turn off **Cleanse Border**. It starts enabled and can add or remove whole faces near a difficult boundary.
 - **Odd number of border edges?** An all-quad disk needs an even border. **Allow Tris** permits a triangle so the rim can stay put.
 - **Ran out of time?** Try **Search Longer**. If the reported surface gap is too large, inspect the fit before relaxing **Surface Fit Target**.
+- **Faces already crossing?** **Repair Intersections** can separate them. It may move the rim and nearby vertices.
 
 For a [bug report](https://github.com/GadFlight/blender-topopatch/issues), include your Blender version, the installer you used, the command, its settings and a small mesh that reproduces the problem. **Checkpoint** and optional **Auto checkpoints** save full scenes locally. Review the contents before sharing.
 

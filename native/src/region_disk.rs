@@ -3,13 +3,16 @@
 //! canonical order, each with its whole regions selected, its material check and its border
 //! search; or one Density step from its selected image. Python Code Only runs the same
 //! decisions in `batch_rebuild.rebuild` and `batch_rebuild.fill_disk`.
-use super::{Attempt, Browsed, RecoverySearch, Solved, browse, mixed_faces};
+use super::{Attempt, Browsed, RecoverySearch, Refusal, Solved, browse, mixed_faces};
+use crate::fill_options::{Coarseness, Loops};
+use crate::py_errors::PyResult;
 use crate::{
     budget::Budget,
-    density_inset::DensityBrowser,
+    density_inset::{DensityBrowser, Halt, Interruption},
+    errors::{Error, Fault},
+    py_fill::SignalCheck,
     region_context::{Prepared, Problem, RegionContext, images},
     source_constraints::Maps,
-    surface_projector::SurfaceProjector,
 };
 use pyo3::prelude::*;
 use std::collections::BTreeSet;
@@ -18,21 +21,14 @@ use std::collections::BTreeSet;
 /// the Density request and the border changes the route still permits.
 pub(crate) struct DiskRequest {
     pub mode: String,
-    pub loops: Option<usize>,
-    pub goal: String,
-    pub flat_fallback: bool,
-    /// Relax Interior.
-    pub relax: bool,
-    /// The coarseness as requested; Grid at 0 keeps its smoothed winner.
-    pub coarse_spacing: usize,
-    pub automatic: bool,
-    pub guided: bool,
+    pub loops: Loops,
+    pub coarseness: Coarseness,
     pub axes: Vec<usize>,
     pub layers: usize,
     pub move_boundary: bool,
-    pub tangent: Option<bool>,
+    pub tangent: bool,
     /// The Density factor and scan.
-    pub density: Option<(f64, i32)>,
+    pub density: Option<crate::density_inset::DensityRequest>,
     pub inset: bool,
     pub cleanse: bool,
     pub adapt: bool,
@@ -41,28 +37,119 @@ pub(crate) struct DiskRequest {
     /// Shape preparation already moved the rim.
     pub moved_rim: bool,
     pub allow_tris: bool,
-    pub guide: Option<SurfaceProjector>,
     pub density_area: Option<f64>,
     pub hidden_join: bool,
-    /// The Density floor the status already holds, kept for an opening.
+    /// The Density floor the status already holds.
     pub floor: f64,
     /// A Denser or Looser step from this station, scan and known station.
-    pub walk: Option<(f64, i32, Option<f64>)>,
+    pub walk: Option<crate::density_inset::WalkRequest>,
 }
 
 /// The images a disk was planned from, the whole-region selection it was planned on when
-/// that differs from the user's, the unselected faces its regions took in with their
-/// count, whether border changes were searched, and its outcome: the search, the Density
-/// step, or the stage and exception that ended it.
-pub(crate) type DiskFilled = (
-    Vec<images::Image>,
-    Option<Prepared>,
-    Option<(usize, usize)>,
-    bool,
-    Option<Solved>,
-    Option<Browsed>,
-    Option<(&'static str, Py<PyAny>)>,
-);
+/// that differs from the user's, the unselected faces its regions took in, whether border
+/// changes were searched, and its outcome.
+pub(crate) struct DiskFilled {
+    pub images: Vec<images::Image>,
+    pub selection: Option<Prepared>,
+    pub absorbed: Option<Absorbed>,
+    pub changes: bool,
+    pub outcome: Outcome,
+}
+
+/// How a disk fill ended: its search, its Density step, or the stage and exception that
+/// ended it.
+pub(crate) enum Outcome {
+    Solved(Solved),
+    Browsed(Browsed),
+    Failed(StageFailure),
+}
+
+/// The stage that ended a disk fill and why.
+pub(crate) struct StageFailure {
+    pub stage: &'static str,
+    pub error: Halt,
+}
+
+/// `StageFailure` as Python receives it, with its exception.
+#[pyclass(name = "StageFailure", frozen, get_all, module = "_analysis")]
+pub(crate) struct FailedStage {
+    pub stage: &'static str,
+    pub error: Py<PyAny>,
+}
+
+crate::py_errors::traversed!(FailedStage: error);
+
+/// The selected faces a disk's regions took in that the user had not selected, of all the
+/// faces they select.
+#[pyclass(frozen, get_all, skip_from_py_object, module = "_analysis")]
+#[derive(Clone, Copy)]
+pub(crate) struct Absorbed {
+    pub taken: usize,
+    pub selected: usize,
+}
+
+/// A disk fill as Python receives it (`DiskFilled`): exactly one of `solved`, `browsed` and
+/// `failure` is set.
+#[pyclass(frozen, get_all, module = "_analysis")]
+pub(crate) struct DiskFill {
+    pub images: Vec<Py<crate::region_context::PyImage>>,
+    pub selection: Option<Py<crate::region_context::PyRegionContext>>,
+    pub absorbed: Option<Absorbed>,
+    pub changes: bool,
+    pub solved: Option<Py<super::SolvedSearch>>,
+    pub browsed: Option<Py<super::DensityStep>>,
+    pub failure: Option<Py<FailedStage>>,
+}
+
+crate::py_errors::traversed!(DiskFill: solved, browsed, failure);
+
+impl DiskFilled {
+    /// This fill as Python receives it. `interruption` holds the exception that
+    /// interrupted a Density step's walk, when one did: it is the stage's exception.
+    pub(crate) fn into_python<'py>(
+        self,
+        py: Python<'py>,
+        interruption: &mut SignalCheck,
+    ) -> PyResult<Bound<'py, DiskFill>> {
+        let (mut solved, mut browsed, mut failure) = (None, None, None);
+        match self.outcome {
+            Outcome::Solved(search) => solved = Some(search.into_pyobject(py)?.unbind()),
+            Outcome::Browsed(step) => browsed = Some(step.into_pyobject(py)?.unbind()),
+            Outcome::Failed(StageFailure { stage, error }) => {
+                let error = interruption.exception(py, error);
+                failure = Some(Py::new(py, FailedStage { stage, error })?);
+            }
+        }
+        Ok(Bound::new(
+            py,
+            DiskFill {
+                images: self
+                    .images
+                    .into_iter()
+                    .map(|image| Py::new(py, crate::region_context::PyImage(image)))
+                    .collect::<pyo3::PyResult<_>>()?,
+                selection: self
+                    .selection
+                    .map(|ctx| Py::new(py, crate::region_context::PyRegionContext(ctx)))
+                    .transpose()?,
+                absorbed: self.absorbed,
+                changes: self.changes,
+                solved,
+                browsed,
+                failure,
+            },
+        )?)
+    }
+}
+
+impl DiskFilled {
+    pub(crate) fn solved(&self) -> Option<&Solved> {
+        match &self.outcome {
+            Outcome::Solved(solved) => Some(solved),
+            _ => None,
+        }
+    }
+}
 
 const MOVED_RIM: &str = "This fill can preserve the material boundaries only with the original patch border positions. The border has already moved during shape preparation.";
 
@@ -74,21 +161,21 @@ const MOVED_RIM: &str = "This fill can preserve the material boundaries only wit
 /// Corner-order triangulation and relaxation are not mirror-exact either, so the other
 /// images follow in turn when it is refused. When every image is refused, the selected
 /// image's refusal is reported. A Density step plans each of its targets the same way
-/// (`browse`).
+/// (`browse`), whose walk asks `interrupted` once per density interval.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill(
     ctx: &RegionContext,
-    py: Python<'_>,
-    regions: Vec<(Vec<usize>, Vec<usize>)>,
+    interrupted: &mut Interruption<'_>,
+    regions: Vec<crate::region_context::route::Region>,
     images: Vec<images::Image>,
     maps: Maps,
     slots: Option<Vec<i32>>,
     request: &DiskRequest,
     browser: Option<&mut DensityBrowser>,
     budget: &Budget,
-) -> PyResult<DiskFilled> {
+) -> Result<DiskFilled, Fault> {
     if images.is_empty() {
-        return Err(crate::errors::Error::Invalid("A disk fill has no image").into());
+        return Err(Error::Invalid("A disk fill has no image").into());
     }
     let others = mirrored_primaries(ctx, &images);
     let order = if others.is_empty() {
@@ -98,75 +185,81 @@ pub(crate) fn fill(
     };
     if let (Some(browser), Some(walk)) = (browser, request.walk) {
         return step(
-            ctx, py, &regions, &images, order, &maps, &slots, request, browser, walk, budget,
+            ctx,
+            interrupted,
+            &regions,
+            &images,
+            order,
+            &maps,
+            &slots,
+            request,
+            browser,
+            walk,
+            budget,
         );
     }
     if order.len() == 1 {
-        let filled = match plan(ctx, py, regions, images, &slots, request)? {
-            Ok(planned) => search(ctx, py, planned, &maps, &slots, request, budget),
+        let filled = match plan(ctx, regions, images, &slots, request)? {
+            Ok(planned) => search(ctx, planned, &maps, &slots, request, budget),
             Err(refused) => refused,
         };
-        return crossing_refusal(ctx, py, filled, request, budget);
+        return crossing_refusal(ctx, filled, budget);
     }
     let mut first = None;
     for index in order {
-        let Some((regions, images)) = image_plan(ctx, py, index, &regions, &images, &maps, budget)?
+        let Some(ImagePlan { regions, images }) =
+            image_plan(ctx, index, &regions, &images, &maps, budget)?
         else {
             continue;
         };
-        let filled = match plan(ctx, py, regions, images, &slots, request)? {
-            Ok(planned) => search(ctx, py, planned, &maps, &slots, request, budget),
+        let filled = match plan(ctx, regions, images, &slots, request)? {
+            Ok(planned) => search(ctx, planned, &maps, &slots, request, budget),
             Err(refused) => refused,
         };
-        let next = match (&filled.4, &filled.6) {
-            (Some(solved), _) => next_image(py, Ok(solved), index == 0, filled.3, budget),
-            (None, Some((_, error))) => next_error(py, error, index == 0),
-            (None, None) => Next::Take,
+        let next = match &filled.outcome {
+            Outcome::Solved(solved) => next_image(Ok(solved), index == 0, filled.changes, budget),
+            Outcome::Failed(StageFailure {
+                error: Halt::Failed(error),
+                ..
+            }) => next_error(error, index == 0),
+            // Only a Density step is interrupted, and it is never one of these images.
+            Outcome::Failed(_) | Outcome::Browsed(_) => Next::Take,
         };
         match next {
-            Next::Take => return crossing_refusal(ctx, py, filled, request, budget),
+            Next::Take => return crossing_refusal(ctx, filled, budget),
             Next::Keep => first = Some(filled),
             Next::Skip => (),
         }
     }
     let filled = first.expect("the selected image is always attempted");
-    crossing_refusal(ctx, py, filled, request, budget)
+    crossing_refusal(ctx, filled, budget)
 }
 
-/// A disk search's refusal, or, for a fill that follows the selected surface, the
-/// intersections it inherits from that surface when present: those are the reason to
-/// report and repair. A reflection refusal stands, and an expired check leaves the
+/// A disk search's refusal, or the intersections already in the selected faces when there are
+/// any: those are the reason to report and repair. A reflection refusal stands, and an expired check leaves the
 /// established refusal.
 fn crossing_refusal(
     ctx: &RegionContext,
-    py: Python<'_>,
     mut filled: DiskFilled,
-    request: &DiskRequest,
     budget: &Budget,
-) -> PyResult<DiskFilled> {
-    let region = &filled.0[0].1;
-    let Some(solved) = filled.4.as_mut() else {
+) -> Result<DiskFilled, Fault> {
+    let region = &filled.images[0].faces;
+    let Outcome::Solved(solved) = &mut filled.outcome else {
         return Ok(filled);
     };
-    let reflected = solved.3.as_ref().is_none_or(|error| {
-        error
-            .bind(py)
-            .is_instance_of::<crate::errors::ReflectionError>()
-    });
-    if solved.0.is_some() || reflected || request.goal != "ORIGINAL" || region.is_empty() {
+    let reflected = solved.refusal().is_none_or(Fault::is_reflection);
+    if solved.winner.is_some() || reflected {
         return Ok(filled);
     }
     let members: BTreeSet<usize> = region.iter().copied().collect();
-    let context = filled.1.as_ref().map_or(ctx, |prepared| &prepared.0);
-    match py.detach(|| {
-        crate::region_context::untangle::crossing_evidence(context, &members, "", budget)
-    }) {
+    let context = filled.selection.as_ref().unwrap_or(ctx);
+    match crate::region_context::untangle::crossing_evidence(context, &members, "", budget) {
         // The evidence is a finding about the source, whether or not the search finished.
         Ok(Some(problem)) => {
-            solved.3 = Some(problem.exception(py).into_value(py).into_any());
-            solved.1 = false;
+            solved.refusal = Some(Refusal::Own(problem.into()));
+            solved.limited = false;
         }
-        Ok(None) | Err(crate::errors::Error::Timeout) => (),
+        Ok(None) | Err(Error::Timeout) => (),
         Err(error) => return Err(error.into()),
     }
     Ok(filled)
@@ -174,72 +267,70 @@ fn crossing_refusal(
 
 /// The finishing stage of a disk fill's winner, the fill of the stop a Density step
 /// settled on included (`region_finish.rs`). `run` finishes the fill composed on a phase
-/// from a source; the positions Relax Interior gave it are published with its own.
+/// from a source; the positions the finish gave it are published with its own.
 #[allow(clippy::type_complexity)]
 pub(crate) fn finish(
     ctx: &RegionContext,
-    py: Python<'_>,
     filled: &mut DiskFilled,
     budget: &Budget,
     run: impl Fn(
         &RegionContext,
         &RegionContext,
-        Vec<(usize, crate::Point)>,
+        Vec<crate::Position>,
         Vec<crate::region_context::fill::FinishRecord>,
-        (Option<(f64, f64)>, bool),
-        bool,
-        Option<(usize, usize)>,
-        Option<((f64, f64), (f64, f64))>,
-    ) -> Result<crate::region_context::finished::Finish, Problem>
-    + Sync,
-) -> PyResult<Option<crate::region_context::finished::Finish>> {
-    let (_, selection, _, _, solved, browsed, _) = filled;
-    let solved = match (solved.as_mut(), browsed.as_mut()) {
-        (Some(solved), _) => solved,
-        (None, Some(browsed)) => match browsed.0.as_mut() {
-            Some((_, solved)) => solved,
+        crate::region_context::finished::SurfaceFit,
+        usize,
+        Option<crate::density_inset::FaceCounts>,
+        Option<crate::density_inset::SizeChange>,
+    ) -> Result<crate::region_context::finished::Finish, Problem>,
+) -> Result<Option<crate::region_context::finished::Finish>, Fault> {
+    let selection = &filled.selection;
+    let solved = match &mut filled.outcome {
+        Outcome::Solved(solved) => solved,
+        Outcome::Browsed(step) => match step.chosen.as_mut() {
+            Some(chosen) => &mut chosen.fill,
             None => return Ok(None),
         },
-        (None, None) => return Ok(None),
+        Outcome::Failed(_) => return Ok(None),
     };
-    let slots = solved.5.as_ref().map(|materials| materials.0.clone());
-    let Some(winner) = solved.0.as_mut() else {
+    let slots = solved
+        .materials
+        .as_ref()
+        .map(|materials| materials.slots.clone());
+    let Some(winner) = solved.winner.as_mut() else {
         return Ok(None);
     };
     let source = winner
-        .0
-        .0
+        .prepared
         .as_ref()
-        .map(|(prepared, _)| &prepared.0)
-        .or(selection.as_ref().map(|prepared| &prepared.0))
+        .or(selection.as_ref())
         .unwrap_or(ctx);
     let records = winner
-        .3
+        .records
         .iter()
-        .map(|record| (record.1.iter().copied().collect(), slots.clone(), record.7))
-        .collect();
-    let fit = &winner.5;
-    let sizes = winner.6;
-    let mut finish = py
-        .detach(|| {
-            run(
-                source,
-                &winner.1.6,
-                winner.2.clone(),
-                records,
-                (fit.10, fit.11),
-                winner.4.4,
-                sizes.map(|sizes| (sizes.2, sizes.3)),
-                sizes.map(|sizes| (sizes.0, sizes.1)),
-            )
+        .map(|record| crate::region_context::fill::FinishRecord {
+            donors: record.faces.iter().copied().collect(),
+            slots: slots.clone(),
+            selected: record.selected,
         })
-        .map_err(|problem| problem.exception(py))?;
-    winner.2.extend(finish.moved.iter().copied());
+        .collect();
+    let density = winner.density;
+    let mut finish = run(
+        source,
+        winner.composition.context_ref(),
+        winner.moved.clone(),
+        records,
+        winner.status.surface,
+        winner.footprint.added + winner.footprint.preserved,
+        density.map(|density| density.counts),
+        density.map(|density| density.sizes),
+    )?;
+    winner.moved.extend(finish.moved.iter().copied());
     finish.record(
-        &winner.1.6,
-        &winner.2,
+        winner.composition.context_ref(),
+        &winner.moved,
         crate::candidate_audit::Evidence(
-            crate::candidate_audit::Journal::parents(&winner.3).collect(),
+            crate::recovery_disk::record_parents(&winner.records).collect(),
         ),
         slots.as_deref().unwrap_or_default(),
         budget,
@@ -247,35 +338,51 @@ pub(crate) fn finish(
     Ok(Some(finish))
 }
 
+/// The selected regions and their mirror images when a disk plans from one image.
+struct ImagePlan {
+    regions: Vec<crate::region_context::route::Region>,
+    images: Vec<images::Image>,
+}
+
 /// The regions and images of the disk planned from `images[index]`, or none when that
 /// image's footprint is refused or time-limited.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn image_plan(
     ctx: &RegionContext,
-    py: Python<'_>,
     index: usize,
-    regions: &[(Vec<usize>, Vec<usize>)],
+    regions: &[crate::region_context::route::Region],
     images: &[images::Image],
     maps: &Maps,
     budget: &Budget,
-) -> PyResult<Option<(Vec<(Vec<usize>, Vec<usize>)>, Vec<images::Image>)>> {
+) -> Result<Option<ImagePlan>, Problem> {
     if index == 0 {
-        return Ok(Some((regions.to_vec(), images.to_vec())));
+        return Ok(Some(ImagePlan {
+            regions: regions.to_vec(),
+            images: images.to_vec(),
+        }));
     }
     let image = &images[index];
-    let rim: BTreeSet<usize> = image.0.iter().copied().collect();
-    let swapped: Vec<_> = std::iter::once((image.0.clone(), image.1.clone()))
-        .chain(
-            regions
-                .iter()
-                .filter(|(ring, _)| ring.iter().copied().collect::<BTreeSet<_>>() != rim)
-                .cloned(),
-        )
-        .collect();
-    match py.detach(|| images::replacement(ctx, swapped.clone(), maps, budget)) {
-        Ok(found) => Ok(Some((swapped, found))),
+    let rim: BTreeSet<usize> = image.ring.iter().copied().collect();
+    let swapped: Vec<_> = std::iter::once(crate::region_context::route::Region {
+        ring: image.ring.clone(),
+        faces: image.faces.clone(),
+    })
+    .chain(
+        regions
+            .iter()
+            .filter(|crate::region_context::route::Region { ring, .. }| {
+                ring.iter().copied().collect::<BTreeSet<_>>() != rim
+            })
+            .cloned(),
+    )
+    .collect();
+    match images::replacement(ctx, swapped.clone(), maps, budget) {
+        Ok(found) => Ok(Some(ImagePlan {
+            regions: swapped,
+            images: found,
+        })),
         Err(problem) if retried(&problem) => Ok(None),
-        Err(problem) => Err(problem.exception(py)),
+        Err(problem) => Err(problem),
     }
 }
 
@@ -283,102 +390,120 @@ fn image_plan(
 #[allow(clippy::too_many_arguments)]
 fn step(
     ctx: &RegionContext,
-    py: Python<'_>,
-    regions: &[(Vec<usize>, Vec<usize>)],
+    interrupted: &mut Interruption<'_>,
+    regions: &[crate::region_context::route::Region],
     images: &[images::Image],
     order: Vec<usize>,
     maps: &Maps,
     slots: &Option<Vec<i32>>,
     request: &DiskRequest,
     browser: &mut DensityBrowser,
-    (station, scan, known): (f64, i32, Option<f64>),
+    crate::density_inset::WalkRequest {
+        station,
+        direction,
+        known,
+    }: crate::density_inset::WalkRequest,
     budget: &Budget,
-) -> PyResult<DiskFilled> {
-    let mut plans: Vec<(bool, Planned)> = Vec::new();
+) -> Result<DiskFilled, Fault> {
+    /// A planned image footprint; `selected` marks the selection's own image.
+    struct ImagePlanned {
+        selected: bool,
+        planned: Planned,
+    }
+    let mut plans: Vec<ImagePlanned> = Vec::new();
     for index in order {
-        let Some((regions, images)) = image_plan(ctx, py, index, regions, images, maps, budget)?
+        let Some(ImagePlan { regions, images }) =
+            image_plan(ctx, index, regions, images, maps, budget)?
         else {
             continue;
         };
-        match plan(ctx, py, regions, images, slots, request)? {
-            Ok(planned) => plans.push((index == 0, planned)),
+        match plan(ctx, regions, images, slots, request)? {
+            Ok(planned) => plans.push(ImagePlanned {
+                selected: index == 0,
+                planned,
+            }),
             Err(refused) if index == 0 => return Ok(refused),
             Err(_) => (),
         }
     }
     let selected = plans
         .iter()
-        .position(|(selected, _)| *selected)
+        .position(|plan| plan.selected)
         .expect("the selected image is always planned");
-    let first = &plans[0].1;
-    let region = &first.images[0].1;
+    let first = &plans[0].planned;
+    let region = &first.images[0].faces;
     // The quad bound holds only while every trial keeps the selected border.
     let groups: BTreeSet<BTreeSet<usize>> = first
         .images
         .iter()
-        .map(|image| image.1.iter().copied().collect())
+        .map(|image| image.faces.iter().copied().collect())
         .collect();
     let floor = if region.is_empty() {
         request.floor
     } else {
-        (first.images[0].0.len() / 2).saturating_sub(1) as f64 * groups.len() as f64
+        (first.images[0].ring.len() / 2).saturating_sub(1) as f64 * groups.len() as f64
             / groups.iter().map(|faces| faces.len()).sum::<usize>() as f64
     };
     let changes = first.changes;
     let attempts: Vec<Attempt<'_>> = plans
         .iter()
-        .map(|(selected, planned)| Attempt {
+        .map(|ImagePlanned { selected, planned }| Attempt {
             context: planned.context(ctx),
-            faces: planned.images[0].1.iter().copied().collect(),
+            faces: planned.images[0].faces.iter().copied().collect(),
             regions: planned.regions.clone(),
             selected: *selected,
         })
         .collect();
     let walked = browse(
-        plans[selected].1.context(ctx),
-        py,
+        plans[selected].planned.context(ctx),
+        interrupted,
         browser,
         &attempts,
         maps.clone(),
         slots.clone(),
-        (station, scan, known),
-        (!request.cleanse && !request.adapt, floor),
+        crate::density_inset::WalkRequest {
+            station,
+            direction,
+            known,
+        },
+        crate::band_recovery::DensityFloor {
+            fixed_border: !request.cleanse && !request.adapt,
+            floor,
+        },
         budget.remaining(),
         request.plan(),
-        (
-            request.axes.clone(),
-            request.layers,
-            request.move_boundary,
-            request.tangent,
+        super::FillFinish {
+            axes: request.axes.clone(),
+            layers: request.layers,
+            move_boundary: request.move_boundary,
+            tangent: request.tangent,
             changes,
-            false,
-            request.allow_tris,
-        ),
+            allow_tris: request.allow_tris,
+        },
         request.adapt,
-        request.guide.clone(),
-        request.density_area,
+        request.density_area.filter(|_| request.inset),
         request.hidden_join,
     );
     drop(attempts);
     Ok(match walked {
-        Ok((chosen, bounded, tried, refusals, limited, minimum, expired, rejected)) => {
-            let (index, chosen) = match chosen {
-                Some((target, (solved, index))) => (index, Some((target, solved))),
-                None => (selected, None),
-            };
-            let browsed = (
-                chosen, bounded, tried, refusals, limited, minimum, expired, rejected,
-            );
-            plans.swap_remove(index).1.filled(None, Some(browsed), None)
+        Ok(walk) => {
+            let index = walk
+                .chosen
+                .as_ref()
+                .map_or(selected, |chosen| chosen.fill.attempt);
+            let browsed = walk.map(|attempted| attempted.solved);
+            plans
+                .swap_remove(index)
+                .planned
+                .filled(Outcome::Browsed(browsed))
         }
-        Err(error) => plans.swap_remove(selected).1.filled(
-            None,
-            None,
-            Some((
-                "searching for another usable density",
-                error.into_value(py).into_any(),
-            )),
-        ),
+        Err(error) => plans
+            .swap_remove(selected)
+            .planned
+            .filled(Outcome::Failed(StageFailure {
+                stage: "searching for another usable density",
+                error,
+            })),
     })
 }
 
@@ -397,12 +522,9 @@ fn retried(problem: &Problem) -> bool {
     )
 }
 
-/// An exception Python reports as an internal error rather than a refusal or time limit.
-fn internal(py: Python<'_>, error: &Py<PyAny>) -> bool {
-    let error = error.bind(py);
-    !(error.is_instance_of::<crate::errors::SolveError>()
-        || error.is_instance_of::<crate::errors::ReflectionError>()
-        || error.is_instance_of::<pyo3::exceptions::PyTimeoutError>())
+/// A failure Python reports as an internal error rather than a refusal or time limit.
+fn internal(error: &Fault) -> bool {
+    !(error.is_refusal() || error.is_timeout())
 }
 
 /// What one image's search means for the images after it.
@@ -419,46 +541,36 @@ pub(crate) enum Next {
 /// selected image's refusal lets the other images try and its time limit does not;
 /// another image's refusal or time limit moves on.
 pub(crate) fn next_image(
-    py: Python<'_>,
-    searched: Result<&Solved, &PyErr>,
+    searched: Result<&Solved, &Fault>,
     selected: bool,
     changes: bool,
     budget: &Budget,
 ) -> Next {
     let solved = match searched {
         Ok(solved) => solved,
-        Err(error) => {
-            return next_error(py, &error.value(py).clone().into_any().unbind(), selected);
-        }
+        Err(error) => return next_error(error, selected),
     };
-    if solved.0.is_some() {
+    if solved.winner.is_some() {
         return Next::Take;
     }
-    let (limited, refusal) = (solved.1, &solved.3);
+    let (limited, refusal) = (solved.limited, solved.refusal());
     if !selected {
-        return if refusal.as_ref().is_some_and(|error| internal(py, error)) {
+        return if refusal.is_some_and(internal) {
             Next::Take
         } else {
             Next::Skip
         };
     }
     let refused = match refusal {
-        Some(error) => {
-            let error = error.bind(py);
-            error.is_instance_of::<crate::errors::ReflectionError>()
-                || error.is_instance_of::<crate::errors::SolveError>() && !(limited && changes)
-        }
+        Some(error) => error.is_reflection() || error.is_solve() && !(limited && changes),
         None => !limited && !budget.expired(),
     };
     if refused { Next::Keep } else { Next::Take }
 }
 
-/// How an exception that ended one image's attempt ends the order.
-fn next_error(py: Python<'_>, error: &Py<PyAny>, selected: bool) -> Next {
-    let bound = error.bind(py);
-    let refused = bound.is_instance_of::<crate::errors::SolveError>()
-        || bound.is_instance_of::<crate::errors::ReflectionError>();
-    match (selected, refused, internal(py, error)) {
+/// How a failure that ended one image's attempt ends the order.
+fn next_error(error: &Fault, selected: bool) -> Next {
+    match (selected, error.is_refusal(), internal(error)) {
         (true, true, _) => Next::Keep,
         (true, false, _) | (false, _, true) => Next::Take,
         (false, _, false) => Next::Skip,
@@ -469,33 +581,26 @@ fn next_error(py: Python<'_>, error: &Py<PyAny>, selected: bool) -> Next {
 /// selection it is planned on when that differs from the user's, the unselected faces
 /// its regions took in with their count, and whether border changes are searched.
 struct Planned {
-    regions: Vec<(Vec<usize>, Vec<usize>)>,
+    regions: Vec<crate::region_context::route::Region>,
     images: Vec<images::Image>,
     selection: Option<Prepared>,
-    absorbed: Option<(usize, usize)>,
+    absorbed: Option<Absorbed>,
     changes: bool,
 }
 
 impl Planned {
     fn context<'a>(&'a self, ctx: &'a RegionContext) -> &'a RegionContext {
-        self.selection.as_ref().map_or(ctx, |prepared| &prepared.0)
+        self.selection.as_ref().map_or(ctx, |prepared| prepared)
     }
 
-    fn filled(
-        self,
-        solved: Option<Solved>,
-        browsed: Option<Browsed>,
-        failure: Option<(&'static str, Py<PyAny>)>,
-    ) -> DiskFilled {
-        (
-            self.images,
-            self.selection,
-            self.absorbed,
-            self.changes,
-            solved,
-            browsed,
-            failure,
-        )
+    fn filled(self, outcome: Outcome) -> DiskFilled {
+        DiskFilled {
+            images: self.images,
+            selection: self.selection,
+            absorbed: self.absorbed,
+            changes: self.changes,
+            outcome,
+        }
     }
 }
 
@@ -503,62 +608,63 @@ impl Planned {
 /// borders and select its whole regions.
 fn plan(
     ctx: &RegionContext,
-    py: Python<'_>,
-    regions: Vec<(Vec<usize>, Vec<usize>)>,
+    regions: Vec<crate::region_context::route::Region>,
     images: Vec<images::Image>,
     slots: &Option<Vec<i32>>,
     request: &DiskRequest,
-) -> PyResult<Result<Planned, DiskFilled>> {
-    let region = &images[0].1;
+) -> Result<Result<Planned, DiskFilled>, Error> {
+    let region = &images[0].faces;
     let mixed = slots.as_ref().is_some_and(|slots| {
         images
             .iter()
-            .any(|image| mixed_faces(slots, image.1.iter().copied()))
+            .any(|image| mixed_faces(slots, image.faces.iter().copied()))
     });
     let changes = request.cleanse
         && !region.is_empty()
-        && !mixed
         && !request.prepared
         && (request.density.is_none() || request.inset);
     if mixed && request.moved_rim {
-        let error = Problem::message(MOVED_RIM).exception(py).into_value(py);
-        return Ok(Err((
+        return Ok(Err(DiskFilled {
             images,
-            None,
-            None,
+            selection: None,
+            absorbed: None,
             changes,
-            None,
-            None,
-            Some(("preparing the fill search", error.into_any())),
-        )));
+            outcome: Outcome::Failed(StageFailure {
+                stage: "preparing the fill search",
+                error: Halt::from(Problem::message(MOVED_RIM)),
+            }),
+        }));
     }
     // The search plans every region face as selected; a mirrored copy stays unselected,
     // as it was. A border given as an edge loop has no selected face, and then the first
     // region is the one it encloses.
-    let chosen = &ctx.flags.selected_faces;
+    let chosen = &ctx.flags.selected.faces;
     let selected: BTreeSet<usize> = images
         .iter()
-        .filter(|image| image.3)
-        .flat_map(|image| image.1.iter().copied())
+        .filter(|image| image.selected)
+        .flat_map(|image| image.faces.iter().copied())
         .collect();
     let taken = selected.iter().filter(|&&f| chosen[f] == 0).count();
-    let absorbed = (0 < taken && taken < selected.len()).then_some((taken, selected.len()));
+    let absorbed = (0 < taken && taken < selected.len()).then_some(Absorbed {
+        taken,
+        selected: selected.len(),
+    });
     let mut picked: Vec<&images::Image> = images
         .iter()
-        .filter(|image| image.1.iter().any(|&f| chosen[f] != 0))
+        .filter(|image| image.faces.iter().any(|&f| chosen[f] != 0))
         .collect();
     if picked.is_empty() {
         picked.push(&images[0]);
     }
     let whole: BTreeSet<usize> = picked
         .iter()
-        .flat_map(|image| image.1.iter().copied())
+        .flat_map(|image| image.faces.iter().copied())
         .collect();
     let selection = if whole.iter().all(|&f| chosen[f] != 0) {
         None
     } else {
         let faces: Vec<i32> = whole.iter().map(|&f| f as i32).collect();
-        Some(py.detach(|| ctx.prepared_owned(&[], &faces, false, false))?)
+        Some(ctx.prepared_owned(&[], &faces, false, false)?)
     };
     Ok(Ok(Planned {
         regions,
@@ -572,63 +678,47 @@ fn plan(
 /// Search the borders of a planned disk.
 fn search(
     ctx: &RegionContext,
-    py: Python<'_>,
     planned: Planned,
     maps: &Maps,
     slots: &Option<Vec<i32>>,
     request: &DiskRequest,
     budget: &Budget,
 ) -> DiskFilled {
-    let created = py.detach(|| {
-        RecoverySearch::new(
-            planned.context(ctx),
-            planned.images[0].1.iter().copied().collect(),
-            planned.regions.clone(),
-            maps.clone(),
-            Budget::start(budget.remaining()),
-            true,
-            slots.clone(),
-            request.hidden_join,
-        )
-    });
+    let created = RecoverySearch::new(
+        planned.context(ctx),
+        planned.images[0].faces.iter().copied().collect(),
+        planned.regions.clone(),
+        maps.clone(),
+        Budget::start(budget.remaining()),
+        true,
+        slots.clone(),
+        request.hidden_join,
+    );
     let mut search = match created {
         Ok(search) => search,
         Err(problem) => {
-            let error = problem.exception(py).into_value(py).into_any();
-            return planned.filled(None, None, Some(("preparing the fill search", error)));
+            return planned.filled(Outcome::Failed(StageFailure {
+                stage: "preparing the fill search",
+                error: problem.into(),
+            }));
         }
     };
-    // An unmirrored manual coarseness or Simple Fill on Original Surface compares its
-    // layouts as fitted, so smoothing cannot change which one wins.
-    let relax_winner = request.relax
-        && request.goal == "ORIGINAL"
-        && request.density.is_none()
-        && !request.automatic
-        && maps.is_empty()
-        && request.axes.is_empty()
-        && (request.mode == "ADAPTIVE" || request.mode == "GRID" && request.coarse_spacing == 0)
-        && !request.prepared;
-    let (mode, loops, goal, flat_fallback, relax, spacing, automatic, guided) = request.plan();
-    let solved = search.solve(
-        py,
+    let super::FillPlan {
         mode,
         loops,
-        goal,
-        flat_fallback,
-        false,
-        relax,
-        spacing,
-        automatic,
-        guided,
+        coarseness,
+    } = request.plan();
+    let solved = search.solve(
+        mode,
+        loops,
+        coarseness,
         request.axes.clone(),
         request.layers,
         request.move_boundary,
         request.tangent,
         request.density,
-        request.guide.clone(),
         true,
         planned.changes,
-        relax_winner,
         request.allow_tris,
         // Alt Density compares rectangular and banded layouts instead of inset rings.
         request.density.is_some() && !request.inset,
@@ -636,28 +726,22 @@ fn search(
         request.density_area,
     );
     match solved {
-        Ok(solved) => planned.filled(Some(solved), None, None),
-        Err(error) => planned.filled(
-            None,
-            None,
-            Some(("searching for a fill", error.into_value(py).into_any())),
-        ),
+        Ok(solved) => planned.filled(Outcome::Solved(solved)),
+        Err(error) => planned.filled(Outcome::Failed(StageFailure {
+            stage: "searching for a fill",
+            error: error.into(),
+        })),
     }
 }
 
 impl DiskRequest {
-    /// How each disk is planned (`FillPlan`).
+    /// How each disk is planned.
     fn plan(&self) -> super::FillPlan {
-        (
-            self.mode.clone(),
-            self.loops,
-            self.goal.clone(),
-            self.flat_fallback,
-            self.relax,
-            self.coarse_spacing.max(1),
-            self.automatic,
-            self.guided,
-        )
+        super::FillPlan {
+            mode: self.mode.clone(),
+            loops: self.loops,
+            coarseness: self.coarseness,
+        }
     }
 }
 /// The images of a disk that can be planned from in place of the first, by index.
@@ -667,10 +751,16 @@ impl DiskRequest {
 /// copies conform to, and a plan from another image would move it instead.
 fn mirrored_primaries(ctx: &RegionContext, images: &[images::Image]) -> Vec<usize> {
     let first = &images[0];
-    let own: BTreeSet<usize> = first.1.iter().copied().collect();
-    let mut seen = vec![first.0.iter().copied().collect::<BTreeSet<_>>()];
+    let own: BTreeSet<usize> = first.faces.iter().copied().collect();
+    let mut seen = vec![first.ring.iter().copied().collect::<BTreeSet<_>>()];
     let mut found = Vec::new();
-    for (index, (ring, faces, mask, _)) in images.iter().enumerate().skip(1) {
+    for (
+        index,
+        crate::region_context::images::Image {
+            ring, faces, mask, ..
+        },
+    ) in images.iter().enumerate().skip(1)
+    {
         let key: BTreeSet<usize> = ring.iter().copied().collect();
         if seen.contains(&key) || faces.iter().any(|f| own.contains(f)) {
             continue;
@@ -680,8 +770,8 @@ fn mirrored_primaries(ctx: &RegionContext, images: &[images::Image]) -> Vec<usiz
         if mask.count_ones() % 2 == 1 {
             rim.reverse();
         }
-        let reflects = rim.len() == first.0.len()
-            && first.0.iter().zip(&rim).all(|(&a, &b)| {
+        let reflects = rim.len() == first.ring.len()
+            && first.ring.iter().zip(&rim).all(|(&a, &b)| {
                 let (a, b) = (ctx.point(a), ctx.point(b));
                 (0..3).all(|axis| {
                     let mut p = f64::from(a[axis]);
@@ -707,10 +797,14 @@ fn canonical_order(
 ) -> Vec<usize> {
     let candidates: Vec<usize> = std::iter::once(0).chain(others).collect();
     let axes: Vec<usize> = (0..3)
-        .filter(|&axis| candidates.iter().any(|&i| images[i].2 & (1 << axis) != 0))
+        .filter(|&axis| {
+            candidates
+                .iter()
+                .any(|&i| images[i].mask & (1 << axis) != 0)
+        })
         .collect();
     let side = |index: usize| -> Vec<bool> {
-        let ring = &images[index].0;
+        let ring = &images[index].ring;
         axes.iter()
             .map(|&axis| {
                 let sum: f64 = ring.iter().map(|&v| f64::from(ctx.point(v)[axis])).sum();

@@ -19,21 +19,33 @@ from . import symmetry
 from . import preferences
 from . import analysis_engine
 from .analysis_engine import using_native
-from .batch_regions import largest_patch
+from .batch_region_input import largest_selection
+from .batch_regions import Selection
 from . import operation_ui
 from collections.abc import Mapping
-from .batch_data import Flags, Integers, MeshData
+from .batch_arrays import MirrorRows, axis_maps
+from .batch_data import Domain, Flags, MeshData, SelectMode, integer_list
 from .diagnostics import is_native_panic, panic_message
 from .mesh_utils import (INTERNAL_ERROR, RefusedInput, RegistrationOption, SELECTION_FLAGS, deselect_all,
                          deselect_rows, edit_mesh)
 
 
+@dataclass(frozen=True)
+class Settings:
+    """What a retained plan was made for: the mirror axes, whether Topology Mirror is on,
+    the select mode and whether the Rust helper planned it."""
+    axes: tuple[int, ...]
+    topology: bool
+    mode: SelectMode
+    native: bool
+
+
 @dataclass
 class Retained:
     source: mesh_snapshot.Snapshot
-    settings: tuple[tuple[int, ...], bool, tuple[bool, ...], bool]
+    settings: Settings
     plan: batch_mirror.Plan
-    maps: dict[int, Integers]
+    maps: dict[int, MirrorRows]
 
 
 _retained: dict[int, Retained] = {}
@@ -92,37 +104,36 @@ def acquire(context: Context, source: mesh_snapshot.Snapshot) -> Retained:
         (obj.use_mesh_mirror_x, obj.use_mesh_mirror_y, obj.use_mesh_mirror_z)) if enabled)
     if not axes:
         raise symmetry.SymmetryError('Enable a mesh symmetry axis to mirror the selection.')
-    settings = (axes, obj.data.use_mirror_topology,
-                tuple(context.tool_settings.mesh_select_mode), using_native())
+    settings = Settings(axes, obj.data.use_mirror_topology,
+                        SelectMode.from_tool(context.tool_settings.mesh_select_mode), using_native())
     retained = _retained.get(obj.session_uid)
     reuse_maps = (retained is not None and retained.settings == settings
                   and same_topology(retained.source, source)
                   and np.array_equal(retained.source.flags['.hide_vert'],
                                      source.flags['.hide_vert']))
     if reuse_maps and retained is not None:
-        if settings[1]:
+        if settings.topology:
             reuse_maps = same_geometry(retained.source, source)
-        relevant = [name for enabled, suffix in zip(settings[2], ('vert', 'edge', 'poly'),
-                                                   strict=True) if enabled
-                    for name in ('.select_' + suffix, '.hide_' + suffix)]
+        relevant = [name for domain in Domain if settings.mode.enabled(domain)
+                    for name in ('.select_' + domain.suffix, '.hide_' + domain.suffix)]
         if reuse_maps and all(np.array_equal(retained.source.flags[name], source.flags[name])
                               for name in relevant):
             return replace(retained, source=source)
     data = MeshData(source)
-    if reuse_maps and retained is not None and not settings[1]:
+    if reuse_maps and retained is not None and not settings.topology:
         maps = retained.maps
-    elif settings[1]:
+    elif settings.topology:
         # Blender owns distorted Topology Mirror correspondence; only unresolved axes reach
         # its decoder, and no BMesh or callback into Blender survives acquisition.
-        maps = dict(symmetry.topology_rows(context, data, axes, None))
+        maps = axis_maps(symmetry.topology_rows(context, data, axes, None))
     else:
         captured = batch_symmetry.exact_maps(data, axes, symmetry.MIRROR_DISTANCE, None)
         maps = {axis: mapping for axis, mapping in captured.items() if mapping is not None}
         missing = tuple(axis for axis in axes if axis not in maps)
         if missing:
-            maps.update(batch_symmetry.geometric_maps(data, missing, symmetry.MIRROR_DISTANCE,
-                                                      None))
-    result = batch_mirror.plan(data, {axis: maps[axis] for axis in axes}, settings[2])
+            maps.update(axis_maps(batch_symmetry.geometric_maps(
+                data, missing, symmetry.MIRROR_DISTANCE, None)))
+    result = batch_mirror.plan(data, {axis: maps[axis] for axis in axes}, settings.mode)
     return Retained(source, settings, result, maps)
 
 
@@ -130,28 +141,28 @@ def apply(mesh: Mesh, selected: batch_mirror.Selection,
           current: Mapping[str, Flags] | None = None) -> bool:
     """Publish the planned selection; `current` is the captured selection the mesh still has."""
     bm = bmesh.from_edit_mesh(mesh)
+    domains = ((bm.verts, selected.vertices, '.select_vert'),
+               (bm.edges, selected.edges, '.select_edge'),
+               (bm.faces, selected.faces, '.select_poly'))
     can_be_unchanged = False
     if current is not None:
-        selected_before = [current[name] for name in SELECTION_FLAGS]
-        can_be_unchanged = all(all(flags.item(row) for row in rows)
-                               for flags, rows in zip(selected_before, selected, strict=True))
-        if can_be_unchanged and all(np.count_nonzero(flags) == len(rows)
-                                   for flags, rows in zip(selected_before, selected, strict=True)):
+        can_be_unchanged = all(all(current[name].item(row) for row in rows)
+                               for _, rows, name in domains)
+        if can_be_unchanged and all(np.count_nonzero(current[name]) == len(rows)
+                                   for _, rows, name in domains):
             return False
-    else:
-        selected_before = []
     if current is None:
         deselect_all(bm)
     else:
         deselect_rows(bm, current)
-    for elements, indices in zip((bm.verts, bm.edges, bm.faces), selected, strict=True):
+    for elements, indices, _ in domains:
         elements.ensure_lookup_table()
         for index in indices:
             elements[index].select_set(True)
     bm.select_flush_mode()
-    if can_be_unchanged and all(
-            all(element.select == flags.item(row) for row, element in enumerate(elements))
-            for elements, flags in zip((bm.verts, bm.edges, bm.faces), selected_before, strict=True)):
+    if current is not None and can_be_unchanged and all(
+            all(element.select == current[name].item(row) for row, element in enumerate(elements))
+            for elements, _, name in domains):
         return False
     bm.select_history.clear()
     bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
@@ -171,20 +182,22 @@ class SelectLargestPatch(Operator):
     def execute(self, context: Context) -> OperatorResult:
         mesh = edit_mesh(context)
         source = mesh_snapshot.capture_prepared(bmesh.from_edit_mesh(mesh), mesh.session_uid)
-        domain = max(i for i, active in enumerate(context.tool_settings.mesh_select_mode) if active)
+        domain = SelectMode.from_tool(context.tool_settings.mesh_select_mode).highest
         settings = preferences.addon_preferences(context)
         previous = analysis_engine.enabled
         try:
             if settings is not None:
                 analysis_engine.allow_native(not settings.python_only)
-            rows = largest_patch(MeshData(source), domain)
+            flags = largest_selection(Selection(MeshData(source)), domain).data.source.flags
         finally:
             analysis_engine.allow_native(previous)
+        rows = integer_list(np.flatnonzero(flags['.select_'+domain.suffix]
+                                           & ~flags['.hide_'+domain.suffix]).astype(np.int32))
         if not rows:
             self.report({'INFO'}, 'No selected patch on the active mesh.')
             return {'CANCELLED'}
-        selection: batch_mirror.Selection = set(), set(), set()
-        selection[domain].update(rows)
+        selection = batch_mirror.Selection()
+        selection.of(domain).update(rows)
         return {'FINISHED'} if apply(mesh, selection, source.flags) else {'CANCELLED'}
 
 
@@ -244,7 +257,7 @@ class MirrorSelection(Operator):
                     item = acquire(context, source)
                 plans.append((obj.data, item))
                 retained[obj.session_uid] = item
-            if not plans or not any(any(item.plan.complete) for _, item in plans):
+            if not plans or not any(item.plan.complete.any() for _, item in plans):
                 raise symmetry.SymmetryError('Select mesh elements to mirror or unmirror.')
         except RefusedInput as error:
             self.action = str(error)

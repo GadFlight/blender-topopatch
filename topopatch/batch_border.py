@@ -1,49 +1,51 @@
 # SPDX-License-Identifier: CC0-1.0
 """Owned completed-patch surroundings, including cached fills and source correspondence."""
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cached_property
 import numpy as np
 from mathutils import Vector
 from mathutils.kdtree import KDTree
 from .analysis_engine import NativeSourceConstraints
-from .batch_arrays import Flags, Floats, FloatVector, Integers, integer_list
+from .batch_arrays import (axis_maps, CREATED, Flags, Floats, FloatVector, integer_list, Integers,
+                           Maps, SourceRows, Unpaired, UNPAIRED)
 from .batch_data import MeshData
 from . import batch_bands as bands
 from . import batch_outward as outward
 from . import batch_reflection as reflections
 from . import batch_surroundings as surroundings
 from . import batch_relaxation as relaxation
-from . import geometry, physical_relax
+from . import crossings, geometry, physical_relax
 from . import symmetry
-from . import batch_constraints as constraints_input
 
-type Counterpart = Callable[[int, int], int | None]
+type Counterpart = Callable[[int, int], int | Unpaired]
 
 
 @dataclass(frozen=True)
 class Correspondence:
-    maps: tuple[tuple[int,Integers],...]
-    originals: Integers | None = None
+    maps: Maps
+    originals: SourceRows | None = None
     owner: NativeSourceConstraints | None = None
 
     @cached_property
     def copies(self) -> dict[int,int]:
         return ({} if self.originals is None else
-                {old:row for row,old in enumerate(integer_list(self.originals)) if old>=0})
+                {old:row for row,old in self.originals.pairs().items()})
 
-    def __call__(self, vertex: int, axis: int) -> int | None:
-        mapping = dict(self.maps)[axis]
+    def __call__(self, vertex: int, axis: int) -> int | Unpaired:
+        """The phase row of a phase vertex's mirror partner, `UNPAIRED` when the fill created
+        the vertex or removed its partner."""
+        mapping = axis_maps(self.maps)[axis]
         if self.originals is None:
-            other = mapping.item(vertex)
-            if other<0:
+            other = mapping.get(vertex)
+            if other is UNPAIRED:
                 raise symmetry.SymmetryError('The surroundings contain a vertex without a mirror.')
             return other
-        old = self.originals.item(vertex)
-        if old<0:
-            return None
-        other = mapping.item(old)
-        return self.copies.get(other) if other>=0 else None
+        old = self.originals.get(vertex)
+        if old is CREATED:
+            return UNPAIRED
+        other = mapping.get(old)
+        return UNPAIRED if other is UNPAIRED else self.copies.get(other, UNPAIRED)
 
 
 def folded(data: MeshData, faces: list[int], positions: Floats) -> set[int]:
@@ -81,6 +83,13 @@ def validate_coordinates(data: MeshData, positions: dict[int, Vector],
             + 'Try a gentler shape or a replacement operation.')
 
 
+@dataclass(frozen=True)
+class OriginalSource:
+    """The mesh a phase was built from, and each phase vertex's row in it."""
+    data: MeshData
+    rows: SourceRows
+
+
 @dataclass
 class Border:
     data: MeshData
@@ -95,7 +104,7 @@ class Border:
 
     def plan(self, deadline: float | None, tangent: bool,
              rejected: surroundings.Rejected | surroundings.Reference | None = None, *,
-             original: tuple[MeshData,Integers] | None = None, passes: int | None = None
+             original: OriginalSource | None = None, passes: int | None = None
              ) -> dict[int, Vector]:
         if not len(self.movable):
             return {}
@@ -103,10 +112,9 @@ class Border:
         source = data.source.positions
         surface = None
         if original is not None:
-            original_mesh,original_rows = original
-            retained = original_rows[self.movable]
+            original_mesh,original_rows = original.data,original.rows
             original_mesh.index()
-            incident = original_mesh.affected(np.asarray(retained[retained>=0],dtype=np.int32))
+            incident = original_mesh.affected(original_rows.matches_at(self.movable).partners)
             if not len(incident):
                 return {}
             original_faces = [original_mesh.corners(f) for f in integer_list(incident)]
@@ -131,30 +139,23 @@ class Border:
         corners = [np.searchsorted(scope, face).astype(np.int32) for face in polygons]
         projector = self.reflection
         if projector is not None:
-            projector = replace(projector,
-                orbits={rows[v]: tuple((rows[other], mask) for other, mask in orbit) for v,
-                        orbit in projector.orbits.items()},
-                source={rows[v]: point for v, point in projector.source.items()},
-                hidden={rows[v] for v in projector.hidden},
-                open_rim={rows[v] for v in projector.open_rim},
-                source_ids={rows[v]: key for v, key in projector.source_ids.items()},
-                active=None if projector.active is None else {rows[v] for v in projector.active},
-                boundary=None if projector.boundary is None else
-                         {rows[v] for v in projector.boundary if v in rows})
+            projector = projector.remap(rows)
         endpoints = data.source.edges[data.vertex_edges.gather(np.array(self.ring, dtype=np.int32))]
         delta: Floats = source[endpoints[:, 0]]-source[endpoints[:, 1]]
         lengths: FloatVector = np.asarray(np.linalg.norm(delta, axis=1), dtype=np.float32)
         scale = float(np.mean(lengths))
+        reject = rejected.reject if isinstance(rejected,surroundings.Reference) else rejected
         def rejected_rows(proposal: dict[int, Vector]) -> set[int]:
-            assert rejected is not None
-            reject = rejected.reject if isinstance(rejected,surroundings.Reference) else rejected
-            return {rows[v] for v in reject({scope.item(i): p for i, p in proposal.items()})
-                    if v in rows}
+            moved = {scope.item(i): p for i, p in proposal.items()}
+            bad = crossings.vertices(data,crossings.started(data,moved,set(),deadline))
+            if reject is not None:
+                bad |= reject(moved)
+            return {rows[v] for v in bad if v in rows}
         local_neighbors = [[rows[v] for v in row] for row in neighbors]
         slides = {i: (rows[a],rows[b]) for i,v in enumerate(moving)
                   if (pair:=self.slides.get(v)) is not None for a,b in (pair,) if a in rows and b in rows}
         result = surroundings.plan(local,moving_rows,local_neighbors,corners,
-            scale*1e-5,tangent,deadline,projector,None if rejected is None else rejected_rows,surface,slides,passes)
+            scale*1e-5,tangent,deadline,projector,rejected_rows,surface,slides,passes)
         positions = {int(scope.item(v)): co for v, co in result.items()}
         proposed = source.copy()
         for vertex, co in positions.items():
@@ -166,17 +167,6 @@ class Border:
                 + 'relative to the rest of that face, or gave it zero area. '
                 + 'A lower Relax Outward setting may avoid it.')
         return positions
-
-    def phase(self, reflected: constraints_input.PhaseConstraints, protected: set[int],
-              deadline: float | None) -> None:
-        """Retain surviving-source symmetry while new Circle rows stay independent."""
-        geometry.check_deadline(deadline, 'planning symmetry')
-        self.data.index()
-        hidden = self.data.hidden_geometry
-        self.movable = np.array([v for v in integer_list(self.movable)
-            if not any(other in protected or hidden.item(other) for other,_ in reflected.orbit(v))],
-            dtype=np.int32)
-        self.reflection = reflected.global_projection(integer_list(self.movable))
 
 
 def capture(data: MeshData, faces: tuple[int, ...], layers: int, move_boundary: bool,
@@ -283,51 +273,58 @@ def from_ring(data: MeshData, ring: tuple[int, ...], interior: set[int], layers:
     nearby = (set(integer_list(data.affected(np.array(ring, dtype=np.int32))))
               if nearby is None else nearby)
     preserved = set() if preserved is None else preserved
-    reached, movable = relaxation.grow(data, set(ring), interior, layers, move_boundary, deadline)
-    if move_boundary and not bands.manifold(data, set(ring), deadline):
-        raise geometry.CircleRetry('The boundary touches nonmanifold geometry. '
-                                    + 'Keep Relax Boundary off, or repair those connections first.')
+    grown = relaxation.grow(data, set(ring), interior, layers, move_boundary, deadline)
+    reached, movable = grown.reached, grown.movable
+    broken = bands.broken_fans(data, set(ring), deadline) if move_boundary else set[int]()
+    if broken:
+        # Show Problem Vertices needs source rows; the fill composed its own.
+        rows = counterpart.originals if isinstance(counterpart, Correspondence) else None
+        raise geometry.PatchProblem.from_indices('The boundary touches nonmanifold geometry. '
+            + 'Keep Relax Boundary off, or repair those connections first.',
+            broken if rows is None else {old for v in broken if (old := rows.get(v)) is not CREATED})
     tree: KDTree | None = None
-    resolved: dict[tuple[int, int], int | None] = {}
-    def positional(vertex: int, axis: int) -> int | None:
+    resolved: dict[tuple[int, int], int | Unpaired] = {}
+    def positional(vertex: int, axis: int) -> int | Unpaired:
         nonlocal tree
         if tree is None:
             tree = mirror_candidates(source.positions, np.array(sorted(reached), dtype=np.int32),
                                      axes)
         found = tree.find_range(symmetry.reflected(data.point(vertex), 1 << axis),
                                 symmetry.MIRROR_DISTANCE)
-        return found[0][1] if len(found) == 1 else None
+        return found[0][1] if len(found) == 1 else UNPAIRED
     def other(vertex: int, axis: int) -> int:
         key = vertex, axis
         if key not in resolved:
             geometry.check_deadline(deadline, 'planning symmetry')
-            match = None if counterpart is None else counterpart(vertex, axis)
-            if match is None:
+            match = UNPAIRED if counterpart is None else counterpart(vertex, axis)
+            if match is UNPAIRED:
                 match = positional(vertex, axis)
-                if match is not None and positional(match, axis) != vertex:
-                    match = None
+                if match is not UNPAIRED and positional(match, axis) != vertex:
+                    match = UNPAIRED
             resolved[key] = match
         match = resolved[key]
-        if match is None:
+        if match is UNPAIRED:
             raise symmetry.SymmetryError('The surroundings contain a vertex without a mirror.')
         return match
-    orbits: dict[int, tuple[tuple[int, int], ...]] = {}
-    def orbit(vertex: int) -> tuple[tuple[int, int], ...]:
+    orbits: dict[int, symmetry.Orbit] = {}
+    def orbit(vertex: int) -> symmetry.Orbit:
         if vertex not in orbits:
-            members = [(vertex, 0)]
+            members = [symmetry.Member(vertex, 0)]
             for axis in axes:
-                members.extend((other(v, axis), mask | (1 << axis)) for v, mask in tuple(members))
-            by_mask = {mask: v for v, mask in members}
-            if any(other(v, axis) != by_mask[mask ^ (1 << axis)] for v,
-                   mask in members for axis in axes):
+                members.extend(symmetry.Member(other(member.vertex, axis), member.mask | (1 << axis))
+                               for member in tuple(members))
+            found = symmetry.Orbit(tuple(members))
+            by_mask = found.by_mask()
+            if any(other(member.vertex, axis) != by_mask[member.mask ^ (1 << axis)]
+                   for member in members for axis in axes):
                 raise symmetry.SymmetryError('The enabled symmetry axes give conflicting matches.')
-            orbits[vertex] = tuple(members)
+            orbits[vertex] = found
         return orbits[vertex]
     relaxation.protect(movable, set(ring), interior, move_boundary, data.hidden_geometry, orbit,
                        pin_hidden=True)
     projector = None
     if axes and movable:
-        pending = {v for root in movable for v, _ in orbit(root)}
+        pending = {v for root in movable for v in orbit(root).vertices()}
         projector = reflections.Projector({v: orbit(v) for v in pending},
             {v: data.point(v) for v in pending},
             {v for v in pending if data.hidden.item(v)},

@@ -2,8 +2,8 @@
 """Compose an ordinary disk replacement and its surroundings before native publication."""
 from . import candidate_audit
 from collections import deque
-from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from time import monotonic
@@ -15,27 +15,31 @@ from mathutils import Vector
 from bmesh.types import BMesh
 from .surface_nearest import nearest_point, polygon_tree
 from .geometry_core import remaining_seconds
-from .batch_arrays import integer_list
-from .batch_data import MeshData, Preparation, CoordinatePlan
+from .batch_arrays import (CREATED, integer_list, REMOVED, UNPAIRED, Unpaired, Maps, axis_maps,
+                           Integers)
+from .batch_data import MeshData, Preparation, CoordinatePlan, SelectMode, Surface
 from .batch_constraints import Constraints
 from .batch_regions import Band, Selection, Region as SourceRegion, edges_close_selection
-from .batch_arrays import Integers
-from .mesh_utils import CandidateRefusal, RefusedInput
-from .attributes import Phase, FacePhase, Donor, donor
+from .mesh_utils import CandidateRefusal, DensityReached, RefusedInput
+from .fill_settings import (AUTOMATIC, SIMPLE, Automatic, Coarseness, FaceTarget, Reference, Scan, alternatives,
+                            read_level, row_spacing)
+from .fill_measures import (DensityRecovery, DensityReference, FaceCounts, PhysicalFit,
+                            RetainedDensity, SizeChange, total_counts)
+from .attributes import FacePhase, Donor, donor
 from .patch_application import Region
-from . import fill_refinement, material_contest, material_plan
+from . import fill_refinement, goal_surface, material_contest, material_plan
 from . import batch_clone as clone
 from .batch_region_plan import conform
-from .interiors import Replacement
-from .publication import Publication, evidence_parents
+from .interiors import Replacement, SelectionFlags
+from .publication import Publication, PublicationFit, Searched, evidence_parents
 from .patch_result import BasePatch
-from .analysis_engine import (Engine, NativeCandidateRefusal,
+from .analysis_engine import (Engine, position_map, NativeCandidateRefusal, NativeDensityStep, NativeStopRefusal,
                               NativeCircled, NativeDensityBrowser, NativeExpansion, NativeFilled, NativeFinish,
                               NativePolygoned, NativePolygonShape, NativeRecoveryRecord,
                               NativeRegionContext, NativeRoute, NativeSolved, NativeSourceMaps,
                               current_engine, using_native, failure_details)
-from .surface import GoalShape, ProjectionStatus
-from . import fill_score
+from .surface import ComposedFit, NoFit, ProjectionStatus, allow_folds, gap_faces, region_surface
+from . import fill_rating, fill_score
 from .symmetry import MIRROR_DISTANCE, SourceSymmetryError
 from .candidate_symmetry import reflection_maps
 from . import symmetry
@@ -47,24 +51,37 @@ from . import batch_border as border
 from .batch_relaxation import sweep_passes
 from . import batch_region_input as input_regions
 from . import batch_boundary as boundary
-from . import geometry, physical_relax, batch_surface_rows, batch_transverse_rows
-from .adaptive_topology import Patch
+from . import geometry, physical_relax, batch_surface_rows, batch_transverse_rows, surface_folds
+from .adaptive_topology import Patch, SlottedLayout
 from . import band_sectors, batch_band_layout as band_layout, batch_bands
 from . import batch_face_steps as face_steps
 from . import result_quality as quality
-from . import batch_area, density_policy, development, exact_patch, source_repair
+from . import batch_area, batch_face_checks, crossings, density_policy, development, exact_patch, source_repair
 from . import disk_partners
-from .quad_search import shape
 
 
-type DonorCache = tuple[BMesh,recovery.MeshState | None,dict[tuple[int,...],Donor]]
-_trial_donors: ContextVar[DonorCache | None] = ContextVar('density_trial_donors',default=None)
+@dataclass(frozen=True, slots=True)
+class Planned:
+    """A planned replacement and the number of patches it fills."""
+    plan: Replacement
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
+class TrialDonors:
+    """The attribute donors Density trials share, valid for one mesh and donor source."""
+    bm: BMesh
+    source: recovery.MeshState | None
+    donors: dict[tuple[int,...],Donor]
+
+
+_trial_donors: ContextVar[TrialDonors | None] = ContextVar('density_trial_donors',default=None)
 
 
 @contextmanager
 def density_inputs(bm: BMesh, source: recovery.MeshState | None) -> Generator[None]:
     donors: dict[tuple[int,...],Donor] = {}
-    token = _trial_donors.set((bm,source,donors))
+    token = _trial_donors.set(TrialDonors(bm,source,donors))
     try:
         yield
     finally:
@@ -73,7 +90,13 @@ def density_inputs(bm: BMesh, source: recovery.MeshState | None) -> Generator[No
             entry.free()
 
 
-def with_materials(request: plans.Request, bm: BMesh, source: recovery.MeshState | None) -> plans.Request:
+def with_materials(request: plans.Request, bm: BMesh, source: recovery.MeshState | None,
+                   slot_count: int | None) -> plans.Request:
+    """Plan with the material slot each face displays, when they differ.
+
+    Blender clamps a stored index past the object's `slot_count` slots, so those faces share
+    one material. `None` takes the stored indices as they are.
+    """
     if source is not None and source.fallback is None:
         layer = next((layer for layer in source.layers if layer.name=='material_index'
                       and layer.domain=='FACE'),None)
@@ -87,6 +110,9 @@ def with_materials(request: plans.Request, bm: BMesh, source: recovery.MeshState
             slots = snapshots.material_indices(mesh)
         finally:
             bpy.data.meshes.remove(mesh)
+    if slot_count is not None:
+        # The array form of `mesh_utils.effective_material_slot`.
+        slots = np.clip(slots,0,max(slot_count-1,0))
     return replace(request,material_slots=slots) if slots.size and slots.min()!=slots.max() else request
 
 
@@ -95,7 +121,7 @@ def rebuild(bm: BMesh, request: plans.Request, deadline: float | None,
             status: ProjectionStatus, capture_base: Callable[[BasePatch], None] | None,
             selection: Selection | None, donor_source: recovery.MeshState | None,
             preparation: Preparation | None = None, constraints: Constraints | None = None,
-            *, walk: tuple[float,int] | None = None) -> tuple[Replacement, int]:
+            *, walk: density_policy.WalkOrigin | None = None) -> Planned:
     """Complete owned geometry before publication, including routed face-step regions.
 
     One resolution decides the route (`native_route` with the Rust helper, `python_route`
@@ -104,10 +130,10 @@ def rebuild(bm: BMesh, request: plans.Request, deadline: float | None,
     wholly in its band or disk fill; Python Code Only plans each target as its own request.
     """
     mode = request.mode
-    goal_shape, allow_tris = request.goal, request.allow_tris
+    allow_tris = request.allow_tris
     surrounding_layers, relax_boundary = request.surrounding_layers, request.relax_boundary
-    source_guide = request.guide
-    selected,initial,constraints = prepared_selection(bm,selection,preparation,constraints,deadline)
+    prepared = prepared_selection(bm,selection,preparation,constraints,deadline)
+    selected,initial,constraints = prepared.selected,prepared.initial,prepared.constraints
     maps = constraints.maps
     if using_native():
         return engine_rebuild(bm,selected,request,constraints,preparation,status,capture_base,
@@ -115,137 +141,151 @@ def rebuild(bm: BMesh, request: plans.Request, deadline: float | None,
     assert walk is None, 'Python Code Only plans each Density target through its own request'
     route = python_route(bm,selected,request,constraints,preparation,status,deadline)
     request = route.request
+    if request.goal != 'ORIGINAL':
+        # The request then follows the shaped surface as it would any other.
+        patches = ([goal_surface.Patch(band.rims,band.faces) for band in route.bands] if route.kind == 'BAND' else
+                   [goal_surface.Patch((region.ring,),region.faces) for region in route.footprints()])
+        shaped = goal_surface.shape(selected.data,patches,request.goal,initial,constraints,deadline)
+        selected,initial = Selection(shaped.data),initial|shaped.moved
+        constraints = Constraints(shaped.data,maps,deadline)
+        request = replace(request,goal='ORIGINAL',tangent_surroundings=request.tangent())
     if route.kind == 'BAND':
         bands = route.bands
         if mode == 'RELAX':
-            result,_ = band_layout.relax_band(selected.data,bands,deadline,status,goal_shape,
-                constraints,initial,(surrounding_layers,relax_boundary))
-            completed, _ = complete(bm, selected, result, mode, status, deadline,
+            result = band_layout.relax_band(selected.data,bands,deadline,status,
+                constraints,initial)
+            completed = complete(bm, selected, result, mode, status, deadline,
                 surrounding_layers, relax_boundary, request.tangent(), [], None, initial,
-                preparation, None, constraints=constraints)
-            return completed, 1
+                preparation, None, constraints=constraints).plan
+            return Planned(completed, 1)
         reflected,explicitly_selected = route.reflected,route.selected_bands
-        mixed=any(request.mixed(faces) for _,faces in bands)
+        mixed=any(request.mixed(band.faces) for band in bands)
         domain_fill=mixed
-        rings, _ = bands[0]
-        collar_rows=(status.loops+1 if status.loops>=0 else 2) if (
-            mode in ('CONCENTRIC','CONCENTRIC_GRID') and (len(rings)>2 or status.loops>=0)
+        rings = bands[0].rims
+        collar_rows=(2 if status.loops is AUTOMATIC else status.loops+1) if (
+            mode in ('CONCENTRIC','CONCENTRIC_GRID') and (len(rings)>2 or status.loops is not AUTOMATIC)
         ) else None
-        if not bands[0][1] and status.density_factor is not None:
+        if not bands[0].faces and status.density_factor is not None:
             raise geometry.CircleRetry('An empty bridge has no original face count for Density. '
                                        + 'Choose Adaptive Fill and adjust Coarseness.')
         rim = tuple(v for r in rings for v in r)
-        siblings = {frozenset(v for r in pair for v in r): region for pair,region in bands}
-        band_masks = tuple(mask for mask,m in reflected.items() if set(m.values())==set(rim))
+        siblings = {frozenset(v for r in band.rims for v in r): band.faces for band in bands}
+        mirrors = band_layout.rim_maps(rings,{mask:m for mask,m in reflected.items() if set(m.values())==set(rim)})
         if mixed:
-            images=[input_regions.Image(rim,bands[0][1],0,True)]
+            images=[input_regions.Image(rim,bands[0].faces,0,True)]
             images.extend(input_regions.Image(tuple(mapping[v] for v in rim), siblings[frozenset(mapping.values())],
                           mask, frozenset(mapping.values()) in explicitly_selected) for mask,mapping in reflected.items())
             _ = check_mirrored_materials(selected.data,images,request.material_slots,constraints)
         if status.density_factor is not None:
-            status.set_density_images(len(bands[0][1]),[len(region) for _,region in bands])
-        attributes = None if donor_source is None else Phase.bind(bm, donor_source)
+            status.set_density_images(len(bands[0].faces),[len(band.faces) for band in bands])
+        attributes = None if donor_source is None else FacePhase.unchanged(donor_source,selected.data.source)
         def capture(faces: tuple[int, ...]) -> Donor:
-            return donor(bm, set(faces), attributes)
-        if domain_fill:
-            result=material_band_record(selected.data,bands[0],request,status,constraints,initial,band_masks,capture,deadline)
-        else:
-            try:
-                result=band_layout.replacement(selected.data,*bands[0],capture,deadline,status,goal_shape,
-                                               initial,band_masks,allow_tris,requested_rows=collar_rows,
-                                               sectors=band_sectors.contender)
-            except geometry.CircleRetry as error:
-                if collar_rows is None or status.loops>=0:
+            return attributes.donor(faces) if attributes else donor(bm,set(faces))
+        interval = None if request.density_walk is None else request.density_walk.bounds
+        def report_crossed(refused: geometry.CircleRetry) -> None:
+            """Refuse with the band's faces that already intersect in the input, when any do."""
+            if isinstance(refused,SourceSymmetryError):
+                return
+            with suppress(geometry.CalculationLimit):  # The band's own refusal is established.
+                for band in bands:
+                    source_repair.report_crossings(selected.data,band.faces,'',deadline)
+        if domain_fill or collar_rows is None:
+            def level(stop: float | None) -> Region:
+                if domain_fill:
+                    return material_band_record(selected.data,bands[0],request,status,constraints,initial,
+                                                mirrors,capture,stop)
+                try:
+                    return band_layout.replacement(selected.data,bands[0].rims,bands[0].faces,capture,stop,
+                                                   status,initial,mirrors,allow_tris,
+                                                   sectors=band_sectors.contender,source_maps=maps,
+                                                   meet_target=True,interval=interval)
+                except geometry.CircleRetry as error:
                     if geometry.Reason.SEAM_CROSSING in error.reasons:
                         plans.advise_seam(error)
                     raise
-                result=band_layout.replacement(selected.data,*bands[0],capture,deadline,status,goal_shape,
-                                               initial,band_masks,allow_tris,sectors=band_sectors.contender)
-                collar_rows=1
-            if collar_rows is not None and status.fitted_loops is None:
-                status.fitted_loops=collar_rows-1
-        copies: list[tuple[Region,bool]] = []
-        try:
-            if request.finish_relax:
-                assert result.layout is not None
-                guide = None
-                if result.faces:
-                    assert result.donor is not None
-                    mesh = result.donor.geometry()
-                    offsets = integer_list(mesh.face_offsets)
-                    guide = (tuple((mesh.positions.item(i,0),mesh.positions.item(i,1),mesh.positions.item(i,2))
-                                   for i in range(len(mesh.positions))),
-                             tuple(tuple(integer_list(mesh.corner_vertices[a:b]))
-                                   for a,b in zip(offsets,offsets[1:])))
-                fixed=() if result.materials is None else material_contest.material_seam_vertices(result.layout,result.materials)
+            compared = mode=='ADAPTIVE' and status.density_factor is None
+            try:
+                result=best_band_level(level,band_layout.level_spacings(selected.data,rings,bands[0].faces,
+                    initial,status.coarseness if compared else 1,domain_fill),status,deadline)
+            except geometry.CircleRetry as error:
+                report_crossed(error)
+                raise
+        else:
+            try:
+                result=band_layout.replacement(selected.data,bands[0].rims,bands[0].faces,capture,deadline,
+                                               status,initial,mirrors,allow_tris,requested_rows=collar_rows,
+                                               sectors=band_sectors.contender,source_maps=maps,
+                                               meet_target=True,interval=interval)
+            except geometry.CircleRetry as error:
+                if status.loops is not AUTOMATIC:
+                    report_crossed(error)
+                    if geometry.Reason.SEAM_CROSSING in error.reasons:
+                        plans.advise_seam(error)
+                    raise
                 try:
-                    now=monotonic()
-                    relax_stop=None if deadline is None else now+max(0.,deadline-now)*.5
-                    proposal=physical_relax.smooth(result.layout,band_masks,relax_stop,fixed,source_surface=guide)
-                    band_layout.validate_surface(proposal,relax_stop)
-                    placed=selected.data.updated({v:(p.x,p.y,p.z) for v,p in initial.items()}) if initial else selected.data
-                    if source_repair.layout_clear(placed,rim,set(result.faces),proposal,relax_stop):
-                        result.relaxed=proposal
-                except geometry.CalculationLimit:
-                    status.search_limited=True
-                except geometry.CircleRetry:
-                    pass
-                if result.relaxed is None:
-                    status.relaxation_fraction=0.
-            layout = result.relaxed or result.layout
+                    result=band_layout.replacement(selected.data,bands[0].rims,bands[0].faces,capture,deadline,
+                                                   status,initial,mirrors,allow_tris,sectors=band_sectors.contender,
+                                                   source_maps=maps,meet_target=True,interval=interval)
+                except geometry.CircleRetry as refused:
+                    report_crossed(refused)
+                    if geometry.Reason.SEAM_CROSSING in refused.reasons:
+                        plans.advise_seam(refused)
+                    raise
+                collar_rows=1
+            if status.fitted_loops is None:
+                status.fitted_loops=collar_rows-1
+        # A finished band is published even if finding it took all the time. Only a Density
+        # walk, which compares it with other targets, still stops it.
+        rest = None if request.density_walk is None else deadline
+        copies: list[clone.ReflectedRegion] = []
+        try:
+            layout = result.layout
             assert layout is not None
-            if goal_shape!='ORIGINAL':
-                data=selected.data.updated({v:(p.x,p.y,p.z) for v,p in initial.items()})
-                layout=band_layout.shape_replacement(data,bands[0],layout,goal_shape,status,deadline)
-                if result.relaxed is not None:
-                    result.relaxed=layout
-                else:
-                    result.layout=layout
-            band_layout.validate_surface(layout,None if mode=='ADAPTIVE' else deadline)
+            band_layout.validate_surface(layout,rest)
             if status.density_factor is None and mode=='ADAPTIVE':
-                status.coarse_used.append(used_coarseness(status))
-            for mask,mapping,target in mirrored_bands(rim,reflected):
-                pair = tuple(tuple(mapping[v] for v in ring) for ring in rings)
-                copy = band_layout.replacement(selected.data,pair,siblings[target],capture,
-                    deadline,status,goal_shape,initial,(),allow_tris,(mask,layout))
+                status.coarse_used.append(result.spacing)
+            for mirrored in mirrored_bands(rim,reflected):
+                pair = tuple(tuple(mirrored.mapping[v] for v in ring) for ring in rings)
+                copy = band_layout.replacement(selected.data,pair,siblings[mirrored.rim],capture,
+                    rest,status,initial,(),allow_tris,
+                    band_layout.ReflectedCopy(mirrored.mask,layout))
                 copy.materials=result.materials if mixed else None
-                copies.append((copy,target in explicitly_selected))
+                copies.append(clone.ReflectedRegion(copy,mirrored.rim in explicitly_selected))
         except BaseException:
-            for copy,_ in copies:
-                copy.free()
+            for placed in copies:
+                placed.record.free()
             result.free()
             raise
         if status.density_factor is not None:
             # Annular Euler characteristic is zero. The disk bound in finish_geometry
             # needs one more face per annulus, plus one for odd total rim parity.
             status.density_minimum += (len(rings)-1+len(rim)%2)*(1+len(copies))
-        return complete(bm, selected, result, mode, status, deadline, surrounding_layers, relax_boundary, request.tangent(),
+        return complete(bm, selected, result, mode, status, rest, surrounding_layers, relax_boundary, request.tangent(),
                         [], attributes, initial, preparation, capture_base,
-                        additional=tuple(copies),constraints=constraints,original_surface=goal_shape=='ORIGINAL')
+                        additional=tuple(copies),constraints=constraints,
+                        band_maps=constraints.maps)
     resolved = route.regions
     if route.kind == 'ROUTED':
         # A face-stepped outline: its regions follow existing edges, not the selection.
         tangent = request.tangent()
-        result = plans.relax_routed(face_steps.Plan(selected.data,resolved),deadline,status,goal_shape,
-                                    constraints)
-        completed, _ = complete(bm, Selection(selected.data), result, mode, status, deadline,
-            surrounding_layers, relax_boundary, tangent, [], None, {}, None, None,
-            constraints=constraints)
+        result = plans.relax_routed(face_steps.Plan(selected.data,resolved),deadline,constraints)
+        completed = complete(bm, Selection(selected.data), result, mode, status, deadline,
+            surrounding_layers, relax_boundary, tangent, [], None, initial, None, None,
+            constraints=constraints).plan
         assert completed.coordinates is not None
         coordinates = {row: Vector(point) for row, point in zip(
             integer_list(completed.coordinates.indices),
             completed.coordinates.positions.tolist(), strict=True)}
         border.validate_coordinates(selected.data, coordinates, deadline)
-        return completed, len(resolved)
+        return Planned(completed, len(resolved))
     if route.kind == 'RELAX':
-        goal_shape, tangent = request.goal, request.tangent()
-        result = plans.relax_regions(selected.data,
-            [(ring, set(faces)) for ring, faces in resolved], initial,
-            constraints, deadline, status, goal_shape, source_guide)
-        completed, _ = complete(bm, selected, result, mode, status, deadline, surrounding_layers,
+        tangent = request.tangent()
+        result = plans.relax_regions(selected.data, resolved, initial,
+            constraints, deadline, status)
+        completed = complete(bm, selected, result, mode, status, deadline, surrounding_layers,
             relax_boundary, tangent, [], None, initial, preparation, None,
-            constraints=constraints)
-        return completed, route.count
+            constraints=constraints).plan
+        return Planned(completed, route.count)
     images = list(route.images)
     others = mirrored_primaries(selected.data,images)
     if not others:
@@ -269,8 +309,8 @@ def rebuild(bm: BMesh, request: plans.Request, deadline: float | None,
             except geometry.CircleRetry as error:
                 refused,failed = error,status.snapshot()
                 continue
-        swapped = ((image.ring,image.faces),)+tuple(
-            r for r in resolved if frozenset(r[0])!=frozenset(image.ring))
+        swapped = (SourceRegion(image.ring,image.faces),)+tuple(
+            r for r in resolved if frozenset(r.ring)!=frozenset(image.ring))
         try:
             return fill_disk(bm,selected,input_regions.images(selected.data,swapped,maps,
                 deadline,replacement=True),maps,request,
@@ -282,9 +322,17 @@ def rebuild(bm: BMesh, request: plans.Request, deadline: float | None,
     raise refused
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedSelection:
+    """The selection a request plans from, its prepared positions and its constraints."""
+    selected: Selection
+    initial: dict[int,Vector]
+    constraints: Constraints
+
+
 def prepared_selection(bm: BMesh, selection: Selection | None, preparation: Preparation | None,
                        constraints: Constraints | None, deadline: float | None
-                       ) -> tuple[Selection,dict[int,Vector],Constraints]:
+                       ) -> PreparedSelection:
     """The selection a request plans from, its prepared positions and its constraints."""
     selected = (Selection(MeshData(snapshots.capture_prepared(bm, 0)))
                 if selection is None else selection)
@@ -294,12 +342,18 @@ def prepared_selection(bm: BMesh, selection: Selection | None, preparation: Prep
         selected = Selection(preparation.apply(selected.data,
             vertex_mode='VERT' in bm.select_mode, edge_mode='EDGE' in bm.select_mode))
         initial = preparation.plan().vectors()
-    return selected,initial,Constraints(selected.data, maps, deadline)
+    return PreparedSelection(selected,initial,Constraints(selected.data, maps, deadline))
 
 
 type RouteKind = Literal['BAND','DISK','RELAX','ROUTED']
 ROUTE_KINDS: dict[str,RouteKind] = {'BAND':'BAND','DISK':'DISK','RELAX':'RELAX','ROUTED':'ROUTED'}
-GOALS: dict[str,GoalShape] = {'ORIGINAL':'ORIGINAL','FLAT':'FLAT','DOME':'DOME'}
+
+
+@dataclass(frozen=True, slots=True)
+class CoarseTrial:
+    """One coarseness a Python Code Only disk fit tries, and whether it retries one cut short."""
+    coarseness: Coarseness
+    retry: bool
 
 
 @dataclass(frozen=True)
@@ -308,8 +362,7 @@ class Route:
 
     `kind` is BAND (a strip between rims), DISK, RELAX (regions relaxed in place) or ROUTED
     (a face-stepped outline relaxed in place). `request` carries the decisions: a border taken by Cleanse Border or
-    a hidden join permits no further border changes, a Flat fallback drops material curves
-    and a decided goal replaces the requested one. The Rust helper resolves it in one call
+    a hidden join permits no further border changes. The Rust helper resolves it in one call
     (`native_route`); Python Code Only makes the same decisions in `python_route`.
     """
     kind: RouteKind
@@ -323,6 +376,13 @@ class Route:
     hidden_join: bool = False
     count: int = 1
 
+    def footprints(self) -> list[SourceRegion]:
+        """The regions and those mirror images that no region covers. A fill may be planned from any image."""
+        found = {frozenset(region.ring): region for region in self.regions}
+        for image in self.images:
+            _ = found.setdefault(frozenset(image.ring),SourceRegion(image.ring,image.faces))
+        return list(found.values())
+
 
 def native_route(found: NativeRoute, request: plans.Request, status: ProjectionStatus) -> Route:
     """The route the Rust helper resolved in a request's one call, with its status reported.
@@ -330,30 +390,22 @@ def native_route(found: NativeRoute, request: plans.Request, status: ProjectionS
     It applies the same decisions to `request` as the Rust helper applied before its fill.
     """
     if found.cleansed is not None:
-        status.included_faces,status.repair_faces = found.cleansed
+        status.included_faces,status.repair_faces = found.cleansed.included,found.cleansed.repaired
     if found.cleansed is not None or found.hidden_join:
         request = replace(request,cleanse_border=False,allow_boundary_adaptation=False)
     status.hidden_border_used |= found.hidden_join
-    if found.drop_materials:
-        request = replace(request,material_slots=None)
-    if found.goal is not None:
-        goal,empty,included,repaired,disabled,folded,dome = found.goal
-        status.empty_hole = empty
+    if found.source is not None:
         # A count recorded before the faces were reselected for planning stands.
-        if included or not status.included_faces:
-            status.included_faces,status.repair_faces = included,repaired
-        status.original_disabled |= disabled
-        status.folded_source |= folded
-        status.dome_disabled |= dome
+        if found.source.included or not status.included_faces:
+            status.included_faces,status.repair_faces = found.source.included,found.source.repaired
         if found.refusal is not None:
-            with geometry.native_call('choosing the surface goal',refusal=boundary.native_refusal):
+            with geometry.native_call('inspecting the patch',refusal=boundary.native_refusal):
                 raise found.refusal
-        request = replace(request,goal=GOALS[goal])
     return Route(ROUTE_KINDS[found.kind],request,
-        bands=tuple((tuple(tuple(ring) for ring in rings),frozenset(faces)) for rings,faces in found.bands),
-        reflected={mask:dict(pairs) for mask,pairs in found.reflected},
+        bands=tuple(Band(tuple(tuple(ring) for ring in band.rims),frozenset(band.faces)) for band in found.bands),
+        reflected={r.mask:r.images for r in found.reflected},
         selected_bands=frozenset(frozenset(rim) for rim in found.selected_bands),
-        regions=tuple((tuple(ring),frozenset(faces)) for ring,faces in found.regions),
+        regions=tuple(SourceRegion(tuple(region.ring),frozenset(region.faces)) for region in found.regions),
         images=tuple(input_regions.unpack_images(found.images)),hidden_join=found.hidden_join,
         count=found.count)
 
@@ -361,55 +413,35 @@ def native_route(found: NativeRoute, request: plans.Request, status: ProjectionS
 def python_route(bm: BMesh, selected: Selection, request: plans.Request, constraints: Constraints,
                  preparation: Preparation | None, status: ProjectionStatus,
                  deadline: float | None) -> Route:
-    """The route of `native_route`, resolved by Python Code Only.
-
-    Python Code Only settles an opening's goal inside its own planner, so this route
-    leaves the requested goal of a disk unchanged.
-    """
-    mode, goal_shape, flat_for_holes = request.mode, request.goal, request.flat_fallback
+    """The route of `native_route`, resolved by Python Code Only."""
+    mode = request.mode
     maps = constraints.maps
     bands=input_regions.bands(selected,deadline)
-    if bands and mode!='RELAX' and any(len(rings)>2 and
-            any(len(selected.data.edge_faces.at(e))==1 for e in boundary.Facts.capture(selected.data,set(faces)).boundary)
-            for rings,faces in bands):
+    if bands and mode!='RELAX' and any(len(band.rims)>2 and
+            any(len(selected.data.edge_faces.at(e))==1 for e in boundary.Facts.capture(selected.data,set(band.faces)).boundary)
+            for band in bands):
         bands=None
     if mode != 'RELAX' and bands is None and bm.select_mode == {'EDGE'}:
         open_rims = batch_bands.open_rims(selected.data,deadline)
         if open_rims is not None:
-            bands = ((open_rims,frozenset[int]()),)
-    if (bands is not None and mode != 'RELAX'
-            and (goal_shape != 'ORIGINAL' or mode not in ('GRID','ADAPTIVE','CONCENTRIC','CONCENTRIC_GRID'))):
-        # A rim with no face beyond it borders deleted faces. Flat and Dome rebuild such a
-        # patch across its holes; only Original Surface treats it as a two-rim strip.
-        def missing_inner_faces(faces: frozenset[int]) -> bool:
-            if not faces:
-                return False
-            try:
-                _ = boundary.region_boundary(selected.data,set(faces),allow_holes=True,
-                                             expand=False,deadline=deadline)
-            except geometry.CircleRetry:
-                return False
-            return True
-        if all(missing_inner_faces(faces) for _,faces in bands):
-            bands = None
+            bands = (Band(open_rims,frozenset[int]()),)
     if bands is not None:
         if mode == 'RELAX':
             return Route('BAND',request,bands=bands)
-        if request.guide is not None:
-            raise geometry.CircleRetry('This band cannot be fitted to the supplied projection guide.')
-        bands,reflected,explicitly_selected = resolve_reflected_bands(selected.data,bands,constraints,deadline)
-        return Route('BAND',request,bands=bands,reflected=reflected,selected_bands=explicitly_selected)
+        matched = resolve_reflected_bands(selected.data,bands,constraints,deadline)
+        return Route('BAND',request,bands=matched.bands,reflected=matched.reflected,
+                     selected_bands=matched.selected)
     hidden_join = False
     try:
         try:
             resolved = input_regions.regions(selected,deadline,allow_holes=True,expand=False)
         except geometry.CircleRetry as strict:
-            expanded = cleansed_regions(selected,request,deadline) if not maps else ()
+            expanded = cleansed_regions(selected,request,maps,deadline)
             if expanded:
                 resolved = expanded
                 flags=selected.data.source.flags['.select_poly']
-                status.included_faces=sum(not flags.item(f) for _,faces in resolved for f in faces)
-                status.repair_faces=sum(len(faces) for _,faces in resolved)
+                status.included_faces=sum(not flags.item(f) for region in resolved for f in region.faces)
+                status.repair_faces=sum(len(region.faces) for region in resolved)
                 request = replace(request,cleanse_border=False,allow_boundary_adaptation=False)
             else:
                 if (not request.allow_hidden_border or maps or mode == 'RELAX' or preparation is not None
@@ -430,50 +462,59 @@ def python_route(bm: BMesh, selected: Selection, request: plans.Request, constra
             return Route('ROUTED',request,regions=routed.regions)
         resolved = routed.regions
     if mode == 'RELAX':
+        if preparation is not None and len(resolved) == 1:
+            # A prepared phase moved the mirrored patches too, so they relax with this one.
+            patches: dict[frozenset[int],SourceRegion] = {}
+            for image in input_regions.images(selected.data,resolved,maps,deadline,replacement=True):
+                _ = patches.setdefault(image.faces,SourceRegion(image.ring,image.faces))
+            resolved = tuple(patches.values())
         count = 1
         if len(resolved) > 1:
             images = input_regions.images(selected.data, resolved, maps, deadline)
             count = len({frozenset(image.ring) for image in images})
-        goal_shape = plans.resolve_goal(selected.data,
-            [(ring, set(faces)) for ring, faces in resolved], mode, goal_shape,
-            flat_for_holes, deadline, status)
-        return Route('RELAX',replace(request,goal=goal_shape),regions=resolved,count=count)
-    images = ([input_regions.Image(*resolved[0],0,True)] if hidden_join else
+        plans.inspect_source(selected.data, resolved, mode, deadline, status)
+        return Route('RELAX',request,regions=resolved,count=count)
+    images = ([input_regions.Image(resolved[0].ring,resolved[0].faces,0,True)] if hidden_join else
               input_regions.images(selected.data,resolved,maps,deadline,replacement=True))
-    if any(request.mixed(image.faces) for image in images):
-        # Explicit Flat on an adjustment still needs the whole rim filled.
-        ring,faces = images[0].ring,set(images[0].faces)
-        if (plans.has_holes(selected.data,ring,faces) if goal_shape!='ORIGINAL' else
-                flat_for_holes and plans.resolve_goal(selected.data,[(ring,faces)],mode,goal_shape,
-                    flat_for_holes,deadline,status.snapshot())!='ORIGINAL'):
-            request = replace(request,material_slots=None)
     return Route('DISK',request,regions=resolved,images=tuple(images),hidden_join=hidden_join)
 
 
 def python_step_disk(bm: BMesh, request: plans.Request, deadline: float | None,
                      status: ProjectionStatus, selection: Selection | None,
                      preparation: Preparation | None, constraints: Constraints | None
-                     ) -> tuple[Route,MeshData] | None:
+                     ) -> 'SteppedDisk | None':
     """The disk route of a Python Code Only Density step, or None for another route.
 
     Each target routes again in `rebuild`. This resolution supplies only the step's own
     counts and border, as `region_disk.rs` `step` passes them to `browse`. A refused
     route is left for the targets to report.
     """
-    selected,_,constraints = prepared_selection(bm,selection,preparation,constraints,deadline)
+    prepared = prepared_selection(bm,selection,preparation,constraints,deadline)
+    selected = prepared.selected
     try:
-        route = python_route(bm,selected,request,constraints,preparation,status.snapshot(),deadline)
+        route = python_route(bm,selected,request,prepared.constraints,preparation,status.snapshot(),deadline)
     except geometry.CircleRetry:
         return None
-    return (route,selected.data) if route.kind=='DISK' and route.images else None
+    return SteppedDisk(route,selected.data) if route.kind=='DISK' and route.images else None
 
 
-def cleansed_regions(selection: Selection, request: plans.Request,
+@dataclass(frozen=True, slots=True)
+class SteppedDisk:
+    """The disk route of a Density step and the mesh it was resolved on."""
+    route: Route
+    data: MeshData
+
+
+def cleansed_regions(selection: Selection, request: plans.Request, maps: Maps,
                      deadline: float | None) -> tuple[SourceRegion, ...]:
     if not request.cleanse_border or request.mode=='RELAX':
         return ()
     try:
-        return input_regions.regions(selection,deadline,allow_holes=True,expand=True)
+        resolved = input_regions.regions(selection,deadline,allow_holes=True,expand=True)
+        if resolved and maps:
+            # The repaired border must still have its mirrored copy.
+            _ = input_regions.images(selection.data,resolved,maps,deadline,replacement=True)
+        return resolved
     except geometry.CircleRetry:
         return ()
 
@@ -488,7 +529,7 @@ def hidden_border_regions(selection: Selection, deadline: float | None,
         raise strict from None
     if len(resolved)!=1:
         raise strict
-    rim,faces = resolved[0]
+    rim,faces = resolved[0].ring,resolved[0].faces
     data=selection.data
     data.index()
     facts=boundary.Facts.capture(data,set(faces))
@@ -543,21 +584,20 @@ def mirrored_primaries(data: MeshData, images: list[input_regions.Image]) -> lis
 
 
 def fill_disk(bm: BMesh, selected: Selection, images: list[input_regions.Image],
-              maps: tuple[tuple[int,Integers],...],
+              maps: Maps,
               request: plans.Request, deadline: float | None, status: ProjectionStatus,
               capture_base: Callable[[BasePatch],None] | None,
               donor_source: recovery.MeshState | None, preparation: Preparation | None,
-              constraints: Constraints, initial: dict[int,Vector]) -> tuple[Replacement,int]:
+              constraints: Constraints, initial: dict[int,Vector]) -> Planned:
     """Fill a disk planned from `images[0]` (Python Code Only; the Rust helper: `engine_disk`).
 
-    The route has already settled the request's goal decisions (`python_route`).
     """
     region = images[0].faces
     mixed_materials = any(request.mixed(image.faces) for image in images)
-    def ordinary(stop: float | None,save: Callable[[BasePatch],None] | None) -> tuple[Replacement,int]:
+    def ordinary(stop: float | None,save: Callable[[BasePatch],None] | None) -> Planned:
         return ordinary_disk(bm,selected,images,maps,stop,status,save,replace(request,cleanse_border=False),donor_source,
                              preparation,constraints,initial,mixed_materials)
-    if (request.cleanse_border and region and not mixed_materials and preparation is None
+    if (request.cleanse_border and region and preparation is None
             and (status.density_factor is None or status.inset_density)):
         return competing_borders(bm,selected,images,constraints,request,status,deadline,
                                  donor_source,capture_base,ordinary)
@@ -570,63 +610,74 @@ def report_origins(engine: Engine, layouts: list[NativeExpansion]) -> None:
 
 
 def record_layouts(rows: list[NativeRecoveryRecord]) -> list[NativeExpansion]:
-    return [layout for row in rows for layout in (row[5],row[6]) if layout is not None]
+    return [row.layout for row in rows]
 
 
 def engine_records(rows: list[NativeRecoveryRecord]) -> tuple[Region,...]:
     """The engine's fitted regions as publication records."""
-    return tuple(Region(tuple(ring),tuple(faces),tuple(edges),tuple(vertices),tuple(counts),{},
-        layout=plans.exported(layout,len(ring)),
-        relaxed=None if relaxed is None else plans.exported(relaxed,len(ring)))
-        for ring,faces,edges,vertices,counts,layout,relaxed,_ in rows)
+    return tuple(Region(tuple(row.ring),tuple(row.faces),tuple(row.edges),tuple(row.vertices),
+        row.counts,{},layout=plans.exported(row.layout,len(row.ring)))
+        for row in rows)
 
 
 def resolve_reflected_bands(data: MeshData, bands: tuple[Band,...], constraints: Constraints,
-                            deadline: float | None
-                            ) -> tuple[tuple[Band,...],dict[int,dict[int,int]],frozenset[frozenset[int]]]:
-    rings,faces = bands[0]
+                            deadline: float | None) -> 'ReflectedBands':
+    rings,faces = bands[0].rims,bands[0].faces
     rim = tuple(v for ring in rings for v in ring)
-    siblings = {frozenset(v for ring in pair for v in ring): (pair,region) for pair,region in bands}
+    siblings = {frozenset(v for ring in band.rims for v in ring): band for band in bands}
     explicitly_selected = frozenset(siblings)
     reflected: dict[int,dict[int,int]] = {}
     if constraints.maps:
         for v in rim:
-            for other,mask in constraints.orbit(v):
-                if mask:
-                    reflected.setdefault(mask,{})[v]=other
+            for member in constraints.orbit(v):
+                if member.mask:
+                    reflected.setdefault(member.mask,{})[v]=member.vertex
     expected = {frozenset(rim),*(frozenset(mapping.values()) for mapping in reflected.values())}
     if not explicitly_selected<=expected:
-        raise geometry.SeparatePatches('Select one patch at a time. Additional selected bands must match under mesh symmetry.')
-    for _,mapping,target in mirrored_bands(rim,reflected):
-        if target not in siblings:
-            pair = tuple(tuple(mapping[v] for v in ring) for ring in rings)
+        raise geometry.SeparatePatches('Select one patch at a time. Additional selected bands must match under mesh symmetry.',
+                                       set[int]().union(*(explicitly_selected-expected)))
+    for mirrored in mirrored_bands(rim,reflected):
+        if mirrored.rim not in siblings:
+            pair = tuple(tuple(mirrored.mapping[v] for v in ring) for ring in rings)
             counterpart = batch_bands.reflected_band(data,pair,not faces,deadline)
             if counterpart is None:
                 raise geometry.CircleRetry('No visible band lies between the reflected rims.')
-            siblings[target] = pair,counterpart
-    return tuple(siblings.values()),reflected,explicitly_selected
+            siblings[mirrored.rim] = Band(pair,counterpart)
+    return ReflectedBands(tuple(siblings.values()),reflected,explicitly_selected)
+
+
+@dataclass(frozen=True, slots=True)
+class ReflectedBands:
+    """A band with its mirrored copies: every band, each reflected copy of the first band's
+    rim as its mask and vertex map, and the rims of the bands the user selected."""
+    bands: tuple[Band,...]
+    reflected: dict[int,dict[int,int]]
+    selected: frozenset[frozenset[int]]
+
+
+@dataclass(frozen=True, slots=True)
+class MirroredBand:
+    """One distinct reflected copy of a band: its mask, vertex map and rim vertices."""
+    mask: int
+    mapping: dict[int,int]
+    rim: frozenset[int]
 
 
 def mirrored_bands(rim: tuple[int,...], reflected: dict[int,dict[int,int]]
-                   ) -> Iterator[tuple[int,dict[int,int],frozenset[int]]]:
+                   ) -> Iterator[MirroredBand]:
     """Each distinct reflected copy of a band: its mask, vertex map and rim vertices."""
     seen = {frozenset(rim)}
     for mask,mapping in reflected.items():
         target = frozenset(mapping.values())
         if target not in seen:
             seen.add(target)
-            yield mask,mapping,target
-
-
-def used_coarseness(status: ProjectionStatus) -> int:
-    """The level an Adaptive band reports: automatic bands plan at full resolution."""
-    return 1 if status.coarse_auto else max(1,status.coarse_spacing)
+            yield MirroredBand(mask,mapping,target)
 
 
 def fit_material_coverage(data: MeshData, record: Region, masks: tuple[int,...],
                           axes: tuple[int,...], deadline: float | None, *, inset_fixed: bool
-                          ) -> tuple[Patch,tuple[int,...]] | None:
-    layout = record.relaxed or record.layout
+                          ) -> SlottedLayout | None:
+    layout = record.layout
     labels = record.materials
     assert layout is not None and labels is not None
     fixed = set(range(layout.boundary)).union(material_contest.material_seam_vertices(layout,labels))
@@ -637,15 +688,17 @@ def fit_material_coverage(data: MeshData, record: Region, masks: tuple[int,...],
     marked: set[int] = set()
     pinned = [i for i,face in enumerate(layout.faces) if len(face)==4 and fixed.issuperset(face)]
     if inset_fixed and pinned:
-        tree, _ = polygon_tree(layout.points,layout.faces)
-        fixed_tree, fixed_rows = polygon_tree(layout.points,[layout.faces[i] for i in pinned])
+        tree = polygon_tree(layout.points,layout.faces).tree
+        fixed_index = polygon_tree(layout.points,[layout.faces[i] for i in pinned])
+        fixed_tree, fixed_rows = fixed_index.tree, fixed_index.owners
         limit = batch_surface_rows.surface_tolerance.get()*sqrt(source.area/len(layout.faces))
         for index,sample in enumerate(source.samples):
             if index%64==0:
                 geometry.check_deadline(deadline,'checking material surface coverage')
             gap = tree.find_nearest(sample)[3]
             if gap is not None and gap>limit:
-                _,_,face,fixed_gap = nearest_point(fixed_tree,sample)
+                fixed_hit = nearest_point(fixed_tree,sample)
+                face,fixed_gap = fixed_hit.index,fixed_hit.distance
                 if face is not None and fixed_gap is not None and fixed_gap<=gap+.125*limit:
                     marked.add(pinned[fixed_rows[face]])
     if marked and masks:
@@ -667,7 +720,7 @@ def fit_material_coverage(data: MeshData, record: Region, masks: tuple[int,...],
         start = len(original)
         for v in face:
             point = center*.35+original[v]*.65
-            hit = nearest_point(source.tree,point)[0]
+            hit = nearest_point(source.tree,point).location
             original.append(point if hit is None else hit)
         faces.extend((face[j],face[(j+1)%4],start+(j+1)%4,start+j) for j in range(4))
         faces.append(tuple(range(start,start+4)))
@@ -678,14 +731,19 @@ def fit_material_coverage(data: MeshData, record: Region, masks: tuple[int,...],
     indices = {v:i for i,v in enumerate(order)}
     points = [original[v] for v in order]
     cells = [tuple(indices[v] for v in face) for face in faces]
+    # Finishing refuses a fold its repair cannot clear, and clearing one widens the gap, so
+    # the fold goes first and the coverage fit closes the gap it leaves.
+    unfolded = batch_surface_rows.unfolded_cells(points,cells,len(fixed),masks,source,deadline)
+    start = points if unfolded is None else unfolded
+    points = [p.copy() for p in start]
     if not batch_transverse_rows.fit_coverage(points,cells,len(fixed),source,deadline,
                                               preserve_cells=True):
-        if not marked and not split:
+        if not marked and not split and unfolded is None:
             return None
-        points = [original[v] for v in order]
+        points = start
     placed = [points[indices[v]] for v in range(len(points))]
     trial=Patch(layout.boundary,tuple(map(batch_surface_rows.xyz,placed)),tuple(faces))
-    bad=batch_surface_rows.reversals(trial,source,deadline)
+    bad=surface_folds.reversals(trial,source,deadline)
     batch_surface_rows.redistribute(placed,trial.faces,bad-fixed,source)
     if masks:
         partners=disk_partners.disk_partners(layout.boundary,placed,faces,masks,MIRROR_DISTANCE,
@@ -695,29 +753,104 @@ def fit_material_coverage(data: MeshData, record: Region, masks: tuple[int,...],
             for v in fixed:
                 placed[v]=Vector(layout.points[v])
     verified = batch_surface_rows.verify(layout.boundary,placed,faces,slots,
-        masks,axes,False,sorted(fixed),source.area,source,deadline)
-    if verified is None or any(verified[0].points[v]!=layout.points[v] for v in fixed):
+        masks,axes,sorted(fixed),source.area,source,deadline)
+    # Fixed vertices were placed through single-precision Vectors, as the native layout stores
+    # them; compare at that precision so rounding a seam vertex does not count as moving it.
+    if verified is None or any(verified.layout.points[v]!=tuple(Vector(layout.points[v])) for v in fixed):
         return None
     return verified
 
 
+def best_band_level(fill: Callable[[float | None],Region], spacings: Sequence[int],
+                    status: ProjectionStatus, deadline: float | None) -> Region:
+    """The best band among coarseness levels (native `band_recovery::band_plan`).
+
+    Levels run in turn, coarsest first. A finer band takes longer to fill, so until one
+    meets the Surface Fit Target each level may use most of the time left; after that each
+    gets its own refinement window, as in `generate_disk`. Ties go to the finer level."""
+    if len(spacings)==1:
+        result = fill(deadline)
+        result.spacing = spacings[0]
+        return result
+    saved = status.snapshot()
+    best: Region | None = None
+    best_status = saved
+    failure: geometry.CircleRetry | geometry.CalculationLimit | None = None
+    limited = False
+    try:
+        for spacing in spacings:
+            usable = best is not None and best.level is not None and best.level.fit.clean
+            if usable and fill_refinement.first_only.get():
+                break
+            now = monotonic()
+            stop = deadline
+            if usable and fill_refinement.started.get() is not None:
+                stop = now+fill_refinement.window_seconds(0.)
+                stop = stop if deadline is None else min(stop,deadline)
+            elif spacing!=spacings[-1] and deadline is not None:
+                stop = now+max(0.,deadline-now)*2/3
+            status.restore(saved)
+            status.coarseness = spacing
+            try:
+                found = fill(stop)
+            except geometry.CalculationLimit as error:
+                candidate_audit.decision('coarseness level',spacing=spacing,timed_out=1.)
+                failure = error
+                # A level ended by its refinement window was not needed.
+                limited |= not usable or deadline is not None and monotonic()>=deadline
+                continue
+            except geometry.CircleRetry as error:
+                candidate_audit.decision('coarseness level',spacing=spacing,refused=1.)
+                failure = error
+                continue
+            found.spacing = spacing
+            cost = found.level
+            if cost is None:
+                candidate_audit.decision('coarseness level',spacing=spacing,unscored=1.)
+            else:
+                candidate_audit.decision('coarseness level',spacing=spacing,excess=cost.fit.excess,
+                                         folded=float(cost.fit.folded),cost=cost.cost)
+            # A layout the deadline left unscored only stands in for none.
+            if best is None or best.level is None or (cost is not None and (
+                    cost<best.level or cost==best.level and found.spacing<best.spacing)):
+                if best is not None:
+                    best.free()
+                best,best_status = found,status.snapshot()
+            else:
+                found.free()
+    except BaseException:
+        if best is not None:
+            best.free()
+        raise
+    if best is None:
+        status.restore(saved)
+        assert failure is not None
+        raise failure
+    status.restore(best_status)
+    status.coarseness = saved.coarseness
+    status.search_limited |= limited
+    return best
+
+
 def material_band_record(data: MeshData, band: Band, request: plans.Request, status: ProjectionStatus,
-                         constraints: Constraints, initial: dict[int,Vector], masks: tuple[int,...],
+                         constraints: Constraints, initial: dict[int,Vector], mirrors: band_layout.RimMaps,
                          capture: Callable[[tuple[int,...]],Donor], deadline: float | None) -> Region:
-    rings,faces=band
+    rings,faces=band.rims,band.faces
     rim=tuple(v for r in rings for v in r)
     ids=sorted(faces)
     labels=[0 if request.material_slots is None else request.material_slots.item(f) for f in ids]
     placed=data.updated({v:(p.x,p.y,p.z) for v,p in initial.items()}) if initial else data
-    loops=status.loops if request.mode in ('CONCENTRIC','CONCENTRIC_GRID') and status.loops>=0 else None
-    # The density a band fill searches for (native `region_fill`'s band request).
-    density = (status.density_search_target(status.density_factor)
-               if status.density_factor is not None
-               else 1./max(1,status.coarse_spacing) if not status.coarse_auto else 1.)
-    layout,materials,limited=material_contest.fit_band_materials(placed,rings,ids,labels,
-        plans.MaterialFit(request,status,capture),request.mode,loops,density,request.allow_tris,
-        status.inset_density,masks,status.seam_axes,constraints.maps,deadline)
-    status.search_limited |= limited
+    loops=status.loops if request.mode in ('CONCENTRIC','CONCENTRIC_GRID') else AUTOMATIC
+    # The faces a band fill aims for (native `region_fill`'s band request).
+    density = (FaceTarget(1.,Reference.BORDER) if status.density_factor is None else
+               FaceTarget(status.density_search_target(status.density_factor),Reference.SOURCE))
+    spacing = row_spacing(status.coarseness) if status.density_factor is None else 1
+    joined=material_contest.fit_band_materials(placed,rings,ids,labels,
+        plans.MaterialFit(request,status,capture),request.mode,loops,density,spacing,False,request.allow_tris,
+        status.inset_density,request.mode in ('CONCENTRIC','CONCENTRIC_GRID'),
+        tuple(mirror.mask for mirror in mirrors),status.seam_axes,mirrors,constraints.maps,deadline)
+    layout,materials=joined.fill.layout,joined.fill.slots
+    status.search_limited |= joined.limited
     band_layout.validate_surface(layout,deadline)
     if not source_repair.layout_clear(placed,rim,set(faces),layout,deadline):
         raise geometry.CircleRetry('The joined material band would cross surrounding faces.')
@@ -725,7 +858,7 @@ def material_band_record(data: MeshData, band: Band, request: plans.Request, sta
     barriers={e for pair in rings for e in boundary.ring_edges(data,list(pair),facts.boundary)}
     data.index()
     record=Region(rim,tuple(ids),tuple(sorted(facts.edges-barriers)),tuple(sorted(facts.vertices-set(rim))),
-        tuple((e,len(data.edge_faces.at(e))) for e in sorted(barriers)),{},layout=layout,donor=capture(tuple(ids)))
+        {e:len(data.edge_faces.at(e)) for e in sorted(barriers)},{},layout=layout,donor=capture(tuple(ids)))
     if initial:
         assert record.donor is not None
         try:
@@ -734,46 +867,49 @@ def material_band_record(data: MeshData, band: Band, request: plans.Request, sta
             record.free()
             raise
     record.materials=materials if request.material_slots is not None else None
+    record.level=joined.cost
     return record
 
 
 def fill_request(request: plans.Request, status: ProjectionStatus, preparation: Preparation | None,
-                 initial: dict[int,Vector], walk: tuple[float,int] | None,
+                 initial: dict[int,Vector], walk: density_policy.WalkOrigin | None,
                  material_changes: bool = False) -> dict[str,object]:
     """The operator's request and the status it starts from, for `RegionContext.fill`."""
     settings = finishing.get()
+    engine = current_engine()
+    assert engine is not None, 'The fill request is built only for the Rust helper'
     return {
-        'mode':request.mode,'goal':request.goal,'flat_fallback':request.flat_fallback,
+        'mode':request.mode,'goal':request.goal,
         'cleanse_border':request.cleanse_border,
         'allow_boundary_adaptation':request.allow_boundary_adaptation,
         'allow_hidden_border':request.allow_hidden_border,'material_changes':material_changes,
-        'initial':[(v,(p.x,p.y,p.z)) for v,p in initial.items()],
+        'initial':[engine.Position(v,(p.x,p.y,p.z)) for v,p in initial.items()],
         'prepared':preparation is not None,'layers':request.surrounding_layers,
         'relax_boundary':request.relax_boundary,'tangent_surroundings':request.tangent_surroundings,
-        'finish_relax':request.finish_relax,'allow_tris':request.allow_tris,
-        'seam_axes':list(status.seam_axes),'loops':None if status.loops<0 else status.loops,
-        'coarse_spacing':status.coarse_spacing,'coarse_auto':status.coarse_auto,
-        'guided':status.guided_search,
-        'density':None if status.density_factor is None else (status.density_factor,status.density_scan),
+        'allow_tris':request.allow_tris,
+        'seam_axes':list(status.seam_axes),'loops':status.loops,
+        'coarseness':status.coarseness,
+        'density':(None if status.density_factor is None else
+                   density_policy.DensityRequest(status.density_factor,status.scan)),
         'inset':status.inset_density,'density_area':status.density_unit_area,
         'density_floor':status.density_floor,'density_recovery':status.density_recovery,
         'hidden_border_used':status.hidden_border_used,'recording':development.active(),
-        'walk':None if walk is None else (*walk,density_policy.known_station.get()),
-        'density_reference':False if settings is None else settings.density_reference,
+        'walk':(None if walk is None else
+                density_policy.WalkRequest(walk.station,walk.direction,density_policy.known_station.get())),
+        'density_reference':settings is not None,
         'finish':None if settings is None else settings.request,
-        'repair_intersections':repair.get() is not None}
+        'repair':None if (repairing := repair.get()) is None else repairing.reach}
 
 
 @dataclass(frozen=True)
 class Finishing:
     """What the operator asks of the fill it publishes, for the Rust helper.
 
-    `request` is `region_finish.rs`'s FinishRequest; `density_reference` measures a
-    Density request against the faces around the selection. Python Code Only makes the
-    same decisions in `patch_operator.PatchOperation.execute` and `plan_patch`.
+    `request` is `region_finish.rs`'s FinishRequest. A Density request is then measured
+    against the faces around the selection. Python Code Only makes the same decisions in
+    `patch_operator.PatchOperation.execute` and `patch_plan.rebuild`.
     """
     request: dict[str,object]
-    density_reference: bool = False
 
 
 finishing: ContextVar[Finishing | None] = ContextVar('finishing',default=None)
@@ -781,13 +917,15 @@ finishing: ContextVar[Finishing | None] = ContextVar('finishing',default=None)
 
 @dataclass
 class Repair:
-    """What Repair Intersections did in the request's Rust call (`region_fill.rs`).
+    """What the repair of crossing source faces did in the request's Rust call (`region_fill.rs`).
 
-    `moved` holds the repaired source positions, `data` the repaired source the fill was
-    planned on, and `unrepaired` the refusal that left the source as it was. `only` marks a
-    Relax without surroundings, which publishes the repair alone. Python Code Only repairs
+    `reach` is what it may move: `INSIDE` only vertices inside the patch, which every request
+    may do, or `AROUND` those outside it too, which Repair Intersections permits. `moved` holds the repaired source positions, `data` the repaired source the fill was
+    planned on, and `unrepaired` the refusal that left the source as it was. `only` marks an
+    `AROUND` repair for Relax without surroundings, which publishes the repair alone. Python Code Only repairs
     in `patch_operator.PatchOperation.plan_patch`.
     """
+    reach: source_repair.Reach
     moved: dict[int,Vector] = field(default_factory=dict[int,Vector])
     unrepaired: RefusedInput | None = None
     data: MeshData | None = None
@@ -797,12 +935,19 @@ class Repair:
 repair: ContextVar[Repair | None] = ContextVar('repair',default=None)
 
 
+@dataclass(frozen=True, slots=True)
+class PlanningSource:
+    """The selection a fill was planned on and the constraints bound to it."""
+    selected: Selection
+    constraints: Constraints
+
+
 def take_repair(filled: NativeFilled, selected: Selection, constraints: Constraints,
-                deadline: float | None) -> tuple[Selection,Constraints]:
+                deadline: float | None) -> PlanningSource:
     """Record the call's repair and return the repaired source the fill was planned on."""
     record = repair.get()
     if record is None:
-        return selected,constraints
+        return PlanningSource(selected,constraints)
     record.unrepaired = None
     if filled.unrepaired is not None:
         try:
@@ -811,28 +956,28 @@ def take_repair(filled: NativeFilled, selected: Selection, constraints: Constrai
                 raise filled.unrepaired
         except RefusedInput as error:
             record.unrepaired = error
-    record.moved = {v:Vector(p) for v,p in filled.repaired}
+    record.moved = {p.vertex:Vector(p.point) for p in filled.repaired}
     record.only = bool(filled.repaired) and filled.route is None and filled.failure is None
     if not filled.repaired:
-        return selected,constraints
-    data = selected.data.updated(dict(filled.repaired))
+        return PlanningSource(selected,constraints)
+    data = selected.data.updated(position_map(filled.repaired))
     record.data = data
-    return Selection(data),Constraints(data,constraints.maps,deadline)
+    return PlanningSource(Selection(data),Constraints(data,constraints.maps,deadline))
 
 
 def retained_finish(publication: Publication, status: ProjectionStatus,
                     request: dict[str,object]) -> dict[str,object]:
-    """A retained fill's records and reported measurements, for finishing it again."""
+    """A retained fill's records and reported measurements, for finishing it again. The
+    Rust helper measures its surface fit where it now stands."""
     reference = status.density_reference
     return {'request':request,'evidence':publication.native_evidence,
             'donors':[set(record.faces) for record in publication.records],
             'slots':[None if record.materials is None else list(record.materials)
                      for record in publication.records],
             'selected':list(publication.selected),
-            'surface':(status.surface_gap,status.surface_unmeasured),
-            'density':None if reference is None else (reference,list(status.density_counts),
-                                                      list(status.density_sizes)),
-            'original_disabled':status.original_disabled}
+            'allowances':status.adapted_faces+status.preserved_faces,
+            'density':(None if reference is None else
+                       RetainedDensity(reference,status.density_counts,status.density_sizes))}
 
 
 def report_finish(finish: NativeFinish, status: ProjectionStatus) -> None:
@@ -840,20 +985,17 @@ def report_finish(finish: NativeFinish, status: ProjectionStatus) -> None:
     if finish.relaxation is not None:
         status.relaxation_fraction = 0.
         status.relaxation_refusal = finish.relaxation
-    if finish.relax_limited:
-        status.relaxation_fraction = 0.
-        status.search_limited = True
-    if finish.surface_measured:
-        status.surface_gap = finish.surface_gap
-        status.surface_unmeasured = False
+    status.unfolded = finish.unfolded
+    status.record_surface(finish.surface)
     if finish.density_reference is not None:
-        status.density_reference = finish.density_reference
-        status.density_match = finish.density_match
+        match = finish.density_match
+        status.density_reference = DensityReference.from_native(finish.density_reference)
+        status.density_match = None if match is None else PhysicalFit.from_native(match)
 
 
 def finish_retained(publication: Publication, source: MeshData, status: ProjectionStatus,
                     request: dict[str,object], deadline: float | None
-                    ) -> tuple[Publication,NativeFinish]:
+                    ) -> 'RetainedFinish':
     """Finish a retained fill whose surroundings stay as published, in one Rust call."""
     phase = publication.phase
     with geometry.native_call('finishing the retained fill',refusal=boundary.native_refusal):
@@ -862,13 +1004,20 @@ def finish_retained(publication: Publication, source: MeshData, status: Projecti
         finish = context.finish_fill(origin,retained_finish(publication,status,request),
                                      remaining_seconds(deadline))
     if not finish.moved:
-        return publication.clone(),finish
-    prepared = phase.data.updated(dict(finish.moved))
-    return publication.positioned(prepared.source.positions,data=prepared),finish
+        return RetainedFinish(publication.clone(),finish)
+    prepared = phase.data.updated(position_map(finish.moved))
+    return RetainedFinish(publication.positioned(prepared.source.positions,data=prepared),finish)
+
+
+@dataclass(frozen=True, slots=True)
+class RetainedFinish:
+    """A retained fill finished again, and the Rust helper's report of that finishing."""
+    publication: Publication
+    finish: NativeFinish
 
 
 def native_fill(context: NativeRegionContext, request: dict[str,object],
-                select_mode: tuple[bool,bool,bool], maps: NativeSourceMaps, slots: Integers | None,
+                select_mode: SelectMode, maps: NativeSourceMaps, slots: Integers | None,
                 browser: NativeDensityBrowser | None, seconds: float | None) -> NativeFilled:
     """A request's one Rust helper call (`RegionContext.fill`)."""
     return context.fill(request,select_mode,maps,slots,browser,seconds)
@@ -897,7 +1046,7 @@ class CircleFill:
     Circle, checks its area and fills the prepared phase. `request` is the Circle request
     (`exact_patch.circle_request`) and `take` raises a failure of the stages before the
     fill and records what they made. Python Code Only composes the same stages in
-    `circle_operator.adaptive_circle`.
+    `circle_operator.filled_circle`.
     """
     request: dict[str,object]
     take: Callable[[NativeCircled],None]
@@ -911,8 +1060,8 @@ class PolygonFill:
     """A Polygon request whose fill runs in the Polygon's one Rust helper call.
 
     The call (`region_polygon.rs`) routes the outline through the selected corners, shapes
-    its sides, repairs the exterior and fills the prepared phase, guided by the shaped
-    surface. `request` is the Polygon request (`polygon.polygon_request`) and `take`
+    its sides, repairs the exterior and fills the prepared phase on the surface it took
+    along. `request` is the Polygon request (`polygon.polygon_request`) and `take`
     raises a failure of the stages before the fill and records what they made; `shape`
     is the shape the fill was planned on. Python Code Only composes the same stages in
     `polygon.rebuild_polygon`.
@@ -925,7 +1074,7 @@ class PolygonFill:
         """The shaped positions and faces, which a Relax publishes as coordinates."""
         if self.shape is None:
             return None
-        return Preparation.capture({v:Vector(p) for v,p in self.shape.positions()},
+        return Preparation.capture({p.vertex:Vector(p.point) for p in self.shape.positions()},
             set(integer_list(np.frombuffer(self.shape.faces_view(),dtype=np.int32))))
 
 
@@ -933,10 +1082,10 @@ polygon_fill: ContextVar[PolygonFill | None] = ContextVar('polygon_fill',default
 
 
 def circle_resolution(context: NativeRegionContext, circle: CircleFill, request: dict[str,object],
-                      select_mode: tuple[bool,bool,bool], selected: Selection,
+                      select_mode: SelectMode, selected: Selection,
                       constraints: Constraints, slots: Integers | None,
                       browser: NativeDensityBrowser | None,
-                      deadline: float | None) -> tuple[NativeFilled,Selection,Constraints]:
+                      deadline: float | None) -> 'ResolvedFill':
     """Make a Circle fill's one call and return its fill with the prepared phase it was
     planned on and the mirror maps the call bound to that phase."""
     engine = current_engine()
@@ -947,16 +1096,16 @@ def circle_resolution(context: NativeRegionContext, circle: CircleFill, request:
     circle.take(circled)
     assert (circled.prepared is not None and circled.filled is not None
             and circled.prepared_maps is not None)
-    data = selected.data.bind_prepared(*circled.prepared,engine,rebind=False)
-    return (circled.filled,Selection(data),
-            Constraints.from_owner(data,circled.prepared_maps,deadline))
+    data = selected.data.bind_prepared(circled.prepared,engine,rebind=False)
+    return ResolvedFill(circled.filled,PlanningSource(Selection(data),
+            Constraints.from_owner(data,circled.prepared_maps,deadline)))
 
 
 def polygon_resolution(context: NativeRegionContext, polygon: PolygonFill, request: dict[str,object],
-                       select_mode: tuple[bool,bool,bool], selected: Selection,
+                       select_mode: SelectMode, selected: Selection,
                        constraints: Constraints, slots: Integers | None,
                        browser: NativeDensityBrowser | None,
-                       deadline: float | None) -> tuple[NativeFilled,Selection,Constraints]:
+                       deadline: float | None) -> 'ResolvedFill':
     """Make a Polygon fill's one call and return its fill with the prepared phase it was
     planned on and the mirror maps the call bound to that phase."""
     engine = current_engine()
@@ -967,15 +1116,31 @@ def polygon_resolution(context: NativeRegionContext, polygon: PolygonFill, reque
     polygon.shape = polygoned.shape
     assert (polygoned.prepared is not None and polygoned.filled is not None
             and polygoned.prepared_maps is not None)
-    data = selected.data.bind_prepared(*polygoned.prepared,engine,rebind=False)
-    return (polygoned.filled,Selection(data),
-            Constraints.from_owner(data,polygoned.prepared_maps,deadline))
+    data = selected.data.bind_prepared(polygoned.prepared,engine,rebind=False)
+    return ResolvedFill(polygoned.filled,PlanningSource(Selection(data),
+            Constraints.from_owner(data,polygoned.prepared_maps,deadline)))
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedFill:
+    """A Circle or Polygon call's fill and the prepared source it was planned on."""
+    filled: NativeFilled
+    source: PlanningSource
+
+
+@dataclass(frozen=True, slots=True)
+class Resolution:
+    """The request's one Rust helper call: the route it resolved (None when it published
+    only a repair), its fill and the source the fill was planned on."""
+    route: Route | None
+    filled: NativeFilled
+    source: PlanningSource
 
 
 def native_resolution(bm: BMesh, selected: Selection, request: plans.Request, constraints: Constraints,
                       preparation: Preparation | None, status: ProjectionStatus,
-                      initial: dict[int,Vector], walk: tuple[float,int] | None,
-                      deadline: float | None) -> tuple[Route | None,NativeFilled,Selection,Constraints]:
+                      initial: dict[int,Vector], walk: density_policy.WalkOrigin | None,
+                      deadline: float | None) -> Resolution:
     """Make the request's one Rust helper call and report the route it resolved."""
     engine = current_engine()
     assert engine is not None
@@ -991,64 +1156,79 @@ def native_resolution(bm: BMesh, selected: Selection, request: plans.Request, co
             context = selected.data.native_regions(deadline)
             assert context is not None
             planned = fill_request(request,status,preparation,initial,walk,changes is not None)
-            select_mode = 'VERT' in modes,'EDGE' in modes,'FACE' in modes
+            select_mode = SelectMode.of(modes)
             circle,polygon = circle_fill.get(),polygon_fill.get()
+            resolved: ResolvedFill | None = None
             if circle is not None:
-                filled,selected,constraints = circle_resolution(
-                    context,circle,planned,select_mode,selected,constraints,
-                    request.material_slots,browser,deadline)
+                resolved = circle_resolution(context,circle,planned,select_mode,selected,constraints,
+                                             request.material_slots,browser,deadline)
             elif polygon is not None:
-                filled,selected,constraints = polygon_resolution(
-                    context,polygon,planned,select_mode,selected,constraints,
-                    request.material_slots,browser,deadline)
+                resolved = polygon_resolution(context,polygon,planned,select_mode,selected,constraints,
+                                              request.material_slots,browser,deadline)
+            if resolved is not None:
+                filled = resolved.filled
+                selected,constraints = resolved.source.selected,resolved.source.constraints
             else:
                 filled = native_fill(context,planned,select_mode,constraints.native_maps(),
                                      request.material_slots,browser,remaining_seconds(deadline))
             if changes is not None:
                 changes.unconstrained = filled.unconstrained
-        selected,constraints = take_repair(filled,selected,constraints,deadline)
+        source = take_repair(filled,selected,constraints,deadline)
+        if filled.shaped_source is not None:
+            data = source.selected.data.bind_prepared(filled.shaped_source,engine)
+            source = PlanningSource(Selection(data),Constraints(data,constraints.maps,deadline))
         if filled.route is None:
             if filled.failure is None:
-                return None,filled,selected,constraints  # The repair alone (`Repair.only`).
+                return Resolution(None,filled,source)  # The repair alone (`Repair.only`).
             raise filled.failure
-    return native_route(filled.route,request,status),filled,selected,constraints
+    return Resolution(native_route(filled.route,request,status),filled,source)
 
 
 def engine_rebuild(bm: BMesh, selected: Selection, request: plans.Request, constraints: Constraints,
                    preparation: Preparation | None, status: ProjectionStatus,
                    capture_base: Callable[[BasePatch],None] | None,
                    donor_source: recovery.MeshState | None, initial: dict[int,Vector],
-                   walk: tuple[float,int] | None, deadline: float | None) -> tuple[Replacement,int]:
+                   walk: density_policy.WalkOrigin | None, deadline: float | None
+                   ) -> Planned:
     """Plan a request in one Rust helper call, then report and publish its outcome.
 
     The call resolves the route and runs the stage it resolves to (`region_fill.rs`):
     the band fill or Density step, the band or region relaxation, or the disk fill.
     """
-    requested_goal = request.goal
-    route,filled,selected,constraints = native_resolution(bm,selected,request,constraints,preparation,
-                                                          status,initial,walk,deadline)
+    resolution = native_resolution(bm,selected,request,constraints,preparation,
+                                   status,initial,walk,deadline)
+    route,filled = resolution.route,resolution.filled
+    selected,constraints = resolution.source.selected,resolution.source.constraints
     if route is None:
-        return Replacement.coordinate_plan(bm,{v:Vector(p) for v,p in filled.repaired}),1
+        return Planned(Replacement.coordinate_plan(
+            bm,{p.vertex:Vector(p.point) for p in filled.repaired}),1)
     request = route.request
+    # A Flat or Dome goal moved the source it was planned on. Relaxed vertices start there, and
+    # attributes come from where the goal put their faces.
+    initial = {**initial,**{p.vertex:Vector(p.point) for p in filled.shaped}}
     if filled.density is not None:
-        status.density_factor,status.density_unit_area,status.density_scale = filled.density
+        searched = filled.density
+        status.density_factor = searched.target
+        status.density_unit_area = searched.unit_area
+        status.density_scale = searched.scale
         if walk is not None:
-            walk = status.density_factor,walk[1]
-    def with_finish(published: tuple[Replacement,int]) -> tuple[Replacement,int]:
-        published[0].finish = filled.finish
+            walk = density_policy.WalkOrigin(searched.target,walk.direction)
+    def with_finish(published: Planned) -> Planned:
+        published.plan.finish = filled.finish
         return published
     if route.kind == 'BAND':
         bands = route.bands
         if request.mode == 'RELAX':
-            result,finished = band_layout.relaxed_band(
+            relaxed = band_layout.relaxed_band(
                 lambda: stage_result(filled,filled.band_relaxation),status,constraints)
+            result = relaxed.region
             try:
-                return publish_relaxed(bm,selected,result.faces,result.coordinates,finished,
-                                       initial,preparation,status,deadline),1
+                return Planned(publish_relaxed(bm,selected,result.faces,result.coordinates,
+                                               relaxed.surroundings,initial,preparation,status,deadline),1)
             finally:
                 result.free()
         if status.density_factor is not None:
-            status.set_density_images(len(bands[0][1]),[len(region) for _,region in bands])
+            status.set_density_images(len(bands[0].faces),[len(band.faces) for band in bands])
         try:
             return with_finish(engine_band(bm,selected,bands,status,capture_base,request,donor_source,
                                         walk,initial,filled))
@@ -1056,20 +1236,20 @@ def engine_rebuild(bm: BMesh, selected: Selection, request: plans.Request, const
             if geometry.Reason.SEAM_CROSSING in error.reasons:
                 plans.advise_seam(error)
             raise
-    regions = [(ring,set(faces)) for ring,faces in route.regions]
+    regions = route.regions
     if route.kind == 'ROUTED':
         # A face-stepped outline: its regions follow existing edges, not the selection.
         # The Rust helper also refuses a relaxation that folds an original polygon.
-        return engine_relax(bm,Selection(selected.data),regions,{},constraints,deadline,status,
-                            requested_goal,None,filled,routed=True),len(regions)
+        return Planned(engine_relax(bm,Selection(selected.data),regions,initial,constraints,deadline,status,
+                                    None,filled,routed=True),len(regions))
     if route.kind == 'RELAX':
         polygon = polygon_fill.get()
         if preparation is None and polygon is not None:
             preparation = polygon.preparation()
-        return engine_relax(bm,selected,regions,initial,constraints,deadline,status,request.goal,
-                            preparation,filled),route.count
+        return Planned(engine_relax(bm,selected,regions,initial,constraints,deadline,status,
+                                    preparation,filled),route.count)
     return with_finish(engine_disk(bm,selected,request,status,capture_base,donor_source,walk,filled,
-                                deadline))
+                                deadline,initial))
 
 def stage_result[T](filled: NativeFilled, result: T | None) -> T:
     """Raise a stage failure inside its caller's native error translation."""
@@ -1082,13 +1262,13 @@ def stage_result[T](filled: NativeFilled, result: T | None) -> T:
 
 def engine_band(bm: BMesh, selected: Selection, bands: tuple[Band,...], status: ProjectionStatus,
                 capture_base: Callable[[BasePatch],None] | None, request: plans.Request,
-                donor_source: recovery.MeshState | None, walk: tuple[float,int] | None,
-                initial: dict[int,Vector], filled: NativeFilled) -> tuple[Replacement,int]:
+                donor_source: recovery.MeshState | None, walk: density_policy.WalkOrigin | None,
+                initial: dict[int,Vector], filled: NativeFilled) -> Planned:
     """Publish a two-rim strip and its mirrored copies filled by the request's one Rust call.
 
     The Rust helper plans the strip (with Concentric collar rows, or, when the bands carry
     several of the request's material slots, joining their material domains after checking
-    that the reflected bands match), smooths it for Relax Interior, refuses one that
+    that the reflected bands match), refuses one that
     crosses itself, reflects it onto the mirrored bands and relaxes the surroundings
     (`region_fill.rs`). With `walk` (a density station and direction) it also walks the
     density intervals and returns the fill of the stop it settles on. `filled` holds
@@ -1097,76 +1277,76 @@ def engine_band(bm: BMesh, selected: Selection, bands: tuple[Band,...], status: 
     """
     engine = current_engine()
     assert engine is not None
-    rings,_ = bands[0]
+    rings = bands[0].rims
     rim = tuple(v for ring in rings for v in ring)
     visible = status
     if walk is None:
         factor = status.density_factor
         with geometry.native_call('filling the band', refusal=boundary.native_refusal):
-            composition,moved,rows,sizes,limited,shape_fraction,choices = stage_result(filled,filled.band_fill)
+            band = stage_result(filled,filled.band_fill)
+        limited = band.limited
     else:
         with geometry.native_call('searching for another usable density', refusal=boundary.native_refusal):
-            chosen,bounded,tried,refusals,limited,minimum,expired,rejected = stage_result(filled,filled.band_browsed)
-        if bounded:
+            step = stage_result(filled,filled.band_browsed)
+        if step.bounded:
             raise density_policy.ReachedKnownStation
-        if chosen is None:
-            raise NoStop(tried,refusals,limited,minimum,expired,candidate_refusals(rejected))
-        factor,(composition,moved,rows,sizes,chosen_limited,shape_fraction,choices) = chosen
-        limited |= chosen_limited
+        if step.chosen is None:
+            raise NoStop.of(step)
+        factor,band = step.chosen.target,step.chosen.fill
+        limited = step.limited or band.limited
         # The stop is reported as a direct request for its target.
         status = status.snapshot()
-        status.density_factor,status.density_scan = factor,0
-        saved = capture_base
+        status.density_factor,status.scan = factor,Scan.EXACT
+        saved,origin = capture_base,walk
         def keep(base: BasePatch) -> None:
-            base.status.density_factor,base.status.density_scan = walk
+            base.status.density_factor,base.status.scan = origin.station,origin.direction
             assert saved is not None
             saved(base)
         capture_base = None if saved is None else keep
     status.search_limited |= limited
-    status.band_shape_fraction = min(status.band_shape_fraction,shape_fraction)
-    phase = splice.bind_native(selected.data,composition,engine)
-    final = replace(phase,data=phase.data.updated(dict(moved))) if moved else phase
+    status.record_surface(band.surface)
+    phase = splice.bind_native(selected.data,band.composition,engine)
+    moved,rows,sizes = band.moved,band.records,band.sizes
+    final = replace(phase,data=phase.data.updated(position_map(moved))) if moved else phase
     report_origins(engine,record_layouts(rows))
     records = engine_records(rows)
-    fitted_rows,materials = choices
+    fitted_rows,materials = band.choices.rows,band.choices.slots
     if fitted_rows is not None:
         status.fitted_loops = fitted_rows-1
     if materials is not None:
         # Every band copy carries the face slots of the joined material domains.
         for record in records:
             record.materials = tuple(materials)
-    if request.finish_relax and records[0].relaxed is None:
-        status.relaxation_fraction=0.
-    finished = DiskGeometry(bm,selected.data,final,phase.data,records,tuple(row[-1] for row in rows),
+    finished = DiskGeometry(bm,selected.data,final,phase.data,records,tuple(row.selected for row in rows),
         None if donor_source is None else donor_source.clone(),request.tangent(),initial or {})
     try:
         if factor is None:
             if request.mode=='ADAPTIVE':
-                status.coarse_used.append(used_coarseness(status))
+                status.coarse_used.append(band.choices.spacing)
         else:
             assert sizes is not None
-            status.density_sizes += (sizes,)
+            status.density_sizes += (SizeChange.from_native(sizes),)
             original = sum(len(record.faces) for record in records)
-            status.density_counts = ((original,sum(map(len,phase.created_faces))),)
+            status.density_counts = (FaceCounts(original,sum(map(len,phase.created_faces))),)
             # Annular Euler characteristic is zero: one more face per annulus than the disk
             # bound, plus one for odd total rim parity.
             status.density_minimum += (sum(len(record.ring)//2-1 for record in records)
                                        + (len(rings)-1+len(rim)%2)*len(records))
-        status.triangles = sum((record.relaxed or record.layout).triangle_count for record in records
+        status.triangles = sum(record.layout.triangle_count for record in records
                                if record.layout is not None)
     except BaseException:
         finished.free()
         raise
     found = finished.publish(status,capture_base)
     if walk is not None:
-        status.density_factor,status.density_scan = walk
+        status.density_factor,status.scan = walk.station,walk.direction
         visible.restore(status)
     return found
 
 
-def engine_relax(bm: BMesh, selected: Selection, regions: list[tuple[tuple[int,...],set[int]]],
+def engine_relax(bm: BMesh, selected: Selection, regions: tuple[SourceRegion,...],
                  initial: dict[int,Vector], constraints: Constraints, deadline: float | None,
-                 status: ProjectionStatus, goal: GoalShape, preparation: Preparation | None,
+                 status: ProjectionStatus, preparation: Preparation | None,
                  filled: NativeFilled, *, routed: bool = False) -> Replacement:
     """Publish regions the request's one Rust call relaxed inside their fixed rims, then
     their surroundings.
@@ -1177,21 +1357,18 @@ def engine_relax(bm: BMesh, selected: Selection, regions: list[tuple[tuple[int,.
     report.
     """
     try:
-        completed,moved,failure,refusal = stage_result(filled,filled.regions_relaxation)
+        relaxation = stage_result(filled,filled.regions_relaxation)
     except TimeoutError as error:
         raise geometry.CalculationLimit('relaxing the face-stepped patches' if routed else
                                         'relaxing the patch regions') from error
     except ValueError as error:
         plans.relaxation_failure(error,constraints,status,len(regions))
-    status.missed += completed.missed
-    status.outside += completed.outside
-    # A face-stepped outline reports projection only on the surface it follows.
-    if not routed or goal=='ORIGINAL':
-        status.projection_started = completed.started
+    completed = relaxation.relaxed
     status.conformed += completed.conformed
-    faces = tuple(sorted({f for _,members in regions for f in members}))
-    return publish_relaxed(bm,selected,faces,dict(completed.positions()),(moved,failure,refusal),
-                           initial,preparation,status,deadline)
+    faces = tuple(sorted({f for region in regions for f in region.faces}))
+    return publish_relaxed(bm,selected,faces,position_map(completed.positions()),
+                           band_layout.Surroundings.of(relaxation),initial,preparation,status,
+                           deadline)
 
 
 def publish_relaxed(bm: BMesh, selected: Selection, faces: tuple[int,...],
@@ -1199,39 +1376,47 @@ def publish_relaxed(bm: BMesh, selected: Selection, faces: tuple[int,...],
                     initial: dict[int,Vector], preparation: Preparation | None,
                     status: ProjectionStatus, deadline: float | None) -> Replacement:
     """The coordinate plan of faces relaxed in place, after their surroundings' own report."""
-    moved,failure,refusal = surroundings
-    if refusal is not None:
+    if surroundings.refusal is not None:
         with geometry.native_call('relaxing the surroundings', refusal=boundary.native_refusal):
-            raise refusal
-    if failure is not None:
-        code,rows,distance = failure
-        raise symmetry.projection_error(code,set(rows),distance)
+            raise surroundings.refusal
+    if surroundings.failure is not None:
+        raise symmetry.projection_error(surroundings.failure)
     geometry.check_deadline(deadline,'finishing the patches')
-    return in_place_plan(bm,selected,faces,preparation,status,initial,
-        {v:Vector(p) for v,p in relaxed.items()},{v:Vector(p) for v,p in moved})
+    return in_place_plan(bm,selected,faces,preparation,status,deadline,initial,
+        {v:Vector(p) for v,p in relaxed.items()},
+        {p.vertex:Vector(p.point) for p in surroundings.moved})
 
 
 def in_place_plan(bm: BMesh, selected: Selection, faces: tuple[int,...], preparation: Preparation | None,
-                  status: ProjectionStatus, *moves: dict[int,Vector]) -> Replacement:
+                  status: ProjectionStatus, deadline: float | None, *moves: dict[int,Vector]) -> Replacement:
     """Faces that keep their topology, at the prepared positions overlaid by each of moves."""
     # Python Code Only planned from the prepared positions, and passes them in `moves`.
     coordinates = (preparation.plan().vectors() if preparation is not None
                    and using_native() else {})
     for layer in moves:
         coordinates.update(layer)
+    if not using_native():
+        crossings.refuse(selected.data,coordinates,set(),deadline)
     status.triangles = sum(len(selected.data.corners(f))==3 for f in faces)
     flags = selected.data.source.flags
     return Replacement.coordinate_plan(bm,coordinates,faces=faces,
-        selection=None if preparation is None else
-        (flags['.select_vert'],flags['.select_edge'],flags['.select_poly']))
+        selection=None if preparation is None else SelectionFlags.of(flags))
 
 
-def absorbed_faces(selected: Selection, images: list[input_regions.Image]) -> tuple[int,int] | None:
+@dataclass(frozen=True, slots=True)
+class Absorbed:
+    """The faces regions took in that the user had not selected, of all the faces they
+    select (native `region_disk::Absorbed`)."""
+    taken: int
+    selected: int
+
+
+def absorbed_faces(selected: Selection, images: list[input_regions.Image]) -> Absorbed | None:
     """Unselected faces the regions take in, with the region size, when only some are."""
     faces={f for image in images if image.selected for f in image.faces}
     chosen=selected.data.source.flags['.select_poly']
     absorbed=sum(not chosen.item(f) for f in faces)
-    return (absorbed,len(faces)) if 0<absorbed<len(faces) else None
+    return Absorbed(absorbed,len(faces)) if 0<absorbed<len(faces) else None
 
 
 def whole_regions(selected: Selection, images: list[input_regions.Image]) -> Selection:
@@ -1251,278 +1436,411 @@ def whole_regions(selected: Selection, images: list[input_regions.Image]) -> Sel
 
 
 def ordinary_disk(bm: BMesh,selected: Selection,images: list[input_regions.Image],
-                  maps: tuple[tuple[int,Integers],...],deadline: float | None,status: ProjectionStatus,
+                  maps: Maps,deadline: float | None,status: ProjectionStatus,
                   capture_base: Callable[[BasePatch],None] | None,request: plans.Request,
                   donor_source: recovery.MeshState | None,preparation: Preparation | None,
                   constraints: Constraints,initial: dict[int,Vector],mixed_materials: bool,
-                  *, comparison_scope: set[int] | None = None) -> tuple[Replacement,int]:
-    region=images[0].faces
+                  *, comparison_scope: set[int] | None = None) -> Planned:
     absorbed=absorbed_faces(selected,images)
     if absorbed is not None:
         # Planning below sees every region face as selected, so record here which were not.
-        status.included_faces,status.repair_faces=absorbed
+        status.included_faces,status.repair_faces=absorbed.taken,absorbed.selected
     reselected=whole_regions(selected,images)
     if reselected is not selected:
         selected=reselected
         constraints=Constraints(selected.data,maps,deadline)
-    mode,goal_shape=request.mode,request.goal
-    surrounding_layers,relax_boundary=request.surrounding_layers,request.relax_boundary
-    source_guide=request.guide
-    def generate(stop: float | None, save: Callable[[BasePatch], None] | None) -> tuple[Replacement,int]:
-        if (request.finish_relax and goal_shape=='ORIGINAL'
-                and status.density_factor is None and not status.coarse_auto
-                and (mode=='ADAPTIVE' or mode=='GRID' and status.coarse_spacing==0)
-                and len(images)==1 and region
-                and not (mixed_materials or source_guide or maps or status.seam_axes or preparation)):
-            bases: list[BasePatch]=[]
-            raw,count=generate_disk(bm,selected,images,maps,stop,status,bases.append,
-                replace(request,finish_relax=False),donor_source,preparation,constraints,initial,
-                mixed_materials,comparison_scope=comparison_scope)
-            try:
-                if not bases or status.original_disabled:
-                    if bases and save is not None:
-                        save(bases.pop())
-                    return raw,count
-                base,=bases
-                trial=base.copy()
-                try:
-                    relaxed,count=relax_base(trial,surrounding_layers,relax_boundary,stop,constraints=constraints,
-                        smoothed_on=selected.data,original_surface=True,refresh_interior=True)
-                    if relax_boundary:
-                        try:
-                            assert raw.publication is not None and relaxed.publication is not None
-                            baseline=finished_quality(raw.publication,selected.data,stop)
-                            trial_quality=finished_quality(relaxed.publication,selected.data,stop,raw.publication.evidence)
-                            if not trial_quality.improves(baseline):
-                                raise geometry.CircleRetry('Interior relaxation worsens the finished patch.')
-                        except BaseException:
-                            relaxed.free()
-                            raise
-                except (geometry.CircleRetry,geometry.CalculationLimit) as skipped:
-                    status.relaxation_fraction=base.status.relaxation_fraction=0.
-                    # An expired relaxation is a time limit, not a refusal: report it as one.
-                    if isinstance(skipped,geometry.CalculationLimit):
-                        status.search_limited=base.status.search_limited=True
-                else:
-                    raw.free()
-                    raw=relaxed
-                    bases.append(trial)
-                finally:
-                    if bases[-1] is not trial:
-                        trial.free()
-                if save is not None:
-                    save(bases.pop())
-                return raw,count
-            except BaseException:
-                raw.free()
-                raise
-            finally:
-                for remaining in bases:
-                    remaining.free()
-        return generate_disk(bm,selected,images,maps,stop,status,save,request,donor_source,
-                             preparation,constraints,initial,mixed_materials,comparison_scope=comparison_scope)
-    return generate(deadline,capture_base)
+    return generate_disk(bm,selected,images,maps,deadline,status,capture_base,request,donor_source,
+                         preparation,constraints,initial,mixed_materials,comparison_scope=comparison_scope)
 
 
-def measure_publication_fit(publication: Publication, source: MeshData) -> None:
-    _,_,gap=fit_excess(source,publication.records,publication.phase,None)
-    publication.fit=(gap,candidate_audit.Parameters(batch_surface_rows.surface_tolerance.get(),
-                                                     fill_score.surface_fit_weight.get(),None))
+def measure_retained(publication: Publication, source: MeshData, status: ProjectionStatus) -> None:
+    """Measure a retained fill where it now stands. Relaxing the surroundings again can
+    have moved the rim since any earlier measurement."""
+    status.surface_fit = fit_excess(source,publication.records,publication.phase,None)
 
 
-def finished_quality(publication: Publication, source: MeshData, deadline: float | None,
-                     prior: candidate_audit.Candidate | None=None, *, distance: float | None=None
-                     ) -> quality.ResultQuality:
-    data=publication.phase.data
-    faces=tuple(f for rows in publication.phase.created_faces for f in rows)
-    measured=quality.measure_plan(data,data.source.positions,faces)
-    if distance is None:
-        _,_,distance=fit_excess(source,publication.records,publication.phase,deadline)
-    parameters=candidate_audit.Parameters(batch_surface_rows.surface_tolerance.get(),
-                                          fill_score.surface_fit_weight.get(),None)
-    return publication_quality(publication,measured,distance,parameters,'relaxation comparison',prior)
+def record_publication_costs(publication: Publication, source: MeshData, status: ProjectionStatus) -> bool:
+    """Give publication the costs the search charged the fill: its surface gap, its distance
+    from the Density target and its border changes (native `region_finish::Finish`). Returns
+    whether the fill still folds."""
+    if status.surface_fit is NoFit.UNMEASURED:
+        # Publication work, which the search deadline does not limit.
+        measure_retained(publication,source,status)
+    gap = status.source_gap
+    counts=total_counts(status.density_counts)
+    reference=status.density_reference
+    counted=reference is not None and counts.original and counts.made
+    publication.fit=PublicationFit(gap,fit_order(status).excess,
+        fill_score.Request.density(counts.original*reference.target/reference.scale) if reference is not None and counted
+        else fill_score.Request(),
+        counts.made if counted else None,status.adapted_faces+status.preserved_faces,candidate_audit.Parameters(
+        batch_surface_rows.surface_tolerance.get(),fill_score.surface_fit_weight.get(),None))
+    return not status.known_unfolded
 
 
 def publication_quality(publication: Publication, measured: quality.ResultQuality, gap: float | None,
-                        parameters: candidate_audit.Parameters, stage: str,
-                        prior: candidate_audit.Candidate | None=None) -> quality.ResultQuality:
+                        fit: PublicationFit) -> quality.ResultQuality:
+    """The quality with the finished fill's score, recorded as its publication review."""
     data=publication.phase.data
     faces=tuple(f for rows in publication.phase.created_faces for f in rows)
-    placed=source_repair.layout(data.source.positions,[tuple(integer_list(data.corners(f))) for f in faces])
-    base=measured.base_rank()[0]
-    surface=parameters.weight*gap if gap is not None else 0.
-    total=base+surface
-    terms: candidate_audit.Terms=(('base',base),('total',total),('exits',measured.exits),
-                                 ('considered',measured.considered),('poles',measured.poles))
-    if gap is not None:
-        terms+=(('gap',gap),('surface',surface))
-    parents=evidence_parents(publication.evidence,publication.records)
-    if prior is not None:
-        parents.append(prior)
-    publication.evidence=candidate_audit.assess(stage,0,placed.points,placed.faces,parameters,
-        terms,(total,),parents)
-    return replace(measured,surface_cost=surface)
+    placed=crossings.layout(data.source.positions,[tuple(integer_list(data.corners(f))) for f in faces])
+    measures=measured.measures(fill_score.Fit(fit.excess),gap,fit.allowances)
+    if fit.made is not None:
+        measures=replace(measures,faces=fit.made)
+    with batch_surface_rows.surface_fit(fit.parameters.target,fit.parameters.weight):
+        rank=fill_score.Rank.measured(fit.request,measures,fit.parameters.target)
+    score=rank.score()
+    publication.evidence=candidate_audit.assess('publication review',0,placed.points,placed.faces,score.parameters,
+        (*score.terms,*candidate_audit.terms(exits=measured.exits,considered=measured.considered,
+                                             helical=measured.helical,poles=measured.poles)),
+        candidate_audit.Key.of(total=rank.cost),evidence_parents(publication.evidence,publication.records))
+    return replace(measured,score=rank.cost,excess=fit.excess)
 
 
-type FillTrial = Callable[[float | None,Callable[[BasePatch],None] | None],tuple[Replacement,int]]
+def fold_refusal(vertices: Collection[int], publication: Publication, unfolded: int) -> RefusedInput:
+    """The fold refusal of a finished fill, after recording its publication review: the
+    vertices its repair moved (`unfolded`) and those the remaining fold is reported at
+    (native `Finish::record`)."""
+    data=publication.phase.data
+    faces=tuple(f for rows in publication.phase.created_faces for f in rows)
+    placed=crossings.layout(data.source.positions,[tuple(integer_list(data.corners(f))) for f in faces])
+    parameters=candidate_audit.Parameters(batch_surface_rows.surface_tolerance.get(),
+                                          fill_score.surface_fit_weight.get(),None)
+    publication.evidence=candidate_audit.assess('publication review',0,placed.points,placed.faces,
+        parameters,candidate_audit.terms(unfolded=unfolded,fold_vertices=len(vertices)),
+        candidate_audit.Key.of(refused=1.,not_improved=0.),
+        evidence_parents(publication.evidence,publication.records))
+    return batch_face_checks.folded_refusal(vertices)
 
 
-def smooth_publication(publication: Publication, source: MeshData, status: ProjectionStatus,
-                       deadline: float | None, original_surface: bool, relax_boundary: bool) -> Publication:
-    """Smooth the composed fill with its actual rim and material interfaces fixed."""
+type FillTrial = Callable[[float | None,Callable[[BasePatch],None] | None],Planned]
+
+
+def band_partners(phase: splice.Phase, axes: Iterable[int], rim: Sequence[int], indices: dict[int,int],
+                  layout: Patch, deadline: float | None) -> disk_partners.Maps:
+    """Every vertex's partner in a composed band, from the captured pairs of its source rims
+    extended through its faces. `indices` numbers the vertices from 0, the `rim` first."""
+    source_maps = axis_maps(phase.band_maps)
+    def image(v: int, axis: int) -> int:
+        original = phase.originals.image(v)
+        other = source_maps[axis].get(original)
+        if other is UNPAIRED:
+            raise symmetry.MissingSourceMirror(original,axis)
+        return indices[phase.vertex_rows.image(other)]
+    mirrors = tuple(band_layout.RimMirror(1<<axis,tuple(image(v,axis) for v in rim)) for axis in axes)
+    return band_layout.layout_maps(mirrors,layout,deadline)
+
+
+def composed_partners(phase: splice.Phase, faces: Sequence[int],
+                      deadline: float | None) -> tuple[dict[int,int],...]:
+    """The partner of every vertex of a composed band's filled faces under each mirror axis."""
+    polygons = [tuple(integer_list(phase.data.corners(f))) for f in faces]
+    order = sorted({v for poly in polygons for v in poly},key=lambda v: (phase.originals.get(v) is CREATED,v))
+    rim = [v for v in order if phase.originals.get(v) is not CREATED]
+    indices = {v:i for i,v in enumerate(order)}
+    layout = Patch(len(rim),tuple((p.x,p.y,p.z) for v in order for p in (phase.data.point(v),)),
+                   tuple(tuple(indices[v] for v in poly) for poly in polygons))
+    found = band_partners(phase,[entry.axis for entry in phase.band_maps],rim,indices,layout,deadline)
+    return tuple({v:order[row[i]] for v,i in indices.items()} for row in found)
+
+@dataclass(frozen=True)
+class ComposedLayout:
+    """A composed fill as one local layout (native `region_finish::Composed`): its rim first,
+    then the other vertices that stay fixed (material seams), then the free interior. The
+    layout's boundary counts the fixed vertices. `records` holds each record's faces as
+    indices into the layout's faces; `partners` the mirror pairs captured for a composed band."""
+    order: list[int]
+    indices: dict[int,int]
+    layout: Patch
+    records: tuple[tuple[int,...],...]
+    partners: disk_partners.Maps | None
+
+
+def composed_layout(publication: Publication, status: ProjectionStatus,
+                    deadline: float | None) -> ComposedLayout:
     phase=publication.phase
     data=phase.data
     faces=tuple(f for rows in phase.created_faces for f in rows)
     polygons=tuple(tuple(integer_list(data.corners(f))) for f in faces)
     vertices={v for poly in polygons for v in poly}
     added={v for rows in phase.created_vertices for v in rows}
-    fixed=vertices-added
+    rim=vertices-added
+    fixed=set(rim)
+    records: list[tuple[int,...]]=[]
+    start=0
     for record,rows in zip(publication.records,phase.created_faces,strict=True):
+        records.append(tuple(range(start,start+len(rows))))
+        start+=len(rows)
         if record.materials is not None and len(set(record.materials))>1:
             local=Patch(0,(),tuple(tuple(integer_list(data.corners(f))) for f in rows))
             fixed.update(material_contest.material_seam_vertices(local,record.materials))
-    order=sorted(fixed)+sorted(vertices-fixed)
+    order=sorted(rim)+sorted(fixed-rim)+sorted(vertices-fixed)
     indices={v:i for i,v in enumerate(order)}
     layout=Patch(len(fixed),tuple((p.x,p.y,p.z) for v in order for p in (data.point(v),)),
                  tuple(tuple(indices[v] for v in poly) for poly in polygons))
-    donors=tuple(sorted({f for record in publication.records for f in record.faces}))
+    partners = None
+    if phase.band_maps:
+        partners = band_partners(phase,status.seam_axes,order[:len(rim)],indices,layout,deadline)
+    return ComposedLayout(order,indices,layout,tuple(records),partners)
+
+
+def unfold_publication(publication: Publication, source: MeshData, status: ProjectionStatus
+                       ) -> Publication | None:
+    """Remove sharp folds from a finished Original Surface fill without changing its faces
+    (native `region_finish::unfold`).
+
+    `surface_folds.unfold` moves the vertices. Returns the repaired publication with its fit
+    recorded in `status`, or None when that fails, a crossing with an unselected face gets
+    worse or the fill still folds.
+    Publication work: no search deadline applies, and the rounds bound it.
+    """
+    phase=publication.phase
+    data=phase.data
+    try:
+        composed=composed_layout(publication,status,None)
+    except symmetry.MissingSourceMirror:
+        return None
+    layout,fixed=composed.layout,composed.layout.boundary
     masks=tuple(1<<axis for axis in status.seam_axes)
-    active=set(faces)
-    pinned: set[int]=set()
-    while True:
-        held=tuple(sorted(pinned))
-        relaxed=(physical_relax.on_source(layout,source,donors,deadline,masks,held)
-                 if original_surface and donors else physical_relax.smooth(layout,masks,deadline,held))
-        prepared=data.updated(dict(zip(order[len(fixed):],relaxed.points[len(fixed):],strict=True)))
-        after=source_repair.exterior_contacts(prepared,active,deadline)
-        if not after:
-            break
-        crossed=source_repair.worsened(source_repair.exterior_contacts(data,active,deadline),after)
-        if not crossed:
-            break
-        prior=len(pinned)
-        def movement(i: int) -> float:
-            return (Vector(layout.points[i])-Vector(relaxed.points[i])).length
-        for f in sorted(crossed):
-            moving=[indices[v] for v in integer_list(data.corners(f))
-                    if v not in fixed and indices[v] not in pinned]
-            if moving:
-                pinned.add(max(reversed(moving),key=movement))
-        if len(pinned)==prior or len(pinned)+len(fixed)==len(order):
-            raise geometry.CircleRetry('The retained fill would worsen a crossing with an unselected face.')
-    if pinned:
-        if shape(relaxed).worst>shape(layout).worst:
-            raise geometry.CircleRetry('Avoiding an exterior crossing would distort the worst cell.')
-    if original_surface and donors:
-        gap,target,distance=fit_excess(source,publication.records,replace(phase,data=prepared),deadline)
-        if gap>target or relax_boundary:
-            old_gap,old_target,previous=fit_excess(source,publication.records,phase,deadline)
-            if gap-target>max(0.,old_gap-old_target):
-                status.relaxation_fraction=0.
-                status.relaxation_refusal='The smoothed fill would exceed the Surface Fit Target.'
-                return publication.clone()
-            if relax_boundary:
-                baseline=finished_quality(publication,source,deadline,distance=previous)
-                trial=publication.positioned(prepared.source.positions,data=prepared)
-                try:
-                    measured=finished_quality(trial,source,deadline,distance=distance)
-                    if not measured.improves(baseline):
-                        status.relaxation_fraction=0.
-                        status.relaxation_refusal='Interior relaxation did not improve the finished patch.'
-                        return publication.clone()
-                    publication.evidence=trial.evidence
-                finally:
-                    trial.free()
-        status.surface_gap = (gap,target) if gap>target else None
-        status.surface_unmeasured = False
+    if not masks:
+        maps: disk_partners.Maps=()
+    elif composed.partners is not None:
+        maps=composed.partners
+    else:
+        found=reflection_maps(layout,masks,MIRROR_DISTANCE)
+        if found is None:
+            found=reflection_maps(layout,masks,0.)
+        if found is None:
+            return None
+        maps=found
+    repaired=surface_folds.unfold([Vector(p) for p in layout.points],fixed,
+        [surface_folds.GuidedFaces(guide,tuple(layout.faces[f] for f in rows))
+         for guide,rows in zip(fold_guides(publication,source),composed.records,strict=True)],masks,maps,None)
+    if repaired is None or repaired.folded or not all(
+            batch_face_checks.valid_polygon([repaired.points[v] for v in face]) for face in layout.faces):
+        return None
+    points=repaired.points
+    changed={composed.order[i]:(p.x,p.y,p.z) for i,p in enumerate(points)
+             if i>=fixed and (p.x,p.y,p.z)!=tuple(layout.points[i])}
+    prepared=data.updated(changed)
+    active=set(f for rows in phase.created_faces for f in rows)
+    if source_repair.worsened(source_repair.exterior_contacts(data,active,None),
+                              source_repair.exterior_contacts(prepared,active,None)):
+        return None
+    fit=fit_excess(source,publication.records,replace(phase,data=prepared),None)
+    if fit.folded:
+        return None
+    status.surface_fit=fit
+    status.unfolded=len(changed)
     return publication.positioned(prepared.source.positions,data=prepared)
 
 
-def relax_base_interior(base: BasePatch, source: MeshData, deadline: float | None) -> None:
-    """Smooth the retained connectivity against its actual donor faces before border relaxation."""
-    publication=base.publication
-    assert publication is not None
-    record,=publication.records
-    layout=record.relaxed or record.layout
-    assert layout is not None
-    relaxed=physical_relax.on_source(layout,source,record.faces,deadline)
-    retain_relaxed_interior(base,publication,relaxed)
-
-
-def retain_relaxed_interior(base: BasePatch, publication: Publication, relaxed: Patch) -> None:
-    added,=publication.phase.created_vertices
-    data=publication.phase.data.updated(dict(zip(added,relaxed.points[relaxed.boundary:],strict=True)))
-    base.publication=publication.positioned(data.source.positions,data=data)
-    base.publication.records[0].relaxed=relaxed
+def settle_folds(publication: Publication, source: MeshData, status: ProjectionStatus) -> Publication:
+    """Python Code Only's fold stage of a finished fill (native `region_finish::finish`): record
+    its costs, repair a remaining fold, and refuse a fill that still folds unless Whatever Works
+    accepts it. A repaired fill
+    replaces `publication`, which is freed; on a refusal it stays the caller's to free."""
+    if not record_publication_costs(publication,source,status):
+        return publication
+    unfolded=unfold_publication(publication,source,status)
+    if unfolded is None:
+        if allow_folds.get():
+            return publication
+        raise fold_refusal(fold_sources(publication,source,status),publication,0)
     publication.free()
-    if base.captured is not None:
-        base.captured.free()
-        base.captured=None
+    _=record_publication_costs(unfolded,source,status)
+    return unfolded
+
+
+def fold_sources(publication: Publication, source: MeshData, status: ProjectionStatus) -> set[int]:
+    """The source vertices that locate the folds of a refused fill: a folded corner that is an
+    existing vertex, otherwise the nearest fixed (rim or seam) vertex (native
+    `region_finish::fold_sources`). A refused fill is not published, so its created vertices
+    cannot be shown."""
+    phase=publication.phase
+    try:
+        composed=composed_layout(publication,status,None)
+    except symmetry.MissingSourceMirror:
+        return set()
+    layout,fixed=composed.layout,composed.layout.boundary
+    found: set[int]=set()
+    for surface,faces in zip(fold_guides(publication,source),
+                             (tuple(layout.faces[f] for f in rows) for rows in composed.records),strict=True):
+        if surface is None:
+            continue
+        for v in surface_folds.fold_corners(Patch(0,layout.points,faces),surface,None):
+            nearest=nearest_fixed(layout.points,fixed,v,
+                                  lambda i: phase.originals.get(composed.order[i]) is not CREATED)
+            if nearest is not None and (old:=phase.originals.get(composed.order[nearest])) is not CREATED:
+                found.add(old)
+    return found
+
+
+def nearest_fixed(points: Sequence[Sequence[float]] | Sequence[Vector], fixed: int, v: int,
+                  has_source: Callable[[int],bool]) -> int | None:
+    """The fixed point (one of the first `fixed`) nearest corner `v` that has a source vertex:
+    `v` itself when it is fixed and has one (native `region_finish::nearest_fixed`)."""
+    point=Vector(points[v])
+    return min((i for i in range(fixed) if has_source(i)),
+               key=lambda i: (Vector(points[i])-point).length,default=None)
+
+
+def fold_guides(publication: Publication, source: MeshData) -> list[Surface | None]:
+    """Each record's fold guide on its own source faces (native `region_finish::fold_guides`)."""
+    guides: list[Surface | None]=[]
+    for record,rows in zip(publication.records,publication.phase.created_faces,strict=True):
+        if not record.faces or len(rows)==0:
+            guides.append(None)
+            continue
+        corners={f: integer_list(source.corners(f)) for f in record.faces}
+        guides.append(batch_surface_rows.triangle_source(source,corners,
+            sorted({v for face in corners.values() for v in face})))
+    return guides
+
+
+def smooth_publication(publication: Publication, source: MeshData, status: ProjectionStatus) -> Publication:
+    """Smooth the composed fill with its actual rim and material interfaces fixed (native
+    `region_finish::smooth`).
+
+    Where smoothing would worsen a crossing with an unselected face, fold a fill that did not
+    fold, or exceed the Surface Fit Target by more than the fill did, the vertices responsible
+    keep their places and the rest are smoothed again. Publication work: no search deadline
+    applies.
+    """
+    phase=publication.phase
+    data=phase.data
+    composed=composed_layout(publication,status,None)
+    order,indices,layout,partners=composed.order,composed.indices,composed.layout,composed.partners
+    fixed=layout.boundary
+    faces=tuple(f for rows in phase.created_faces for f in rows)
+    donors=tuple(sorted({f for record in publication.records for f in record.faces}))
+    masks=tuple(1<<axis for axis in status.seam_axes)
+    active=set(faces)
+    fitted=bool(donors)
+    pinned: set[int]=set()
+    allowed: float | None=None  # How far the original fill misses the target, once needed.
+    while True:
+        held=tuple(sorted(pinned))
+        relaxed=(physical_relax.on_source(layout,source,donors,None,masks,held,partners=partners)
+                 if fitted else physical_relax.smooth(layout,masks,None,held,partners=partners))
+        prepared=data.updated(dict(zip(order[fixed:],relaxed.points[fixed:],strict=True)))
+        after=source_repair.exterior_contacts(prepared,active,None)
+        crossed=(source_repair.worsened(source_repair.exterior_contacts(data,active,None),after)
+                 if after else set[int]())
+        prior=len(pinned)
+        def farthest(corners: Iterable[int]) -> set[int]:
+            """The free vertex of `corners` that smoothing moved farthest, if one moved."""
+            moving={i: (Vector(layout.points[i])-Vector(relaxed.points[i])).length for i in corners
+                    if i>=fixed and i not in pinned and relaxed.points[i]!=layout.points[i]}
+            return {max(reversed(moving),key=moving.__getitem__)} if moving else set()
+        if crossed:
+            for f in sorted(crossed):
+                pinned|=farthest(indices[v] for v in integer_list(data.corners(f)))
+            if len(pinned)==prior or len(pinned)+fixed==len(order):
+                raise geometry.CircleRetry('The retained fill would worsen a crossing with an unselected face.')
+            continue
+        if not fitted:
+            break
+        smoothed=fit_excess(source,publication.records,replace(phase,data=prepared),None)
+        if smoothed.folded or smoothed.gap>smoothed.target:
+            if allowed is None:
+                allowed=max(0.,fit_excess(source,publication.records,phase,None).excess())
+            if smoothed.excess()>allowed:
+                misplaced: set[int]=set()
+                for guide,rows in zip(fold_guides(publication,source),composed.records,strict=True):
+                    if guide is None:
+                        continue
+                    part=Patch(0,relaxed.points,tuple(layout.faces[f] for f in rows))
+                    if smoothed.folded:
+                        misplaced|={i for i in surface_folds.fold_corners(part,guide,None)
+                                    if i>=fixed and relaxed.points[i]!=layout.points[i]}
+                    target=batch_surface_rows.surface_tolerance.get()*sqrt(guide.area/len(rows))
+                    for f in gap_faces(part,guide,target+allowed):
+                        misplaced|=farthest(part.faces[f])
+                pinned|=misplaced
+                if len(pinned)==prior or len(pinned)+fixed==len(order):
+                    raise geometry.CircleRetry('The smoothed fill would fold where the surface is smooth.'
+                        if smoothed.folded else 'The smoothed fill would exceed the Surface Fit Target.')
+                continue
+        status.surface_fit=smoothed
+        break
+    return publication.positioned(prepared.source.positions,data=prepared)
+
+
+def polish(publication: Publication, source: MeshData, status: ProjectionStatus) -> Publication:
+    """Relax Interior on a fill Python Code Only publishes: `publication` smoothed, or as it
+    was, with the reason in `status`, when no vertex can move. It follows `settle_folds`, so the
+    option never decides whether a fill is published."""
+    gap=status.source_gap
+    try:
+        relaxed=smooth_publication(publication,source,status)
+    except geometry.CircleRetry as error:
+        status.relaxation_fraction=0.
+        status.relaxation_refusal=str(error)
+        return publication
+    relaxed.searched,relaxed.fit=Searched(publication.phase.data,gap),publication.fit
+    publication.free()
+    return relaxed
+
+
+@dataclass(frozen=True, slots=True)
+class Sweep:
+    """The rim positions of a boundary sweep, with its audit record when its fit was checked."""
+    positions: dict[int,Vector]
+    evidence: candidate_audit.Candidate | None
 
 
 def boundary_positions(scope: border.Border, phase: splice.Phase, source: MeshData | None,
                        records: tuple[Region,...], tangent: bool,
-                       deadline: float | None) -> tuple[dict[int,Vector],candidate_audit.Candidate | None]:
-    """Compare admissible projected sweeps starting at the same rim."""
+                       deadline: float | None) -> Sweep:
+    """The longest projected sweep that keeps the fill within the Surface Fit Target. Shorter
+    sweeps start again at the same rim."""
     if source is None:
-        return scope.plan(deadline,tangent),None
-    original=(source,phase.originals) if tangent else None
+        return Sweep(scope.plan(deadline,tangent),None)
+    original=border.OriginalSource(source,phase.originals) if tangent else None
     passes=sweep_passes(tangent)
     faces=tuple(f for rows in phase.created_faces for f in rows)
-    parents=tuple(p.evidence for record in records if (p:=record.relaxed or record.layout) is not None)
-    best: tuple[dict[int,Vector],candidate_audit.Candidate] | None=None
+    parents=tuple(p.evidence for record in records if (p:=record.layout) is not None)
     while passes:
-        try:
-            positions=scope.plan(deadline,tangent,original=original,passes=passes)
-            if not positions:
-                break
-            moved=phase.data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()})
-            gap,target,distance=fit_excess(source,records,replace(phase,data=moved),deadline)
-            if gap<=target:
-                measured=quality.measure_plan(moved,moved.source.positions,faces)
-                score=fill_score.Rank.measured(0.,None,len(faces),measured.rank()[0],distance,
-                                               batch_surface_rows.surface_tolerance.get()).score()
-                placed=source_repair.layout(moved.source.positions,
-                    [tuple(integer_list(moved.corners(f))) for f in faces])
-                evidence=candidate_audit.assess('boundary sweep',0,placed.points,placed.faces,score.parameters,
-                    score.terms+(('passes',passes),),score.key,parents)
-                if best is None or evidence.score.key<best[1].score.key:
-                    best=positions,evidence
-        except geometry.CalculationLimit:
-            if best is None:
-                raise
+        positions=scope.plan(deadline,tangent,original=original,passes=passes)
+        if not positions:
             break
+        moved=phase.data.updated({v:(p.x,p.y,p.z) for v,p in positions.items()})
+        fit=fit_excess(source,records,replace(phase,data=moved),deadline)
+        if not fit.folded and fit.gap<=fit.target:
+            measured=quality.measure_plan(moved,moved.source.positions,faces)
+            score=fill_score.Rank.measured(fill_score.Request(),
+                measured.measures(fill_score.Fit(),fit.source_gap),
+                batch_surface_rows.surface_tolerance.get()).score()
+            placed=crossings.layout(moved.source.positions,
+                [tuple(integer_list(moved.corners(f))) for f in faces])
+            return Sweep(positions,candidate_audit.assess('boundary sweep',0,placed.points,placed.faces,
+                score.parameters,score.terms+candidate_audit.terms(passes=passes),score.key,parents))
         passes//=2
-    return best or ({},None)
+    return Sweep({},None)
 
 
 def relax_base(base: BasePatch, layers: int, move_boundary: bool, deadline: float | None,
                *,
-               constraints: Constraints | None = None,
-               smoothed_on: MeshData | None = None,
-               original_surface: bool = False,
-               refresh_interior: bool = False) -> tuple[Replacement, int]:
-    """Recompute only surroundings from the same completed fill.
-
-    `smoothed_on` is the source of an interior that Relax Interior smoothed. When Relax
-    Boundary then moves the rim, that interior was fitted to a rim that no longer exists,
-    so it is smoothed once more against the moved rim.
-    """
+               constraints: Constraints | None = None) -> Planned:
+    """Recompute only surroundings from the same completed fill."""
     publication = base.publication
     if publication is None:
         raise ValueError('The retained fill has no owned publication plan')
     settings = finishing.get()
     # The Rust helper finishes the fill again from the mesh it was composed from.
     fill_source = None if constraints is None else base.fill_source or constraints.data
-    if layers==0 and not move_boundary and not refresh_interior:
+    if layers==0 and not move_boundary:
         if settings is not None and fill_source is not None:
-            published,finish = finish_retained(publication,fill_source,base.status,
-                                               settings.request,deadline)
-            plan = Replacement.topology_plan(None,published)
-            plan.finish = finish
-            return plan,base.count
-        return Replacement.topology_plan(None,publication.clone()),base.count
-    if constraints is not None and (smoothed_on is None or smoothed_on is constraints.data):
+            retained = finish_retained(publication,fill_source,base.status,
+                                       settings.request,deadline)
+            plan = Replacement.topology_plan(None,retained.publication)
+            plan.finish = retained.finish
+            return Planned(plan,base.count)
+        if fill_source is not None:
+            measure_retained(publication,fill_source,base.status)
+        return Planned(Replacement.topology_plan(None,publication.clone()),base.count)
+    if constraints is not None:
         phase = publication.phase
         current = phase.data.native_regions(deadline)
         if current is not None:
@@ -1536,88 +1854,43 @@ def relax_base(base: BasePatch, layers: int, move_boundary: bool, deadline: floa
             def refusal(error: ValueError) -> Exception:
                 projection = failure_details(error).projection_failure
                 if projection is not None:
-                    code,rows,distance = projection
-                    return symmetry.projection_error(code,set(rows),distance)
+                    return symmetry.projection_error(projection)
                 return boundary.native_refusal(error)
             with geometry.native_call('relaxing the retained fill',refusal=refusal):
                 finished = current.refinish_fill(source,layers,move_boundary,constraints.native_maps(),
-                    base.tangent_surroundings,original_surface,refresh_interior,smoothed_on is not None,
-                    remaining_seconds(deadline),
+                    base.tangent_surroundings,remaining_seconds(deadline),
                     None if settings is None else retained_finish(publication,base.status,
                                                                   settings.request))
             if finished is not None:
-                (moved,refreshed),finish = finished
-                prepared = phase.data.updated(dict(moved))
-                if refreshed is not None:
-                    record, = publication.records
-                    layout = record.relaxed or record.layout
-                    assert layout is not None
-                    retain_relaxed_interior(base,publication,
-                        Patch(layout.boundary,tuple(refreshed),layout.faces))
-                    assert base.publication is not None
-                    publication = base.publication
+                prepared = phase.data.updated(position_map(finished.moved))
                 plan = Replacement.topology_plan(None,
                     publication.positioned(prepared.source.positions,data=prepared))
-                plan.finish = finish
-                return plan,base.count
+                plan.finish = finished.finish
+                return Planned(plan,base.count)
             raise ValueError('The retained fill does not belong to the source it was composed on')
-    if refresh_interior:
-        assert smoothed_on is not None
-        relax_base_interior(base,smoothed_on,deadline)
-        assert base.publication is not None
-        publication = base.publication
     phase = publication.phase
     data = phase.data
     maps = () if constraints is None else constraints.maps
     scope = border.capture(data,base.faces,layers,move_boundary,deadline,
-        tuple(axis for axis,_ in maps),border.Correspondence(maps,phase.originals,
-            None if constraints is None else constraints.source_owner()) if maps else None)
-    fit_source=fill_source if original_surface and move_boundary else None
-    positions,sweep=boundary_positions(scope,phase,fit_source,publication.records,base.tangent_surroundings,deadline)
+        tuple(entry.axis for entry in maps),border.Correspondence(maps,phase.originals,
+            None if constraints is None else constraints.source_owner()))
+    fit_source=fill_source if move_boundary else None
+    chosen=boundary_positions(scope,phase,fit_source,publication.records,base.tangent_surroundings,deadline)
+    positions,sweep=chosen.positions,chosen.evidence
     prepared = data.updated({row:(point.x,point.y,point.z) for row,point in positions.items()})
-    if move_boundary and smoothed_on is not None and not maps and len(publication.records)==1:
-        record,=publication.records
-        layout=record.relaxed or record.layout
-        if layout is not None and record.faces:
-            points=prepared.source.positions
-            rim=tuple((points.item(row,0),points.item(row,1),points.item(row,2))
-                      for v in record.ring for row in (phase.vertex_rows.item(v),))
-            try:
-                settled=physical_relax.on_source(Patch(layout.boundary,rim+layout.points[layout.boundary:],
-                    layout.faces),smoothed_on,record.faces,deadline)
-                added,=phase.created_vertices
-                proposed=prepared.updated(dict(zip(added,settled.points[layout.boundary:],strict=True)))
-                faces=set(base.faces)
-                after=source_repair.exterior_contacts(proposed,faces,deadline)
-                if not after or not source_repair.worsened(
-                        source_repair.exterior_contacts(prepared,faces,deadline),after):
-                    if fit_source is not None:
-                        gap,target,_=fit_excess(fit_source,publication.records,replace(phase,data=proposed),deadline)
-                        if gap>target:
-                            proposed=prepared
-                    prepared=proposed
-            except (geometry.CircleRetry,geometry.CalculationLimit):
-                pass  # The interior smoothed against the captured rim remains valid.
-    if fit_source is not None:
-        # A successful sweep has already passed. If no sweep was accepted,
-        # measure the fixed rim instead of reusing another placement's fit.
-        base.status.surface_gap=None
-        if not positions:
-            gap,target,_=fit_excess(fit_source,publication.records,replace(phase,data=prepared),deadline)
-            if gap>target:
-                base.status.surface_gap=gap,target
-        base.status.surface_unmeasured=False
-    if (positions or refresh_interior) and constraints is not None:
+    if positions and constraints is not None:
         after = source_repair.exterior_contacts(prepared,set(base.faces),deadline)
         if after:
             replaced = {f for record in publication.records for f in record.faces}
-            before = source_repair.exterior_contacts(constraints.data,replaced,deadline)
-            if source_repair.worsened(before,after,phase.face_rows.item):
+            before = source_repair.source_contacts(constraints.data,replaced,deadline)
+            if source_repair.worsened(before,after,phase.face_rows.image):
                 raise geometry.CircleRetry('The retained fill would worsen a crossing with an unselected face.')
     publication = publication.positioned(prepared.source.positions,data=prepared)
     if sweep is not None:
         publication.evidence=sweep
-    return Replacement.topology_plan(None, publication), base.count
+    if fill_source is not None:
+        measure_retained(publication,fill_source,base.status)
+    return Planned(Replacement.topology_plan(None, publication), base.count)
 
 
 NO_LAYOUT = 'No tested layout passed its checks. '
@@ -1632,13 +1905,13 @@ def refused_layouts(error: BaseException) -> str:
 
 
 def generate_disk(bm: BMesh, selected: Selection,
-                  images: list[input_regions.Image], maps: tuple[tuple[int,Integers],...],
+                  images: list[input_regions.Image], maps: Maps,
                   deadline: float | None, status: ProjectionStatus,
                   capture_base: Callable[[BasePatch],None] | None, request: plans.Request,
                   donor_source: recovery.MeshState | None, preparation: Preparation | None,
                   constraints: Constraints, initial: dict[int,Vector], mixed_materials: bool,
                   *, comparison_scope: set[int] | None = None
-                  ) -> tuple[Replacement,int]:
+                  ) -> Planned:
     mode,allow_tris=request.mode,request.allow_tris
     ring,region=images[0].ring,images[0].faces
     masks=tuple(image.mask for image in images if image.mask and set(image.ring)==set(ring))
@@ -1646,57 +1919,64 @@ def generate_disk(bm: BMesh, selected: Selection,
     # from the same inputs at the end of this function.
     row_error: geometry.CircleRetry | None=None
     met: list[geometry.CircleRetry]=[]
-    try_finer = (mode=='ADAPTIVE' and status.density_factor is None and not status.coarse_auto
-                 and status.coarse_spacing>1 and not fill_refinement.first_only.get()
+    def single_disk() -> Planned:
+        """The one fill of a request with nothing to compare, measured as a compared fill is."""
+        fill=build_disk(bm,selected,request,images,deadline,status,donor_source,preparation,
+                        constraints,initial)
+        _=measure_fit(fill,status,deadline)
+        return fill.publish(status,capture_base)
+    try_finer = (mode=='ADAPTIVE' and status.density_factor is None
+                 and row_spacing(status.coarseness)>1 and not fill_refinement.first_only.get()
                  and len(ring)>4)
+    automatic = (mode=='ADAPTIVE' and status.density_factor is None
+                 and isinstance(status.coarseness,Automatic))
     if status.density_factor is not None and len(ring)%2:
         if request.odd_density(status,len(ring)):
             saved=status.snapshot()
             try:
-                return build_disk(bm,selected,request,images,deadline,status,donor_source,
-                    preparation,constraints,initial).publish(status,capture_base)
+                return single_disk()
             except geometry.CircleRetry as error:
                 row_error=error
                 status.restore(saved)
         else:
             row_error=geometry.CircleRetry(geometry.odd_density_message(len(ring)))
         met.append(row_error)
-    elif (mode in ('ADAPTIVE','GRID') and request.goal=='ORIGINAL'
-            and region
-            and request.guide is None and (not mixed_materials or try_finer)
+    elif (mode in ('ADAPTIVE','GRID') and region
+            and (not mixed_materials or try_finer or automatic)
             and all(selected.data.source.flags['.select_poly'].item(f) for f in region)):
         saved=status.snapshot()
         best: DiskGeometry | None=None
         best_quality: quality.ResultQuality | None=None
         best_status: ProjectionStatus=saved
-        best_rank: tuple[float,bool,bool,float,float]=(float('inf'),True,True,float('inf'),float('inf'))
+        best_rank: candidate_audit.Key | None=None
         has_progress=False
         def progresses(state: ProjectionStatus) -> bool:
             factor=state.density_factor
             if factor is None or factor==1.:
                 return True
-            original=sum(a for a,_ in state.density_counts)
-            made=sum(b for _,b in state.density_counts)
-            target=factor*original
-            return abs(made-target)<abs(original-target)
+            counts=total_counts(state.density_counts)
+            target=factor*counts.original
+            return abs(counts.made-target)<abs(counts.original-target)
         common = (comparison_range(selected.data,images,deadline)
                   if comparison_scope is None else comparison_scope)
         stop=deadline
-        # Auto fits every coarseness level, coarsest first, and its own request last, and
-        # keeps the one meeting the Surface Fit Target with the best result quality, ties
-        # going to the finer level, as the engine does. An odd rim with Allow Tris fills
+        # Auto fits its own request and every coarser level, and keeps the one meeting the
+        # Surface Fit Target with the best result quality, ties going to the finer level, as
+        # the engine does. Levels run in turn here, so its own request goes first: many coarser
+        # levels could otherwise use up the time it needs. An odd rim with Allow Tris fills
         # the same layout at every level.
-        compared=(mode=='ADAPTIVE' and status.density_factor is None and status.coarse_auto
-                  and len(ring)>4 and not (allow_tris and len(ring)%2))
-        levels=range(min(saved.coarse_spacing,len(ring)//4),1,-1) if compared else ()
-        pending=deque([(level,False,False) for level in levels]
-                      +[(saved.coarse_spacing,False,saved.coarse_auto)])
+        compared=automatic and len(ring)>4 and not (allow_tris and len(ring)%2)
+        requested=saved.coarseness
+        levels=(requested,*alternatives(requested,len(ring))[:-1]) if compared else (requested,)
+        best_spacing=0
+        pending=deque(CoarseTrial(level,False) for level in levels)
         untried=len(pending)
         try:
             while pending:
-                level,retry,automatic=pending.popleft()
-                if (not compared and level!=saved.coarse_spacing and best is not None
-                        and fit_error(best_status)==0.):
+                trial=pending.popleft()
+                coarseness,retry=trial.coarseness,trial.retry
+                if (not compared and coarseness!=requested and best is not None
+                        and fit_clean(best_status)):
                     break
                 if not retry:
                     untried-=1
@@ -1705,58 +1985,59 @@ def generate_disk(bm: BMesh, selected: Selection,
                     continue
                 now=monotonic()
                 capped=not retry and not has_progress and untried>0 and stop is not None
-                attempt: float | None = now+max(0.,stop-now)/(untried+2) if capped and stop is not None else stop
+                share=2 if compared and coarseness==requested else untried+2
+                attempt: float | None = now+max(0.,stop-now)/share if capped and stop is not None else stop
                 if has_progress and best_quality is not None:
                     # The fallback compares families sequentially. Give each remaining
                     # family its own comparison window inside the request deadline.
                     until=now+fill_refinement.window_seconds(best_quality.worst_cell)
                     attempt=until if deadline is None else min(deadline,until)
                 status.restore(saved)
-                status.coarse_spacing,status.coarse_auto=level,automatic
+                status.coarseness=coarseness
                 candidate: DiskGeometry | None = None
                 try:
-                    candidate=build_disk(bm,selected,request,images,attempt,status,donor_source,
-                        preparation,constraints,initial)
-                    status.coarse_spacing,status.coarse_auto=saved.coarse_spacing,saved.coarse_auto
-                    status.coarse_fallback |= level!=saved.coarse_spacing and not compared
+                    candidate=build_disk(bm,selected,
+                        replace(request,level_compared=coarseness!=requested) if compared else request,
+                        images,attempt,status,donor_source,preparation,constraints,initial)
+                    status.coarseness=requested
+                    status.coarse_fallback |= coarseness!=requested and not compared
                     made_count=0
-                    reversed_spacing=False
                     uneven_spacing=False
                     factor=status.density_factor
                     target=None
                     if factor is not None:
-                        source_count = sum(a for a,_ in status.density_counts)
-                        made_count = sum(b for _,b in status.density_counts)
+                        counts = total_counts(status.density_counts)
+                        source_count,made_count = counts.original,counts.made
                         target = factor*source_count
                         if status.inset_density:
                             if (status.density_unit_area is not None and factor > 0. and source_count
-                                    and (not status.density_scan or factor>=1.5 or made_count>=1.5*source_count)):
+                                    and (status.scan is Scan.EXACT or factor>=1.5 or made_count>=1.5*source_count)):
                                 created = {f for rows in candidate.phase.created_faces for f in rows}
                                 match = density_policy.physical_fit(candidate.phase.data,created,
-                                                                    status.density_unit_area/factor,attempt)
+                                                                    status.density_unit_area/factor)
                                 concentrated=density_policy.concentrated_refinement(match,status.density_counts,status.density_sizes)
-                                if concentrated and status.density_scan:
-                                    raise geometry.CircleRetry(density_policy.CONCENTRATED_REFINEMENT)
-                                uneven_spacing = concentrated or factor>=1.5 and match is not None and match[1]>2.
-                            if status.density_sizes:
-                                reversed_spacing=density_policy.reversed_spacing(
-                                    factor,*status.density_sizes[-1])
+                                uneven_spacing = (concentrated or factor>=1.5 and match is not None
+                                                  and match.error>2.)
                     excess=measure_fit(candidate,status,attempt)
                     if try_finer and excess>0.:
-                        ceiling=min(saved.coarse_spacing-1,len(ring)//4)
-                        pending.extend((finer,False,False) for finer in range(ceiling,0,-1))
+                        ceiling=min(row_spacing(requested)-1,len(ring)//4)
+                        pending.extend(CoarseTrial(finer,False) for finer in range(ceiling,0,-1))
                         untried+=ceiling
                         try_finer=False
                     measured=score_recovery(candidate.phase,common)
-                    rating=fill_score.Rank.measured(excess,target,made_count,measured.rank()[0],
-                        status.source_gap,batch_surface_rows.surface_tolerance.get())
-                    rank=excess,uneven_spacing,reversed_spacing,rating.cost,rating.density
+                    measures=measured.measures(fit_order(status),status.source_gap)
+                    rating=fill_score.Rank.measured(fill_score.Request.density(target),
+                        measures if target is None else replace(measures,faces=made_count),
+                        batch_surface_rows.surface_tolerance.get())
+                    rank=rating.material_key(candidate_audit.Part('uneven_spacing',float(uneven_spacing)))
                     candidate.assess('disk recovery',replace(rating.score(),key=rank))
-                    # Compared levels run coarsest first. A tie goes to the finer level.
-                    if best is None or rank<best_rank or compared and rank==best_rank:
-                        if best is not None:
-                            best.free()
-                        best=candidate
+                    spacing=row_spacing(coarseness)
+                    if (best is None or best_rank is None or rank<best_rank
+                            or compared and rank==best_rank and spacing<best_spacing):
+                        best_spacing=spacing
+                        replaced,best=best,candidate
+                        if replaced is not None:
+                            replaced.free()
                         candidate=None
                         best_quality=measured
                         best_status=status.snapshot()
@@ -1767,7 +2048,7 @@ def generate_disk(bm: BMesh, selected: Selection,
                             stop=until if stop is None else min(stop,until)
                 except geometry.CalculationLimit:
                     if capped and stop is not None and monotonic()<stop:
-                        pending.append((level,True,automatic))
+                        pending.append(CoarseTrial(coarseness,True))
                         continue
                     if best is None:
                         raise
@@ -1782,7 +2063,8 @@ def generate_disk(bm: BMesh, selected: Selection,
                         candidate.free()
             if best is not None:
                 status.restore(best_status)
-                winner,best=best,None
+                winner=best
+                best=None
                 return winner.publish(status,capture_base)
         finally:
             if best is not None:
@@ -1797,14 +2079,13 @@ def generate_disk(bm: BMesh, selected: Selection,
             kinds |= error.reasons
         candidates = tuple(CandidateRefusal('selected','fitting the fill',str(error),
             error.reasons.value,error.vertices,None,error.diagnostic) for error in met)
-        if request.goal=='ORIGINAL':
-            try:
-                source_repair.report_crossings(selected.data,region,'',deadline)
-            except geometry.CalculationLimit:
-                pass  # The layout refusal is already established.
-            except RefusedInput as error:
-                error.candidates += candidates
-                raise
+        try:
+            source_repair.report_crossings(selected.data,region,'',deadline)
+        except geometry.CalculationLimit:
+            pass  # The layout refusal is already established.
+        except RefusedInput as error:
+            error.candidates += candidates
+            raise
         distinct=list(dict.fromkeys(map(str,met)))
         if len(distinct)==1:
             result = row_error
@@ -1816,7 +2097,7 @@ def generate_disk(bm: BMesh, selected: Selection,
             result.diagnostic = row_error.diagnostic
         result.candidates = candidates
         return result
-    if (not mixed_materials and mode in ('ADAPTIVE', 'GRID', 'CONCENTRIC_GRID')
+    if (mode in ('ADAPTIVE', 'GRID', 'CONCENTRIC_GRID')
             and request.allow_boundary_adaptation and len(ring) % 2):
         # The selected border comes first, as in the engine search: Tris fills it with one
         # triangle, and only its refusal lets the border take in a neighboring face. The
@@ -1826,26 +2107,26 @@ def generate_disk(bm: BMesh, selected: Selection,
         if refused is None:
             saved = status.snapshot()
             try:
-                return build_disk(bm, selected, request, images, deadline, status,
-                                  donor_source, preparation, constraints, initial).publish(status, capture_base)
+                return single_disk()
             except geometry.CircleRetry as error:
                 refused = error
                 status.restore(saved)
         try:
-            rim, expanded = input_regions.adapt_boundary(selected.data, list(ring), set(region),
-                                                         deadline, constraints=constraints,
-                                                         masks=masks)
+            adapted_region = input_regions.adapt_boundary(selected.data, list(ring), set(region),
+                                                          deadline, constraints=constraints,
+                                                          masks=masks)
+            rim, expanded = adapted_region.ring, adapted_region.faces
         except geometry.CircleRetry:
             if not allow_tris:
                 raise
             raise refused from None
-        adapted = input_regions.images(selected.data, ((tuple(rim), frozenset(expanded)),), maps, deadline,
+        adapted = input_regions.images(selected.data, (SourceRegion(tuple(rim), frozenset(expanded)),), maps, deadline,
                                        replacement=True)
         record_border_change(status,images,adapted)
         # Planning sees the face taken in as selected, so record here that it was not.
         absorbed = absorbed_faces(selected,adapted)
         if absorbed is not None:
-            status.included_faces,status.repair_faces = absorbed
+            status.included_faces,status.repair_faces = absorbed.taken,absorbed.selected
         whole = whole_regions(selected,adapted)
         common = (comparison_range(selected.data,images,deadline)
                   if comparison_scope is None else comparison_scope)
@@ -1856,8 +2137,7 @@ def generate_disk(bm: BMesh, selected: Selection,
     refused = refusal()
     if refused is not None:
         raise refused
-    return build_disk(bm, selected, request, images, deadline, status,
-                      donor_source, preparation, constraints, initial).publish(status, capture_base)
+    return single_disk()
 
 
 def record_border_change(status: ProjectionStatus, before: list[input_regions.Image],
@@ -1868,13 +2148,14 @@ def record_border_change(status: ProjectionStatus, before: list[input_regions.Im
     status.adapted_faces += added
     status.preserved_faces += preserved
     if status.density_factor is not None:
-        count, offset = status.density_recovery or (len(original), 0)
-        status.density_recovery = count, offset+preserved-added
+        prior = status.density_recovery or DensityRecovery(len(original), 0)
+        status.density_recovery = DensityRecovery(prior.original,
+                                                  prior.offset+preserved-added)
 
 
 def mirrored_materials(data: MeshData, region: frozenset[int], image: input_regions.Image,
                        slots: Integers, constraints: Constraints
-                       ) -> tuple[list[tuple[list[int],int]],list[tuple[int,...]]]:
+                       ) -> 'MirroredMaterials':
     """Check each region face's slot against its reflected face in `image`.
 
     Returns the reflected triangles and quads that have no whole image face, with the
@@ -1886,28 +2167,36 @@ def mirrored_materials(data: MeshData, region: frozenset[int], image: input_regi
     def differing(own: int,other: int) -> str:
         return f'Input is not symmetric: matching source faces use material slots {own} and {other}.'
     by_vertices = {frozenset(integer_list(data.corners(f))):slots.item(f) for f in image.faces}
-    missing: list[tuple[list[int],int]] = []
+    missing: list[material_plan.SlottedFace] = []
     diagnostics: list[tuple[int,...]] = []
     for f in sorted(region):
         original = data.corners(f)
         corners = original
-        for axis,mapping in constraints.maps:
-            if image.mask & (1<<axis):
-                corners = mapping[corners]
-                if corners.min()<0:
+        for entry in constraints.maps:
+            if image.mask & (1<<entry.axis):
+                mirrored_corners = entry.map.complete_images(corners)
+                if mirrored_corners is None:
                     raise SourceSymmetryError(unmapped,tuple(integer_list(original)))
+                corners = mirrored_corners
         mirrored = frozenset(integer_list(corners))
         other = by_vertices.get(mirrored)
         if other!=slots.item(f):
             vertices = tuple(sorted(mirrored.union(integer_list(original))))
             if other is None:
                 if len(mirrored)==len(original) and len(original) in (3,4):
-                    missing.append((integer_list(corners),slots.item(f)))
+                    missing.append(material_plan.SlottedFace(integer_list(corners),slots.item(f)))
                     diagnostics.append(vertices)
                     continue
                 raise SourceSymmetryError(no_face,vertices)
             raise SourceSymmetryError(differing(slots.item(f),other),vertices)
-    return missing,diagnostics
+    return MirroredMaterials(missing,diagnostics)
+
+
+@dataclass(frozen=True, slots=True)
+class MirroredMaterials:
+    """Reflected faces with no whole image face, and the vertices to show for each."""
+    missing: list[material_plan.SlottedFace]
+    diagnostics: list[tuple[int,...]]
 
 
 def check_mirrored_materials(data: MeshData, images: list[input_regions.Image], slots: Integers | None,
@@ -1922,14 +2211,30 @@ def check_mirrored_materials(data: MeshData, images: list[input_regions.Image], 
         return False
     region = images[0].faces
     for image in images[1:]:
-        missing,diagnostics = mirrored_materials(data,region,image,slots,constraints)
-        if missing:
-            target = [(integer_list(data.corners(f)),slots.item(f)) for f in image.faces]
-            failed = material_plan.unmatched_diagonal(data,target,missing)
+        found = mirrored_materials(data,region,image,slots,constraints)
+        if found.missing:
+            target = [material_plan.SlottedFace(integer_list(data.corners(f)),slots.item(f)) for f in image.faces]
+            failed = material_plan.unmatched_diagonal(data,target,found.missing)
             if failed is not None:
                 raise SourceSymmetryError('Input is not symmetric: a reflected face has no matching surface in its material slot.',
-                                          diagnostics[failed])
+                                          found.diagnostics[failed])
     return True
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryWinner:
+    """The best trial fill so far: its order, its geometry and the status it finished with."""
+    key: candidate_audit.Key
+    geometry: 'DiskGeometry'
+    status: ProjectionStatus
+
+
+@dataclass(frozen=True,slots=True)
+class MaterialAttempt:
+    """One material fill to try: the scale of its Density target, and the tighter surface fit a
+    retry asks for."""
+    scale: float
+    tighter: float | None = None
 
 
 def build_disk(bm: BMesh, selected: Selection, request: plans.Request,
@@ -1937,74 +2242,93 @@ def build_disk(bm: BMesh, selected: Selection, request: plans.Request,
                status: ProjectionStatus, donor_source: recovery.MeshState | None, preparation: Preparation | None,
                constraints: Constraints, initial: dict[int, Vector]) -> 'DiskGeometry':
     region = images[0].faces
-    if (request.mode!='ADAPTIVE' or request.goal!='ORIGINAL' or not request.mixed(region)
-            or fill_refinement.first_only.get()):
-        return build_trial(bm,selected,request,images,deadline,status,donor_source,preparation,constraints,initial)
     density = status.density_factor
-    compare = density is not None and status.inset_density and request.density_walk is None and not status.density_scan
+    compare = density is not None and status.inset_density and request.density_walk is None and status.scan is Scan.EXACT
     scales = (1.,1.1,1/1.1,1.25,1/1.25) if compare else (1.,)
+    if request.mode!='ADAPTIVE' or not request.mixed(region):
+        return build_trial(bm,selected,request,images,deadline,status,donor_source,preparation,constraints,initial)
+    if fill_refinement.first_only.get():
+        # The nearby counts stand in for a refused one, in this order.
+        failure: geometry.CircleRetry | geometry.CalculationLimit | None = None
+        for scale in scales:
+            trial = status.snapshot()
+            try:
+                built = build_trial(bm,selected,replace(request,material_scale=scale),images,deadline,trial,
+                                    donor_source,preparation,constraints,initial.copy())
+            except (geometry.CircleRetry,geometry.CalculationLimit) as error:
+                failure = failure or error
+                continue
+            status.restore(trial)
+            return built
+        assert failure is not None
+        raise failure
     target = None if density is None else len(region)*status.density_search_target(density)
     common = comparison_range(selected.data,images,deadline)
-    best: tuple[candidate_audit.Key,DiskGeometry,ProjectionStatus] | None = None
+    best: RecoveryWinner | None = None
     refused: geometry.CircleRetry | None = None
     stop = deadline
     try:
-        pending = deque[tuple[float,float | None]]((scale,None) for scale in scales)
+        pending = deque(MaterialAttempt(scale) for scale in scales)
         while pending:
-            scale,tighter = pending.popleft()
-            variant = replace(request,material_scale=scale)
+            attempt = pending.popleft()
+            tighter = attempt.tighter
+            variant = replace(request,material_scale=attempt.scale)
             trial = status.snapshot()
             candidate = None
+            # Leave finishing the time to repair a folded fill that the retry cannot replace.
+            until = (fill_refinement.fraction(stop,fill_refinement.SEARCH_SHARE)
+                     if tighter is not None and best is not None and fit_order(best.status).folded else stop)
             try:
                 tolerance = batch_surface_rows.surface_tolerance.get()
                 with batch_surface_rows.surface_fit(tolerance if tighter is None else tighter):
-                    candidate = build_trial(bm,selected,variant,images,stop,trial,donor_source,
+                    candidate = build_trial(bm,selected,variant,images,until,trial,donor_source,
                                             preparation,constraints,initial.copy())
                 if tighter is not None:
                     _ = measure_fit(candidate,trial,stop)
                 count = len(candidate.phase.created_faces[0])
                 measured = score_recovery(candidate.phase,common)
-                rank = fill_score.Rank.measured(fit_error(trial),target,count,measured.rank()[0],trial.source_gap,tolerance)
+                rank = fill_score.Rank.measured(fill_score.Request.density(target),
+                    replace(measured.measures(fit_order(trial),trial.source_gap),faces=count),tolerance)
                 evidence=rank.score()
                 if compare and density is not None and density>0. and status.density_unit_area is not None:
                     area=status.density_unit_area/density
                     created={f for rows in candidate.phase.created_faces for f in rows}
-                    spacing=density_policy.physical_fit(candidate.phase.data,created,area,stop)
+                    spacing=density_policy.physical_fit(candidate.phase.data,created,area)
                     if spacing is not None:
-                        rank=rank.with_spacing(*spacing)
-                        evidence=rank.score()
-                        evidence=replace(evidence,terms=(*evidence.terms,('target_area',area),
-                            ('area_ratio',spacing[0]),('area_deviation',spacing[1]),('minimum_ratio',.5)),
-                            key=(rank.excess,float(spacing[0]<.5),rank.cost,rank.density))
+                        evidence=replace(evidence,terms=(*evidence.terms,*candidate_audit.terms(target_area=area,
+                            area_ratio=spacing.ratio,area_deviation=spacing.error,
+                            minimum_ratio=.5)),
+                            key=rank.material_key(candidate_audit.Part('below_minimum',float(spacing.ratio<.5))))
                 in_range=False
                 if (walk:=request.density_walk) is not None:
-                    lo,hi=trial.density_search_target(walk[2]),trial.density_search_target(walk[3])
+                    lo = trial.density_search_target(walk.bounds.lower)
+                    hi = trial.density_search_target(walk.bounds.upper)
                     ratio=count/len(region)
                     in_range=lo<=ratio<hi
-                    evidence=replace(evidence,terms=(*evidence.terms,('lower',lo),('upper',hi),('ratio',ratio)),
-                                     key=(rank.excess,float(not in_range),rank.cost,rank.density))
+                    evidence=replace(evidence,terms=(*evidence.terms,*candidate_audit.terms(lower=lo,upper=hi,ratio=ratio)),
+                                     key=rank.material_key(candidate_audit.Part('outside_interval',float(not in_range))))
                 candidate.assess("material recovery",evidence)
-                explore = (not in_range and trial.source_gap>16*float(np.finfo(np.float32).eps)
-                           and fill_score.surface_fit_weight.get()>0.)
-                if (tighter is None and not trial.surface_unmeasured
-                        and (trial.surface_gap is not None or explore)):
-                    attained = trial.source_gap*sqrt(count/len(region))
-                    pending.appendleft((scale,min(tolerance,attained)/sqrt(2)))
-                if best is None or evidence.key<best[0]:
+                gap = trial.source_gap
+                explore = (not in_range and gap is not None
+                           and rank.surface_cost()>fill_score.GAP_WORTH_CLOSING*measured.cost())
+                if tighter is None and gap is not None and (not fit_clean(trial) or explore):
+                    attained = region_surface(selected.data,region).fill_widths(gap,count)
+                    pending.appendleft(replace(attempt,tighter=min(tolerance,attained)/sqrt(2)))
+                if best is None or evidence.key<best.key:
                     if best is not None:
-                        best[1].free()
-                    best = evidence.key,candidate,trial
+                        best.geometry.free()
+                    best = RecoveryWinner(evidence.key,candidate,trial)
                     candidate = None
-                    if rank.excess==0. and fill_refinement.started.get() is not None:
+                    if rank.clean and fill_refinement.started.get() is not None:
                         if compare:
-                            until = monotonic()+fill_refinement.window_seconds(0.)
-                            stop = until if stop is None else min(stop,until)
+                            window = monotonic()+fill_refinement.window_seconds(0.)
+                            stop = window if stop is None else min(stop,window)
                         else:
                             stop = fill_refinement.deadline(stop,measured.worst_cell)
             except geometry.CalculationLimit:
                 if best is None:
                     raise
-                best[2].search_limited = True
+                best.status.search_limited = True
                 break
             except geometry.CircleRetry as error:
                 refused = refused or error
@@ -2018,12 +2342,12 @@ def build_disk(bm: BMesh, selected: Selection, request: plans.Request,
         if best is None:
             assert refused is not None
             raise refused
-        status.restore(best[2])
-        winner,best = best[1],None
+        status.restore(best.status)
+        winner,best = best.geometry,None
         return winner
     finally:
         if best is not None:
-            best[1].free()
+            best.geometry.free()
 
 
 def build_trial(bm: BMesh, selected: Selection, request: plans.Request,
@@ -2040,48 +2364,62 @@ def build_trial(bm: BMesh, selected: Selection, request: plans.Request,
     masks = tuple(image.mask for image in images if image.mask and set(image.ring) == set(ring))
     maps = constraints.maps
     targets = input_regions.rim_targets(selected.data, images)
+    curves = (input_regions.interface_targets(selected.data,images[0],masks,maps,slots)
+              if masks and slots is not None else {})
+    targets.update(curves)
     moved = conform(selected.data, targets, {f for image in images for f in image.faces}, deadline)
     if moved:
+        aligned_count = len(plans.aligned(selected.data, moved)-curves.keys())
         initial.update(moved)
         selected=Selection(selected.data.updated({v:(p.x,p.y,p.z) for v,p in moved.items()}))
         constraints = Constraints(selected.data, maps, deadline)
-        status.conformed += len(moved)
+        status.conformed += aligned_count
     constraints.check_ring(ring, masks, initial)
-    if status.density_factor is not None and (
-            not region or plans.has_holes(selected.data, ring, set(region))):
-        raise geometry.CircleRetry('This density mode needs source faces in a disk patch without '
-                                    + 'holes.')
-    goal = plans.resolve_goal(selected.data, [(ring,set(region))], request.mode, request.goal,
-                              request.flat_fallback, deadline, status)
-    resolved_request = replace(request, goal=goal)
-    tangent = resolved_request.tangent()
+    if status.density_factor is not None and not region:
+        raise geometry.CircleRetry('This density mode needs source faces inside the border.')
+    plans.inspect_source(selected.data, [SourceRegion(tuple(ring),frozenset(region))], request.mode,
+                         deadline, status)
+    tangent = request.tangent()
     attributes = None if donor_source is None else FacePhase.unchanged(donor_source,selected.data.source)
     def capture(faces: tuple[int, ...]) -> Donor:
         cached = _trial_donors.get()
-        if cached is None or cached[0] is not bm or cached[1] is not donor_source:
-            return attributes.donor(faces) if attributes else donor(bm,set(faces),None)
-        if faces not in cached[2]:
-            cached[2][faces] = attributes.donor(faces) if attributes else donor(bm,set(faces),None)
-        return cached[2][faces].clone()
-    try:
-        result = plans.plan(selected.data, ring, set(region), resolved_request,
-            deadline, status, capture, masks=masks, positions=initial)
-    except geometry.CircleRetry as error:
-        # Every generated layout crossed the plane: say what permits one that does.
-        if geometry.Reason.SEAM_CROSSING in error.reasons:
-            plans.advise_seam(error)
-        raise
+        if cached is None or cached.bm is not bm or cached.source is not donor_source:
+            return attributes.donor(faces) if attributes else donor(bm,set(faces))
+        if faces not in cached.donors:
+            cached.donors[faces] = attributes.donor(faces) if attributes else donor(bm,set(faces))
+        return cached.donors[faces].clone()
+    def planned(request: plans.Request) -> Region:
+        try:
+            return plans.plan(selected.data, ring, set(region), request,
+                deadline, status, capture, masks=masks, positions=initial)
+        except geometry.CircleRetry as error:
+            # Every generated layout crossed the plane: say what permits one that does.
+            if geometry.Reason.SEAM_CROSSING in error.reasons:
+                plans.advise_seam(error)
+            raise
+    unplanned = status.snapshot()
+    result = planned(request)
     def finalize(record: Region, state: ProjectionStatus) -> DiskGeometry:
         finished = finish_geometry(bm, selected, record, request.mode, state, deadline,
             request.surrounding_layers,request.relax_boundary,tangent,images,attributes,
-            initial,preparation,constraints=constraints,original_surface=goal=='ORIGINAL')
+            initial,preparation,constraints=constraints)
         assert isinstance(finished, DiskGeometry)
         return finished
 
-    preserve_seams = (goal=='ORIGINAL' and result.materials is not None
-                      and len(set(result.materials))>1)
-    trial = status.snapshot() if preserve_seams else None
-    finished = finalize(result,status)
+    def mixed_state() -> ProjectionStatus | None:
+        """The planned status, for a second fit of a fill with several materials."""
+        return status.snapshot() if result.materials is not None and len(set(result.materials))>1 else None
+    trial = mixed_state()
+    try:
+        finished = finalize(result,status)
+    except geometry.CircleRetry:
+        if not result.shared_rows:
+            raise
+        # Refill each material by itself (native `material_recovery::fit_materials`).
+        status.restore(unplanned)
+        result = planned(replace(request,shared_rows=False))
+        trial = mixed_state()
+        finished = finalize(result,status)
     if trial is None:
         return finished
     candidate: DiskGeometry | None = None
@@ -2089,29 +2427,30 @@ def build_trial(bm: BMesh, selected: Selection, request: plans.Request,
         _ = measure_fit(finished,status,deadline)
         tolerance=batch_surface_rows.surface_tolerance.get()
         refine=(request.density_walk is not None and request.mode=='ADAPTIVE'
-                and not status.surface_unmeasured and status.surface_gap is None
-                and status.source_gap>16*float(np.finfo(np.float32).eps)
+                and status.surface_miss is None and (status.source_gap or 0.)>16*float(np.finfo(np.float32).eps)
                 and fill_score.surface_fit_weight.get()>0.)
-        if (status.surface_gap is not None or refine) and not fill_refinement.first_only.get():
-            ratio=len(finished.phase.created_faces[0])/len(region)
-            limit=status.source_gap*sqrt(ratio/2) if refine else tolerance
+        # Finishing clears a fold by widening the gap, which only this fit can close.
+        if (not fit_clean(status) or refine) and not fill_refinement.first_only.get():
+            limit=(region_surface(selected.data,region).fill_widths(status.source_gap or 0.,
+                       len(finished.phase.created_faces[0]))/sqrt(2) if refine else tolerance)
             with batch_surface_rows.surface_fit(limit):
                 fitted = fit_material_coverage(selected.data,result,masks,status.seam_axes,deadline,
                     inset_fixed=not refine and status.inset_density and status.density_factor is not None)
             if fitted is not None:
-                layout,slots = fitted
+                layout,slots = fitted.layout,fitted.slots
                 copied = None if result.donor is None else result.donor.clone()
-                candidate = finalize(replace(result,layout=layout,relaxed=None,materials=slots,
+                candidate = finalize(replace(result,layout=layout,materials=slots,
                                              donor=copied,prepared=None),trial)
                 _ = measure_fit(candidate,trial,deadline)
                 common=comparison_range(selected.data,images,deadline)
                 density=status.density_factor
                 target=None if density is None else len(region)*status.density_search_target(density)
                 def assess(fill: DiskGeometry, state: ProjectionStatus) -> fill_score.Rank:
-                    rank=fill_score.Rank.measured(fit_error(state),target,len(fill.phase.created_faces[0]),
-                        score_recovery(fill.phase,common).rank()[0],state.source_gap,tolerance)
+                    measured=score_recovery(fill.phase,common).measures(fit_order(state),state.source_gap)
+                    rank=fill_score.Rank.measured(fill_score.Request.density(target),
+                        replace(measured,faces=len(fill.phase.created_faces[0])),tolerance)
                     evidence=rank.score()
-                    fill.assess("material coverage",replace(evidence,terms=(*evidence.terms,('coverage_limit',limit))))
+                    fill.assess("material coverage",replace(evidence,terms=(*evidence.terms,*candidate_audit.terms(coverage_limit=limit))))
                     return rank
                 before=assess(finished,status)
                 candidate.evidence=finished.evidence
@@ -2139,41 +2478,59 @@ def rim_faces(data: MeshData, ring: tuple[int,...]) -> tuple[int,...]:
     return tuple(sorted({f for e in edges for f in integer_list(data.edge_faces.at(e))}))
 
 
-def measure_fit(candidate: 'DiskGeometry', status: ProjectionStatus, deadline: float | None) -> float:
+def measure_fit(candidate: 'DiskGeometry', status: ProjectionStatus, deadline: float | None
+                ) -> float:
     try:
-        gap,target,status.source_gap=fit_excess(candidate.data,candidate.records,candidate.phase,deadline)
+        fit=fit_excess(candidate.data,candidate.records,candidate.phase,deadline)
     except geometry.CalculationLimit:
         status.search_limited=True
-        status.surface_unmeasured=True
+        status.surface_fit=NoFit.UNMEASURED
         return float('inf')
-    status.surface_unmeasured=False
-    status.surface_gap=(gap,target) if gap>target else None
-    return gap-target
+    status.surface_fit=fit
+    return fit.excess()
 
 
-def fit_excess(data: MeshData, records: tuple[Region,...], phase: splice.Phase, deadline: float | None) -> tuple[float,float,float]:
-    """Largest miss in mesh units and worst gap in source face widths, even on a pass.
+@dataclass(frozen=True, slots=True)
+class ComposedRegion:
+    """One record of a composed fill: its donor faces' surface and its created faces as a
+    layout."""
+    source: Surface
+    layout: Patch
 
-    Each region's created faces on `phase` are compared with its donor faces on `data`.
+
+def composed_regions(data: MeshData, records: tuple[Region,...], phase: splice.Phase
+                     ) -> Iterator[ComposedRegion]:
+    for record, created in zip(records, phase.created_faces, strict=True):
+        if not record.faces or len(created) == 0:
+            continue
+        corners = {f: integer_list(data.corners(f)) for f in record.faces}
+        source = batch_surface_rows.triangle_source(data, corners,
+            sorted({v for face in corners.values() for v in face}))
+        result = crossings.layout(phase.data.source.positions,
+            [tuple(integer_list(phase.data.corners(f))) for f in created])
+        yield ComposedRegion(source, result)
+
+
+def fit_excess(data: MeshData, records: tuple[Region,...], phase: splice.Phase,
+               deadline: float | None) -> ComposedFit:
+    """Compare each region's created faces on `phase` with its donor faces on `data`.
+
     Python Code Only's measurement; the Rust helper measures in the request's call
     (`disk_input::composed_fit_excess`).
     """
-    regions=[(record.faces,created) for record,created in zip(records,phase.created_faces,strict=True)
-             if record.faces and len(created)]
+    tolerance=batch_surface_rows.surface_tolerance.get()
     measured=(0.,0.)
     source_gap=0.
-    for members,created in regions:
-        corners={f:integer_list(data.corners(f)) for f in members}
-        source=batch_surface_rows.triangle_source(data,corners,
-            sorted({v for face in corners.values() for v in face}))
-        result=source_repair.layout(phase.data.source.positions,
-            [tuple(integer_list(phase.data.corners(f))) for f in created])
-        gap=batch_surface_rows.sampled_gap(result,source,deadline)
-        target=batch_surface_rows.surface_tolerance.get()*sqrt(source.area/len(created))
-        source_gap=max(source_gap,gap/sqrt(source.area/len(members)))
+    folded=False
+    for region in composed_regions(data, records, phase):
+        source, result = region.source, region.layout
+        folded=folded or fill_rating.folded(result,source,deadline)
+        gap=batch_surface_rows.surface_gap(result,source,deadline)
+        target=tolerance*sqrt(source.area/len(result.faces))
+        source_gap=max(source_gap,gap/source.unit)
         if gap-target>measured[0]-measured[1]:
             measured=gap,target
-    return *measured,source_gap
+    return ComposedFit(gap=measured[0],target=measured[1],source_gap=source_gap,folded=folded)
 
 
 @dataclass
@@ -2186,13 +2543,13 @@ class DiskGeometry:
     selected: tuple[bool, ...]
     source: recovery.MeshState | None
     tangent: bool
-    # Rim positions prepared as explicit coordinates, which the attribute donors follow.
+    # Source positions the fill was planned on, which the attribute donors follow.
     placed: dict[int,Vector] = field(default_factory=dict[int,Vector])
 
     evidence: candidate_audit.Candidate | None = None
 
     def assess(self,stage: str,score: candidate_audit.Score) -> None:
-        layout=source_repair.layout(self.phase.data.source.positions,
+        layout=crossings.layout(self.phase.data.source.positions,
             [tuple(integer_list(self.phase.data.corners(f))) for rows in self.phase.created_faces for f in rows])
         parents=evidence_parents(self.evidence,self.records)
         self.evidence=candidate_audit.assess(stage,0,layout.points,layout.faces,score.parameters,
@@ -2207,7 +2564,7 @@ class DiskGeometry:
             self.source = None
 
     def publish(self, status: ProjectionStatus,
-                capture_base: Callable[[BasePatch], None] | None) -> tuple[Replacement, int]:
+                capture_base: Callable[[BasePatch], None] | None) -> Planned:
         try:
             if self.source is None:
                 self.source = recovery.MeshState.capture(self.bm, compress=False)
@@ -2233,9 +2590,9 @@ class DiskGeometry:
                 if capture_base is not None:
                     base = publication.positioned(self.base_data.source.positions, data=self.base_data)
                     capture_base(BasePatch(None, tuple(row for rows in self.phase.created_faces
-                        for row in rows), count, replace(status.snapshot(), candidate_projection=None),
+                        for row in rows), count, status.snapshot(),
                         self.tangent, publication=base, fill_source=self.data))
-                return Replacement.topology_plan(self.bm, publication), count
+                return Planned(Replacement.topology_plan(self.bm, publication), count)
             except BaseException:
                 publication.free()
                 raise
@@ -2249,43 +2606,41 @@ def comparison_range(data: MeshData, images: list[input_regions.Image],
     common: set[int] = set()
     for faces in dict.fromkeys(image.faces for image in images):
         common.update(faces)
-        common.update(input_regions.boundary_variants(data,faces,deadline)[0])
-    return common
+        expanded = input_regions.boundary_variants(data,faces,deadline).expanded
+        try:
+            _ = boundary.region_boundary(data,expanded,allow_holes=True,deadline=deadline,
+                                         expand=False,allow_hidden_border=True)
+        except geometry.CircleRetry:
+            # Faces around the patch that leave no usable border cannot be compared: around a
+            # patch that is all of an object but a few faces, they close its surface.
+            continue
+        common.update(expanded)
+    # A trial that keeps a face without area cannot improve it, so it is not charged for its shape.
+    return {f for f in common
+            if not batch_face_checks.collapsed([data.point(v) for v in integer_list(data.corners(f))])}
 
 
 def score_recovery(phase: splice.Phase, common: set[int]) -> quality.ResultQuality:
     """Compare fallback trials over the same source neighborhood and finished geometry."""
-    scored = {phase.face_rows.item(f) for f in common if phase.face_rows.item(f)>=0}
+    scored = {row for f in common if (row:=phase.face_rows.get(f)) is not REMOVED}
     scored.update(f for rows in phase.created_faces for f in rows)
     return quality.measure_plan(phase.data,phase.data.source.positions,tuple(sorted(scored)))
 
 
-def score_plan(plan: Replacement,data: MeshData,common: set[int]) -> quality.ResultQuality:
-    if plan.publication is not None:
-        return score_recovery(plan.publication.phase,common)
-    coordinates=plan.coordinates
-    assert coordinates is not None
-    points=data.source.positions.copy()
-    points[coordinates.indices]=coordinates.positions
-    return quality.measure_plan(data,points,tuple(sorted(common)))
-
-
-def rank_plan(measured: quality.ResultQuality,previous: quality.ResultQuality | None,
-              density: tuple[float,int] | None,previous_density: tuple[float,int] | None
-              ) -> tuple[quality.ResultQuality,bool]:
-    def miss(request: tuple[float,int] | None) -> float:
-        return 0. if request is None else fill_score.density_miss(request[1],request[0])
-    current = measured.rank()[0]+fill_score.density_cost(miss(density))
-    if previous is None:
-        return measured,isfinite(current)
-    old = previous.rank()[0]+fill_score.density_cost(miss(previous_density))
-    return measured,isfinite(current) and current<old-1e-5*max(1.,abs(old))
+def improves(candidate: fill_score.Rank, incumbent: fill_score.Rank | None) -> bool:
+    """Whether `candidate` ranks ahead of `incumbent` by a meaningful amount (native
+    `recovery::accept`)."""
+    if not isfinite(candidate.cost):
+        return False
+    if incumbent is None or candidate.fit<incumbent.fit:
+        return True
+    return candidate.fit==incumbent.fit and candidate.cost<incumbent.cost-1e-5*max(1.,abs(incumbent.cost))
 
 
 def competing_borders(bm: BMesh,selected: Selection,images: list[input_regions.Image],
                       constraints: Constraints,request: plans.Request,status: ProjectionStatus,
                       deadline: float | None,donor: recovery.MeshState | None,
-                      save: Callable[[BasePatch],None] | None,ordinary: FillTrial) -> tuple[Replacement,int]:
+                      save: Callable[[BasePatch],None] | None,ordinary: FillTrial) -> Planned:
     """Keep the selected border eligible while comparing permitted repairs."""
     if not fill_refinement.first_only.get() and len(images[0].ring)%2 == 0:
         result = recover(bm,selected,images,constraints.maps,deadline,status,save,request,donor)
@@ -2345,16 +2700,20 @@ def distorted_created_face(phase: splice.Phase) -> bool:
 
 class NoStop(Exception):
     """An engine Density walk settled on no stop: what it tried and what it established."""
-    def __init__(self, tried: list[float], refusals: list[tuple[str,int,str | None]], limited: bool,
+    def __init__(self, tried: list[float], refusals: list[NativeStopRefusal], limited: bool,
                  minimum: float, expired: bool, candidates: tuple[CandidateRefusal,...] = ()) -> None:
         super().__init__()
         self.tried: list[float] = tried
-        # Each refusal's message with its `geometry.Reason` bits.
-        self.refusals: list[tuple[str,int,str | None]] = refusals
+        self.refusals: list[NativeStopRefusal] = refusals
         self.limited: bool = limited
         self.minimum: float = minimum
         self.expired: bool = expired
         self.candidates: tuple[CandidateRefusal,...] = candidates
+
+    @classmethod
+    def of[F](cls, step: NativeDensityStep[F]) -> 'NoStop':
+        return cls(step.tried,step.refusals,step.limited,step.minimum,step.expired,
+                   candidate_refusals(step.rejected))
 
 
 def set_density_bounds(status: ProjectionStatus, images: list[input_regions.Image]) -> None:
@@ -2369,8 +2728,8 @@ def set_density_bounds(status: ProjectionStatus, images: list[input_regions.Imag
 
 def engine_disk(bm: BMesh, selected: Selection, request: plans.Request, status: ProjectionStatus,
                 capture_base: Callable[[BasePatch],None] | None,
-                donor_source: recovery.MeshState | None, walk: tuple[float,int] | None,
-                filled: NativeFilled, deadline: float | None) -> tuple[Replacement,int]:
+                donor_source: recovery.MeshState | None, walk: density_policy.WalkOrigin | None,
+                filled: NativeFilled, deadline: float | None, placed: dict[int,Vector]) -> Planned:
     """Publish a disk the request's one Rust call filled (`region_disk.rs`).
 
     The Rust helper tries the disk's mirror images in their canonical order, or with
@@ -2383,15 +2742,16 @@ def engine_disk(bm: BMesh, selected: Selection, request: plans.Request, status: 
     engine = current_engine()
     assert engine is not None
     with geometry.native_call('preparing the fill search', refusal=boundary.native_refusal):
-        planned,prepared,absorbed,changes,solved,browsed,failure = stage_result(filled,filled.disk_fill)
-    images = input_regions.unpack_images(planned)
+        disk = stage_result(filled,filled.disk_fill)
+    images = input_regions.unpack_images(disk.images)
     region = images[0].faces
-    if prepared is not None:
-        selected = Selection(selected.data.bind_prepared(*prepared,engine))
-    if absorbed is not None:
-        status.included_faces,status.repair_faces = absorbed
-    if failure is not None:
-        stage,error = failure
+    changes,solved,browsed = disk.changes,disk.solved,disk.browsed
+    if disk.selection is not None:
+        selected = Selection(selected.data.bind_prepared(disk.selection,engine))
+    if disk.absorbed is not None:
+        status.included_faces,status.repair_faces = disk.absorbed.taken,disk.absorbed.selected
+    if disk.failure is not None:
+        stage,error = disk.failure.stage,disk.failure.error
         if walk is None and stage!='preparing the fill search':
             set_density_bounds(status,images)
         try:
@@ -2406,7 +2766,7 @@ def engine_disk(bm: BMesh, selected: Selection, request: plans.Request, status: 
         set_density_bounds(status,images)
         try:
             found = publish_solved(selected,solved,request,status,capture_base,deadline,bm,
-                                   donor_source,changes=changes,region=region)
+                                   donor_source,placed,changes=changes,region=region)
         except geometry.CircleRetry as error:
             if geometry.Reason.SEAM_CROSSING in error.reasons:
                 plans.advise_seam(error)
@@ -2415,34 +2775,35 @@ def engine_disk(bm: BMesh, selected: Selection, request: plans.Request, status: 
             raise geometry.CircleRetry('Topopatch found no usable fill for the borders it tried.')
         return found
     assert walk is not None
-    chosen,bounded,tried,refusals,limited,minimum,expired,rejected = browsed
-    if bounded:
+    if browsed.bounded:
         raise density_policy.ReachedKnownStation
-    if chosen is None:
-        raise NoStop(tried,refusals,limited,minimum,expired,candidate_refusals(rejected))
-    target,result = chosen
+    if browsed.chosen is None:
+        raise NoStop.of(browsed)
+    target,result = browsed.chosen.target,browsed.chosen.fill
     trial = status.snapshot()
-    trial.density_factor,trial.density_scan = target,0
+    trial.density_factor,trial.scan = target,Scan.EXACT
     set_density_bounds(trial,images)
     def keep(base: BasePatch) -> None:
-        base.status.density_factor,base.status.density_scan = walk
+        base.status.density_factor,base.status.scan = walk.station,walk.direction
         assert capture_base is not None
         capture_base(base)
     found = publish_solved(selected,result,request,trial,None if capture_base is None else keep,
-                           deadline,bm,donor_source,changes=changes,region=region)
+                           deadline,bm,donor_source,placed,changes=changes,region=region)
     assert found is not None
-    trial.search_limited |= limited
-    trial.density_factor,trial.density_scan = walk
+    trial.search_limited |= browsed.limited
+    trial.density_factor,trial.scan = walk.station,walk.direction
     status.restore(trial)
     return found
 
 def candidate_refusals(rejected: list[NativeCandidateRefusal]) -> tuple[CandidateRefusal, ...]:
     rows: list[CandidateRefusal] = []
-    for border,stage,error,measured in rejected:
-        details = failure_details(error)
+    for row in rejected:
+        details = failure_details(row.error)
         source_vertex = details.source_reflection_vertex
         vertices = details.vertices or (() if source_vertex is None else (source_vertex,))
-        rows.append(CandidateRefusal(border,stage,str(error),details.reasons,
+        measured = (None if row.measured is None else
+                    DensityReached(row.measured.reached,row.measured.requested))
+        rows.append(CandidateRefusal(row.border,row.stage,str(row.error),details.reasons,
                                      vertices,measured,details.diagnostic or ''))
     return tuple(rows)
 
@@ -2450,19 +2811,20 @@ def candidate_refusals(rejected: list[NativeCandidateRefusal]) -> tuple[Candidat
 def publish_solved(selected: Selection, solved: NativeSolved, request: plans.Request,
                    status: ProjectionStatus, capture_base: Callable[[BasePatch],None] | None,
                    deadline: float | None, bm: BMesh, donor_source: recovery.MeshState | None,
-                   *, changes: bool, region: frozenset[int] | None) -> tuple[Replacement,int] | None:
+                   placed: dict[int,Vector], *, changes: bool, region: frozenset[int] | None) -> Planned | None:
     """Publish the independently constructed winner or report the search refusal."""
     engine = current_engine()
     assert engine is not None
-    winner, limited, assessed, refusal, tried, materials, rejected = solved
-    candidates = candidate_refusals(rejected) if winner is None or development.active() else ()
-    development.event('border_recovery', assessed=assessed, limited=limited)
+    winner,limited,refusal = solved.winner,solved.limited,solved.refusal
+    candidates = (candidate_refusals(solved.rejected) if winner is None or development.active()
+                  else ())
+    development.event('border_recovery', assessed=solved.assessed, limited=limited)
     if development.active() and candidates:
         development.event('candidate_refusals', candidates=development.refused_candidates(candidates))
-    development.event('fill_families', tried=[family for family,_ in tried],
-                      face_counts=[faces for _,faces in tried])
+    development.event('fill_families', tried=[tried.family for tried in solved.tried],
+                      face_counts=[tried.faces for tried in solved.tried])
     if winner is not None:
-        report_origins(engine,record_layouts(winner[3]))
+        report_origins(engine,record_layouts(winner.records))
     def require_winner() -> None:
         if refusal is not None:
             if isinstance(refusal,engine.ReflectionError):
@@ -2497,76 +2859,72 @@ def publish_solved(selected: Selection, solved: NativeSolved, request: plans.Req
             error.candidates = candidates
             raise
         return None
-    (prepared,rim), composition, moved, rows, footprint, fit, sizes = winner
     data = selected.data
-    if prepared is not None:
-        data = data.bind_prepared(*prepared[0],engine)
-    phase = splice.bind_native(data,composition,engine)
-    final = replace(phase,data=phase.data.updated(dict(moved))) if moved else phase
+    if winner.prepared is not None:
+        data = data.bind_prepared(winner.prepared,engine)
+    phase = splice.bind_native(data,winner.composition,engine)
+    moved,rows,footprint,fit = winner.moved,winner.records,winner.footprint,winner.status
+    final = replace(phase,data=phase.data.updated(position_map(moved))) if moved else phase
     records = engine_records(rows)
-    added,preserved,included,repaired,disabled,folded = footprint
-    (missed,outside,fraction,started,level,fit_limited,alternate,flat,unrelaxed,loops,
-     status.surface_gap,status.surface_unmeasured) = fit
-    if sizes is not None:
-        before,after,original,made,minimum = sizes
-        status.density_sizes += ((before,after),)
-        status.density_counts = ((original,made),)
-        status.density_minimum += minimum
-        status.density_recovery = original,preserved-added
-    status.adapted_faces += added
-    status.preserved_faces += preserved
-    status.conformed += rim.count
+    status.record_surface(fit.surface)
+    if winner.density is not None:
+        density = winner.density
+        status.density_sizes += (SizeChange.from_native(density.sizes),)
+        status.density_counts = (FaceCounts.from_native(density.counts),)
+        status.density_minimum += density.minimum
+        status.density_recovery = DensityRecovery(density.counts.original,
+                                                  footprint.preserved-footprint.added)
+    status.adapted_faces += footprint.added
+    status.preserved_faces += footprint.preserved
+    status.conformed += winner.conformed
     # Faces the region absorbed before planning stay reported unless the fit adds its own.
-    if included or not status.included_faces:
-        status.included_faces, status.repair_faces = included,repaired
-    status.original_disabled |= disabled
-    status.folded_source |= folded
-    status.missed += missed
-    status.outside += outside
-    status.projection_fraction = min(status.projection_fraction,fraction)
-    status.projection_started |= started
-    status.search_limited |= limited or fit_limited
-    status.alternate_layout |= alternate
-    if unrelaxed:
-        status.relaxation_fraction = 0.
-    status.triangles = sum((relaxed or layout).triangle_count for *_,layout,relaxed,_ in rows)
-    if materials is not None:
+    if footprint.included or not status.included_faces:
+        status.included_faces, status.repair_faces = footprint.included,footprint.repaired
+    status.search_limited |= limited or fit.limited
+    status.triangles = sum(row.layout.triangle_count for row in rows)
+    if solved.materials is not None:
         # Every image of a mixed-material fill carries the face slots the contest chose.
-        slots,fitted_levels = materials
         for record in records:
-            record.materials = tuple(slots)
-        plans.apply_material_use(status,fitted_levels)
+            record.materials = tuple(solved.materials.slots)
+        plans.apply_material_use(status,[read_level(level) for level in solved.materials.levels])
+    level,loops = fit.level,fit.loops
     if level is not None:
-        status.coarse_used.append(level)
-        status.coarse_fallback |= level != status.coarse_spacing
+        used = read_level(level)
+        status.coarse_used.append(used)
+        status.coarse_fallback |= used != status.coarseness
     if request.mode in ('CONCENTRIC','CONCENTRIC_GRID'):
         # An inset reports the ring count it used; an explicit count is used as given.
         if loops is not None:
             status.fitted_loops = loops
-        elif status.loops>=0:
+        elif status.loops is not AUTOMATIC:
             status.fitted_loops = status.loops
-    elif loops is not None and request.mode=='GRID' and status.coarse_spacing==0:
-        status.coarse_used.append(0)
-    tangent = replace(request,goal='FLAT').tangent() if flat else request.tangent()
-    return DiskGeometry(bm,data,final,phase.data,records,tuple(row[-1] for row in rows),
-        None if donor_source is None else donor_source.clone(),tangent).publish(status,capture_base)
+    elif loops is not None and request.mode=='GRID' and status.coarseness is SIMPLE:
+        status.coarse_used.append(SIMPLE)
+    return DiskGeometry(bm,data,final,phase.data,records,tuple(row.selected for row in rows),
+        None if donor_source is None else donor_source.clone(),request.tangent(),placed).publish(status,capture_base)
 
 
-def fit_error(status: ProjectionStatus) -> float:
-    if status.surface_unmeasured:
-        return float('inf')
-    if status.surface_gap is None:
-        return 0.
-    gap, target = status.surface_gap
-    return gap/target-1.
+def fit_order(status: ProjectionStatus) -> fill_score.Fit:
+    """The fill's place against the Surface Fit Target. An unmeasured fill misses it without
+    bound (native `SurfaceFit::rank`)."""
+    fit = status.surface_fit
+    miss = status.surface_miss
+    excess = (float('inf') if fit is NoFit.UNMEASURED else
+              0. if miss is None else miss.gap/miss.target-1.)
+    return fill_score.Fit(excess,isinstance(fit,ComposedFit) and fit.folded)
+
+
+def fit_clean(status: ProjectionStatus) -> bool:
+    """Within the Surface Fit Target and unfolded (native `FitStatus::clean`)."""
+    return fit_order(status).clean
 
 
 def recover(bm: BMesh, selected: Selection, images: list[input_regions.Image],
-            maps: tuple[tuple[int,Integers],...], deadline: float | None, status: ProjectionStatus,
+            maps: Maps, deadline: float | None, status: ProjectionStatus,
             capture_base: Callable[[BasePatch],None] | None, request: plans.Request,
             donor_source: recovery.MeshState | None, *, original: bool=True,
             rejected: list[CandidateRefusal] | None = None
-            ) -> tuple[Replacement,int] | None:
+            ) -> Planned | None:
     """Select the best completed border repair before changing the Blender mesh."""
     if rejected is None:
         rejected = []
@@ -2578,23 +2936,24 @@ def recover(bm: BMesh, selected: Selection, images: list[input_regions.Image],
                                           pairs=True, short_rims=True)
     self_masks = tuple(image.mask for image in images if image.mask and image.faces == region)
     mirrored_variants = (input_regions.boundary_variants(selected.data, region, deadline)
-                         if self_masks else [])
+                         if self_masks else None)
     tried_mirrors: set[frozenset[int]] = set()
 
-    def mirror_vertex(row: int, mask: int) -> int | None:
-        for axis, mapping in maps:
-            if mask & (1 << axis):
-                row = mapping.item(row)
-                if row < 0:
-                    return None
+    def mirror_vertex(row: int, mask: int) -> int | Unpaired:
+        for entry in maps:
+            if mask & (1 << entry.axis):
+                other = entry.map.get(row)
+                if other is UNPAIRED:
+                    return UNPAIRED
+                row = other
         return row
 
-    def take() -> tuple[list[input_regions.Image],int,int] | None:
+    def take() -> BorderOffer | None:
         while True:
             candidate = variants.take()
             if candidate is None:
                 return None
-            if self_masks:
+            if mirrored_variants is not None:
                 candidate = input_regions.mirrored_recovery(selected.data, region, candidate,
                     mirrored_variants, self_masks, mirror_vertex)
                 if not candidate or frozenset(candidate) in tried_mirrors:
@@ -2605,7 +2964,7 @@ def recover(bm: BMesh, selected: Selection, images: list[input_regions.Image],
             if len(rim)%2:
                 continue
             candidate_images = input_regions.images(selected.data,
-                ((tuple(rim), frozenset(candidate)),), maps, deadline, replacement=True)
+                (SourceRegion(tuple(rim), frozenset(candidate)),), maps, deadline, replacement=True)
             if any(request.mixed(image.faces) for image in candidate_images):
                 continue
             replacement_faces = {f for image in candidate_images for f in image.faces}
@@ -2614,27 +2973,27 @@ def recover(bm: BMesh, selected: Selection, images: list[input_regions.Image],
                 continue
             added = len(replacement_faces-original_faces)
             preserved = len(original_faces-replacement_faces)
-            return candidate_images,added,preserved
+            return BorderOffer(candidate_images,added,preserved)
 
     # Compare the same source neighborhood, including faces a contracted trial leaves behind.
     original_faces = {f for image in images for f in image.faces}
     common = comparison_range(selected.data,images,deadline)
-    best: tuple[Replacement,int] | None = None
+    best: Planned | None = None
     best_bases: list[BasePatch]=[]
-    best_quality: quality.ResultQuality | None = None
-    best_density: tuple[float, int] | None = None
+    best_rank: fill_score.Rank | None = None
     best_status = before
     timed_out = False
     try:
         while True:
             if best is not None:
-                if fill_refinement.first_only.get():
+                # First Found keeps looking past a fill that publication would refuse.
+                if fill_refinement.first_only.get() and best_status.known_unfolded:
                     break
-                if assessed > 1 and fit_error(best_status) == 0. and fill_refinement.finished(
+                if assessed > 1 and fit_clean(best_status) and fill_refinement.finished(
                         10. if refinement_seconds == 2. else 1.):
                     best_status.search_limited = True
                     break
-            trial: tuple[Replacement,int] | None = None
+            trial: Planned | None = None
             bases: list[BasePatch]=[]
             enumerating=True
             kind = 'changed'
@@ -2643,57 +3002,56 @@ def recover(bm: BMesh, selected: Selection, images: list[input_regions.Image],
                 enumerating=False
                 if offer is None:
                     break
-                candidate_images,added,preserved=offer
+                candidate_images,added,preserved=offer.images,offer.added,offer.preserved
                 kind = 'expanded' if added else 'cleansed' if preserved else 'selected'
-                # ordinary_disk expands only the selected images. Marking both sides
-                # here also hides the faces absorbed by the repair from its report.
+                # The original selection: ordinary_disk selects the expanded region and reports
+                # the faces it absorbed.
                 data=selected.data
                 status.restore(before)
                 status.adapted_faces += added
                 status.preserved_faces += preserved
                 if status.inset_density:
-                    status.density_recovery = len(original_faces), preserved-added
+                    status.density_recovery = DensityRecovery(len(original_faces), preserved-added)
                 trial=ordinary_disk(bm,selected,candidate_images,maps,deadline,status,
                     bases.append if capture_base is not None else None,request,donor_source,None,
                     Constraints(data,maps,deadline),{},False,comparison_scope=common)
-                if trial[0].coordinates is not None:
-                    flags=whole_regions(selected,candidate_images).data.source.flags
-                    trial[0].selection=flags['.select_vert'],flags['.select_edge'],flags['.select_poly']
-                density = None
+                publication=trial.plan.publication
+                assert publication is not None
+                # Rank the fill finishing would publish, with its folds cleared.
+                if isinstance(status.surface_fit,ComposedFit) and status.surface_fit.folded:
+                    cleared=unfold_publication(publication,data,status)
+                    if cleared is not None:
+                        trial.plan.publication=cleared
+                        status.unfolded=0  # Part of making the fill, not a change finishing made.
+                        publication.free()
+                        publication=cleared
+                asked = fill_score.Request()
+                measures = score_recovery(publication.phase,common).measures(
+                    fit_order(status),status.source_gap,added+preserved)
                 if status.inset_density and status.density_factor is not None:
-                    (source_count, made), = status.density_counts
-                    density = status.density_factor*source_count, made
-                error = fit_error(status)
-                previous_error = fit_error(best_status) if best is not None else float('inf')
-                better_fit = error < previous_error
-                measured = score_plan(trial[0],data,common)
-                base_cost=measured.rank()[0]
-                measured = replace(measured, shape_cost=(measured.shape_cost or 0.)
-                                           +fill_score.Goal(source_gap=status.source_gap,allowances=added+preserved).penalty(0))
-                measured,accepted = rank_plan(measured,None if better_fit else best_quality,density,best_density)
-                publication=trial[0].publication
-                if publication is not None:
-                    stamp=fill_score.Rank.measured(error,None if density is None else density[0],
-                        1 if density is None else density[1],base_cost,status.source_gap,
-                        batch_surface_rows.surface_tolerance.get()).adjusted(added+preserved).score()
-                    phase=publication.phase
-                    placed=source_repair.layout(phase.data.source.positions,
-                        [tuple(integer_list(phase.data.corners(f))) for rows in phase.created_faces for f in rows])
-                    predecessors=evidence_parents(publication.evidence,publication.records)
-                    publication.evidence=candidate_audit.assess('border recovery',0,placed.points,placed.faces,
-                        stamp.parameters,(*stamp.terms,('accepted',float(error<=previous_error and accepted)),
-                        ('added',added),('preserved',preserved)),stamp.key,predecessors)
+                    (counts,) = status.density_counts
+                    asked = fill_score.Request.density(status.density_factor*counts.original)
+                    measures = replace(measures,faces=counts.made)
+                rank = fill_score.Rank.measured(asked,measures,batch_surface_rows.surface_tolerance.get())
+                accepted = improves(rank,best_rank)
+                stamp=rank.score()
+                phase=publication.phase
+                placed=crossings.layout(phase.data.source.positions,
+                    [tuple(integer_list(phase.data.corners(f))) for rows in phase.created_faces for f in rows])
+                predecessors=evidence_parents(publication.evidence,publication.records)
+                publication.evidence=candidate_audit.assess('border recovery',0,placed.points,placed.faces,
+                    stamp.parameters,(*stamp.terms,*candidate_audit.terms(accepted=float(accepted),
+                    added=added,preserved=preserved)),stamp.key,predecessors)
                 assessed += 1
-                if error <= previous_error and accepted:
-                    refinement_seconds = 2. if trial[0].publication and distorted_created_face(trial[0].publication.phase) else 1.
+                if accepted:
+                    refinement_seconds = 2. if distorted_created_face(phase) else 1.
                     if best is not None:
-                        best[0].free()
+                        best.plan.free()
                     for base in best_bases:
                         base.free()
                     best_bases,bases=bases,[]
                     best = trial
-                    best_quality = measured
-                    best_density = density
+                    best_rank = rank
                     trial = None
                     best_status = status.snapshot()
             except (geometry.CalculationLimit,TimeoutError) as error:
@@ -2716,7 +3074,7 @@ def recover(bm: BMesh, selected: Selection, images: list[input_regions.Image],
                 continue
             finally:
                 if trial is not None:
-                    trial[0].free()
+                    trial.plan.free()
                 for base in bases:
                     base.free()
         development.event('border_recovery',assessed=assessed,limited=best_status.search_limited)
@@ -2731,7 +3089,7 @@ def recover(bm: BMesh, selected: Selection, images: list[input_regions.Image],
             return result
     finally:
         if best is not None:
-            best[0].free()
+            best.plan.free()
         for base in best_bases:
             base.free()
     status.restore(before)
@@ -2741,48 +3099,69 @@ def recover(bm: BMesh, selected: Selection, images: list[input_regions.Image],
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class BorderOffer:
+    """A repaired border to try: its images and the faces it took in and gave up."""
+    images: list[input_regions.Image]
+    added: int
+    preserved: int
+
+
 def complete(bm: BMesh, selected: Selection, result: Region, mode: 'plans.PatchInterior',
              status: ProjectionStatus, deadline: float | None, surrounding_layers: int,
              relax_boundary: bool, tangent: bool,
-             images: list[input_regions.Image], attributes: Phase | FacePhase | None,
+             images: list[input_regions.Image], attributes: FacePhase | None,
              initial: dict[int, Vector], preparation: Preparation | None,
              capture_base: Callable[[BasePatch], None] | None, *,
-             additional: tuple[tuple[Region, bool], ...] = (),
-             constraints: Constraints | None = None, original_surface: bool = False
-             ) -> tuple[Replacement, int]:
+             additional: tuple[clone.ReflectedRegion, ...] = (),
+             constraints: Constraints | None = None, band_maps: Maps = ()
+             ) -> Planned:
     finished = finish_geometry(bm, selected, result, mode, status, deadline, surrounding_layers,
         relax_boundary, tangent, images, attributes, initial, preparation, additional=additional,
-        constraints=constraints,original_surface=original_surface)
-    return finished.publish(status, capture_base) if isinstance(finished, DiskGeometry) else finished
+        constraints=constraints,band_maps=band_maps)
+    if isinstance(finished, DiskGeometry):
+        _ = measure_fit(finished,status,deadline)
+        return finished.publish(status, capture_base)
+    return finished
+
+
+@dataclass(frozen=True, slots=True)
+class Assembled:
+    """A composed fill: its phase, its created (or relaxed) faces, the rim sweep that
+    positions its surroundings, and the edits it applied."""
+    phase: splice.Phase
+    faces: tuple[int,...]
+    sweep: Sweep
+    edits: tuple[splice.Edit,...]
 
 
 def finish_geometry(bm: BMesh, selected: Selection, result: Region, mode: 'plans.PatchInterior',
              status: ProjectionStatus, deadline: float | None, surrounding_layers: int,
              relax_boundary: bool, tangent: bool,
-             images: list[input_regions.Image], attributes: Phase | FacePhase | None,
+             images: list[input_regions.Image], attributes: FacePhase | None,
              initial: dict[int, Vector], preparation: Preparation | None,
              *,
-             additional: tuple[tuple[Region, bool], ...] = (),
+             additional: tuple[clone.ReflectedRegion, ...] = (),
              constraints: Constraints | None = None,
-             original_surface: bool = False
-             ) -> DiskGeometry | tuple[Replacement, int]:
-    records = [result, *(record for record, _ in additional)]
+             band_maps: Maps = ()
+             ) -> DiskGeometry | Planned:
+    status.surface_fit = NoFit.UNMEASURED
+    records = [result, *(copy.record for copy in additional)]
     # A fill planned from an unselected mirror image selects only the user's copy. When no
     # image carries a selection (a vertex-mode border), the planned image is the user's.
     selected_images = [not images or images[0].selected
                        or not any(image.selected for image in images),
-                       *(chosen for _, chosen in additional)]
+                       *(copy.selected for copy in additional)]
     captured_attributes: FacePhase | None = None
     captured_source: recovery.MeshState | None = None
     transferred = False
     try:
-        layout = result.relaxed if result.relaxed is not None else result.layout
+        layout = result.layout
         final_deadline = None if mode == 'ADAPTIVE' else deadline
         if layout is not None and len(images) > 1:
             if attributes is None:
                 captured_source = recovery.MeshState.capture(bm)
-            state = (attributes.source if isinstance(attributes, FacePhase) else
-                     attributes.state if attributes is not None else captured_source)
+            state = attributes.source if attributes is not None else captured_source
             assert state is not None
             captured_attributes = FacePhase.unchanged(state, selected.data.source)
             copies = clone.regions(selected.data, layout, images,
@@ -2790,110 +3169,113 @@ def finish_geometry(bm: BMesh, selected: Selection, result: Region, mode: 'plans
             # Uniform mirrored regions use their own donor's slot. Mixed
             # regions have already checked material correspondence.
             if result.materials is not None and len(set(result.materials)) > 1:
-                for record,_ in copies:
-                    record.materials = result.materials
-            records.extend(record for record, _ in copies)
-            selected_images.extend(chosen for _, chosen in copies)
+                for copy in copies:
+                    copy.record.materials = result.materials
+            records.extend(copy.record for copy in copies)
+            selected_images.extend(copy.selected for copy in copies)
         data = selected.data
         replaced = {f for record in records for f in record.faces}
-        maps = dict(() if constraints is None else constraints.maps)
+        maps: Maps = () if constraints is None else constraints.maps
         rims = tuple(v for record in records for v in record.ring)
-        def assemble() -> tuple[splice.Phase,tuple[int,...],dict[int,Vector],tuple[splice.Edit,...],candidate_audit.Candidate | None]:
+        def assemble() -> Assembled:
             edits = tuple(splice.Edit(record.ring,record.faces,record.edges,record.vertices,
-                record.relaxed if record.relaxed is not None else record.layout,selected_image)
+                record.layout,selected_image)
                 for record,selected_image in zip(records,selected_images,strict=True)
                 if record.layout is not None)
             composed = splice.compose(data,edits,result.coordinates)
-            completed_faces = (tuple(composed.face_rows.item(f) for f in result.faces)
+            if band_maps:
+                composed = replace(composed,band_maps=band_maps)
+            completed_faces = (tuple(map(composed.face_rows.image,result.faces))
                                if layout is None else
                                tuple(f for rows in composed.created_faces for f in rows))
             data.index()
             nearby = set(integer_list(data.affected(np.asarray(rims,dtype=np.int32))))
             defects = border.folded(data,sorted(nearby-replaced),data.source.positions)
-            retained = frozenset(composed.face_rows.item(f) for f in defects
-                                 if composed.face_rows.item(f)>=0)
+            retained = frozenset(row for f in defects
+                                 if (row:=composed.face_rows.get(f)) is not REMOVED)
             captured = border.capture(composed.data,completed_faces,surrounding_layers,
-                relax_boundary,final_deadline,tuple(maps),
-                border.Correspondence(tuple(maps.items()),composed.originals,
-                    None if constraints is None else constraints.source_owner()) if maps else None,
+                relax_boundary,final_deadline,tuple(entry.axis for entry in maps),
+                border.Correspondence(maps,composed.originals,
+                    None if constraints is None else constraints.source_owner()),
                 unchanged_invalid=retained)
             if layout is not None and border.folded(composed.data,list(completed_faces),
                                                     composed.data.source.positions):
                 raise geometry.CircleRetry('The mirrored copy of the fill folds.')
-            positions,sweep = boundary_positions(captured,composed,data if original_surface and relax_boundary else None,
-                                           tuple(records),tangent,final_deadline)
-            return composed,completed_faces,positions,edits,sweep
-        composed,completed_faces,positions,edits,sweep = assemble()
+            chosen = boundary_positions(captured,composed,data if relax_boundary else None,
+                                        tuple(records),tangent,final_deadline)
+            return Assembled(composed,completed_faces,chosen,edits)
+        assembled = assemble()
+        composed,completed_faces,edits = assembled.phase,assembled.faces,assembled.edits
+        positions,sweep = assembled.sweep.positions,assembled.sweep.evidence
         geometry.check_deadline(final_deadline, 'finishing the patches')
         if layout is None:
-            return in_place_plan(bm,selected,result.faces,preparation,status,initial,
+            return Planned(in_place_plan(bm,selected,result.faces,preparation,status,final_deadline,initial,
                 {i: Vector(point) for i, point in result.coordinates.items()},
-                {composed.originals.item(row): point for row, point in positions.items()}), 1
+                {composed.originals.image(row): point for row, point in positions.items()}), 1)
         def positioned(phase: splice.Phase, positions: dict[int,Vector]) -> splice.Phase:
             return replace(phase,data=phase.data.updated(
                 {row:(p.x,p.y,p.z) for row,p in positions.items()})) if positions else phase
+        def refuse_crossed_copies() -> None:
+            if source_repair.copies_cross(data,[record.faces for record in records],final_phase.data,
+                                          composed.created_faces,final_deadline):
+                raise geometry.CircleRetry('The fill would cross its mirrored copy. Try a gentler '
+                                           + 'shape or a different selection.')
         final_phase = positioned(composed,positions)
+        refuse_crossed_copies()
         created = set(completed_faces)
         crossed = source_repair.exterior_contacts(final_phase.data,created,final_deadline)
         if crossed:
-            before = source_repair.exterior_contacts(data,replaced,final_deadline)
-            map_row = composed.face_rows.item
-            pairs = source_repair.worsened_pairs(before,crossed,map_row)
-            turned = {inside for inside,_ in pairs}
+            before = source_repair.source_contacts(data,replaced,final_deadline)
+            pairs = source_repair.worsened_pairs(before,crossed,composed.face_rows.image)
+            turned = {pair.inside for pair in pairs}
             if turned:
-                def crossing_refusal(pairs: set[tuple[int,int]]) -> geometry.CircleRetry:
-                    vertices = {v for _,outside in pairs
-                                if (source_face:=map_row(outside))>=0
-                                for v in integer_list(data.corners(source_face))}
+                def crossing_refusal(pairs: set[source_repair.FacePair]) -> geometry.CircleRetry:
+                    outside = composed.face_rows.naming({pair.outside for pair in pairs})
+                    vertices = {v for face in outside for v in integer_list(data.corners(face))}
                     if not vertices:
                         return geometry.CircleRetry('The replacement would cross an unselected face.')
                     return geometry.PatchProblem(
                         'The replacement would cross an unselected face. Show Problem Vertices '
                         + 'selects the retained face corners.',vertices)
-                masks = tuple(1<<axis for axis in maps)
-                if (not source_repair.mirrored_faces(composed.data,created,turned,masks,final_deadline)
+                masks = tuple(1<<entry.axis for entry in maps)
+                try:
+                    partners = (composed_partners(composed,sorted(created),final_deadline)
+                                if composed.band_maps else None)
+                except geometry.CircleRetry:
+                    raise crossing_refusal(pairs) from None
+                if (not source_repair.mirrored_faces(composed.data,created,turned,masks,final_deadline,partners)
                         or any(len(composed.data.corners(f))!=4 for f in turned)):
                     raise crossing_refusal(pairs)
                 for record,rows in zip(records,composed.created_faces,strict=True):
                     chosen = {i for i,f in enumerate(rows) if f in turned}
                     if chosen:
                         record.layout = rotate_quads(record.layout,chosen)
-                        record.relaxed = rotate_quads(record.relaxed,chosen)
-                composed,completed_faces,positions,edits,sweep = assemble()
+                assembled = assemble()
+                composed,completed_faces,edits = assembled.phase,assembled.faces,assembled.edits
+                positions,sweep = assembled.sweep.positions,assembled.sweep.evidence
                 final_phase = positioned(composed,positions)
+                refuse_crossed_copies()
                 crossed = source_repair.exterior_contacts(final_phase.data,created,final_deadline)
-                if pairs := source_repair.worsened_pairs(before,crossed,map_row):
+                if pairs := source_repair.worsened_pairs(before,crossed,composed.face_rows.image):
                     raise crossing_refusal(pairs)
                 if not source_repair.check_changed_faces(final_phase.data,created,turned,final_deadline):
                     raise geometry.CircleRetry('The replacement intersects after fitting its border.')
         if status.density_factor is not None:
             fine_end = status.measures_fine_end()
-            scope = status.inset_reference_scope
-            if (scope is not None and scope[0] is data.source and scope[1] == frozenset(replaced)
-                    and scope[2] == fine_end and status.inset_reference is not None):
-                before = status.inset_reference
-            else:
-                before = batch_area.density_sizes(data, tuple(replaced), {}, fine_end)
+            before = batch_area.density_sizes(data, tuple(replaced), {}, fine_end)
             after = batch_area.density_sizes(composed.data, completed_faces, positions, fine_end)
-            status.inset_reference_scope = None
-            if (not status.inset_density and status.density_factor>1
-                    and density_policy.reversed_spacing(status.density_factor,before,after)):
-                raise geometry.CircleRetry(
-                    f'This fill would coarsen the surface. Median face area would be '
-                    + f'{after[0]/before[0]:.0%} of original and the 95th percentile '
-                    + f'{after[1]/before[1]:.0%} (area-weighted).')
-            status.density_sizes += ((before,after),)
+            sizes = SizeChange(before, after)
+            status.density_sizes += (sizes,)
             made = sum(map(len, composed.created_faces))
-            original, offset = status.density_recovery or (len(replaced), 0)
-            if made+offset <= 0:
+            prior = status.density_recovery or DensityRecovery(len(replaced), 0)
+            if made+prior.offset <= 0:
                 raise geometry.CircleRetry('This repair would leave no positive face count relative '
                                            + 'to the original selection.')
-            status.density_counts = ((original, made+offset),)
-        state = (attributes.source if isinstance(attributes, FacePhase) else
-                     attributes.state if attributes is not None else captured_source)
+            status.density_counts = (FaceCounts(prior.original, made+prior.offset),)
+        state = attributes.source if attributes is not None else captured_source
         status.triangles = sum(edit.layout.triangle_count for edit in edits)
         if status.density_factor is not None:
-            offset = 0 if status.density_recovery is None else status.density_recovery[1]
+            offset = 0 if status.density_recovery is None else status.density_recovery.offset
             status.density_minimum += max(0, offset+sum(len(edit.ring)//2-1 for edit in edits))
         finished = DiskGeometry(bm, selected.data, final_phase, composed.data, tuple(records),
             tuple(selected_images), None if state is None else state.clone(), tangent,evidence=sweep)

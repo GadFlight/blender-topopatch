@@ -1,88 +1,115 @@
 # SPDX-License-Identifier: CC0-1.0
 """Mirror selection orbits and preferred sides using owned topology and integer maps."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import numpy as np
-from .batch_data import Flags, FloatVector, Integers, MeshData, cycle_keys, integer_list
+from .analysis_engine import NativeSelection
+from .batch_arrays import AxisRows, MirrorRows
+from .batch_data import (Domain, Flags, FloatVector, Integers, MeshData, SelectMode, cycle_keys,
+                         integer_list)
 from .symmetry import SymmetryError
 from .batch_boundary import native_refusal
 from .geometry_core import native_call
-type Selection = tuple[set[int], set[int], set[int]]
+
+
+@dataclass
+class Selection:
+    """The rows selected in each domain."""
+    vertices: set[int] = field(default_factory=set[int])
+    edges: set[int] = field(default_factory=set[int])
+    faces: set[int] = field(default_factory=set[int])
+
+    def of(self, domain: Domain) -> set[int]:
+        return {Domain.VERT:self.vertices,Domain.EDGE:self.edges,Domain.FACE:self.faces}[domain]
+
+    def any(self) -> bool:
+        return bool(self.vertices or self.edges or self.faces)
+
+    @staticmethod
+    def native(rows: NativeSelection) -> 'Selection':
+        return Selection(set(rows.vertices),set(rows.edges),set(rows.faces))
 
 
 @dataclass
 class Plan:
+    """Every image of the selected elements, the image of each on the positive and on the
+    negative side of the mirror planes, and whether the selection already held every image."""
     complete: Selection
     positive: Selection
     negative: Selection
     symmetric: bool
 
 
-def plan(data: MeshData, maps: dict[int, Integers], mode: tuple[bool, ...]) -> Plan:
+def plan(data: MeshData, maps: dict[int, MirrorRows], mode: SelectMode) -> Plan:
     """Reflect selected elements, including centered elements, without geometric side guesses."""
     native = data.native_regions()
     if native is not None:
         with native_call('planning selection mirrors', refusal=native_refusal):
-            native_complete, native_positive, native_negative, symmetric = native.mirror_selection(
-                tuple(maps.items()), mode)
-        def selected_domains(rows: tuple[list[int], list[int], list[int]]) -> Selection:
-            return set(rows[0]), set(rows[1]), set(rows[2])
-        return Plan(selected_domains(native_complete), selected_domains(native_positive),
-                    selected_domains(native_negative), symmetric)
+            planned = native.mirror_selection(
+                tuple(AxisRows(axis, mapping.rows) for axis, mapping in maps.items()), mode)
+        return Plan(Selection.native(planned.complete), Selection.native(planned.positive),
+                    Selection.native(planned.negative), planned.symmetric)
     source = data.source
-    selected = tuple(set(integer_list(np.flatnonzero(source.flags['.select_' + name]
-        & ~source.flags['.hide_' + name]).astype(np.int32))) if enabled else set()
-        for name, enabled in zip(('vert', 'edge', 'poly'), mode, strict=True))
-    rows: list[dict[int, tuple[int, ...]]] = [
-        {},
-        {e: (source.edges.item(e, 0), source.edges.item(e, 1)) for e in selected[1]},
-        {f: tuple(integer_list(data.corners(f))) for f in selected[2]}]
-    needed_rows = selected[0] | {v for domain in rows for row in domain.values() for v in row}
+    def visible(domain: Domain) -> set[int]:
+        if not mode.enabled(domain):
+            return set()
+        return set(integer_list(np.flatnonzero(source.flags['.select_'+domain.suffix]
+            & ~source.flags['.hide_'+domain.suffix]).astype(np.int32)))
+    selected = Selection(visible(Domain.VERT),visible(Domain.EDGE),visible(Domain.FACE))
+    rows: dict[Domain, dict[int, tuple[int, ...]]] = {
+        Domain.EDGE: {e: (source.edges.item(e, 0), source.edges.item(e, 1))
+                      for e in selected.edges},
+        Domain.FACE: {f: tuple(integer_list(data.corners(f))) for f in selected.faces}}
+    needed_rows = selected.vertices | {v for domain in rows.values()
+                                       for row in domain.values() for v in row}
     needed = np.array(sorted(needed_rows), dtype=np.int32)
     images = [needed]
     missing = ('A selected vertex has no reciprocal visible mirror match. '
                + 'Reveal any hidden counterpart with Alt+H.')
+    def reflected(mapping: MirrorRows, image: Integers) -> Integers:
+        """The partners of `image`, which must be its reciprocal reflection."""
+        found = mapping.complete_images(image)
+        if found is None:
+            raise SymmetryError(missing)
+        back = mapping.complete_images(found)
+        if back is None or not np.array_equal(back, image):
+            raise SymmetryError(missing)
+        return found
     for mapping in maps.values():
         additions: list[Integers] = []
         for image in images:
-            reflected = mapping[image]
-            if (np.any(reflected < 0) or np.any(source.flags['.hide_vert'][reflected])
-                    or not np.array_equal(mapping[reflected], image)):
+            found = reflected(mapping, image)
+            if np.any(source.flags['.hide_vert'][found]):
                 raise SymmetryError(missing)
-            additions.append(reflected)
+            additions.append(found)
         images.extend(additions)
     # Axis order must not change an orbit. Refuse inconsistent topology maps atomically.
     for image in images:
         for mapping in maps.values():
-            reflected = mapping[image]
-            if np.any(reflected < 0) or not np.array_equal(mapping[reflected], image):
-                raise SymmetryError(missing)
+            _ = reflected(mapping, image)
         for a in maps.values():
             for b in maps.values():
-                if not np.array_equal(a[b[image]], b[a[image]]):
+                if not np.array_equal(a.images(b.images(image)), b.images(a.images(image))):
                     raise SymmetryError('The enabled symmetry axes disagree on selection matches.')
-    visible = np.zeros(len(source.positions), dtype=np.bool_)
-    visible[np.concatenate(images)] = True
-    edge_visible: Flags = (np.all(visible[source.edges], axis=1) if mode[1]
+    visible_vertices = np.zeros(len(source.positions), dtype=np.bool_)
+    visible_vertices[np.concatenate(images)] = True
+    edge_visible: Flags = (np.all(visible_vertices[source.edges], axis=1) if mode.edges
                            else np.empty(0, dtype=np.bool_))
     edge_ids = np.flatnonzero(edge_visible)
-    face_visible: Flags = (np.logical_and.reduceat(visible[source.corner_vertices],
-        source.face_offsets[:-1]) if mode[2] and len(source.corner_vertices)
+    face_visible: Flags = (np.logical_and.reduceat(visible_vertices[source.corner_vertices],
+        source.face_offsets[:-1]) if mode.faces and len(source.corner_vertices)
         else np.empty(0, dtype=np.bool_))
     face_ids = np.flatnonzero(face_visible)
-    candidates = [
-        {},
-        {e: (source.edges.item(e, 0), source.edges.item(e, 1))
-         for e in integer_list(edge_ids.astype(np.int32))}
-        if mode[1] else {},
-        {f: tuple(integer_list(data.corners(f))) for f in integer_list(face_ids.astype(np.int32))}
-        if mode[2] else {}]
+    candidates: dict[Domain, dict[int, tuple[int, ...]]] = {
+        Domain.EDGE: {e: (source.edges.item(e, 0), source.edges.item(e, 1))
+                      for e in integer_list(edge_ids.astype(np.int32))} if mode.edges else {},
+        Domain.FACE: {f: tuple(integer_list(data.corners(f)))
+                      for f in integer_list(face_ids.astype(np.int32))} if mode.faces else {}}
     transforms = [dict(zip(integer_list(needed), integer_list(image), strict=True))
-                  for image in images] if mode[1] or mode[2] else []
-    complete: Selection = (set(), set(), set())
-    positive: Selection = (set(), set(), set())
-    negative: Selection = (set(), set(), set())
-    if selected[0]:
-        selected_rows = np.searchsorted(needed, np.array(sorted(selected[0]), dtype=np.int32))
+                  for image in images] if mode.edges or mode.faces else []
+    complete, positive, negative = Selection(), Selection(), Selection()
+    if selected.vertices:
+        selected_rows = np.searchsorted(needed, np.array(sorted(selected.vertices),
+                                                         dtype=np.int32))
         vertex_images = np.stack(images)[:, selected_rows]
         all_ids: Integers = np.unique(vertex_images)
         order = all_ids.copy()
@@ -93,10 +120,12 @@ def plan(data: MeshData, maps: dict[int, Integers], mode: tuple[bool, ...]) -> P
         ranks[order] = np.arange(len(all_ids), dtype=np.int32)
         image_ranks = ranks[vertex_images]
         columns = np.arange(len(selected_rows))
-        complete[0].update(integer_list(all_ids))
-        positive[0].update(integer_list(vertex_images[np.argmax(image_ranks, axis=0), columns]))
-        negative[0].update(integer_list(vertex_images[np.argmin(image_ranks, axis=0), columns]))
-    for kind, (domain, name) in enumerate(zip(candidates, ('vert', 'edge', 'poly'), strict=True)):
+        complete.vertices.update(integer_list(all_ids))
+        positive.vertices.update(integer_list(vertex_images[np.argmax(image_ranks, axis=0),
+                                                            columns]))
+        negative.vertices.update(integer_list(vertex_images[np.argmin(image_ranks, axis=0),
+                                                            columns]))
+    for kind, domain in candidates.items():
         lookup: dict[tuple[int, ...], int] = {}
         ambiguous: set[tuple[int, ...]] = set()
         for index, key in zip(domain, cycle_keys(list(domain.values())), strict=True):
@@ -104,13 +133,14 @@ def plan(data: MeshData, maps: dict[int, Integers], mode: tuple[bool, ...]) -> P
                 ambiguous.add(key)
             lookup[key] = index
         for index, vertices in rows[kind].items():
-            if index in complete[kind]:
+            if index in complete.of(kind):
                 continue
             orbit: set[int] = set()
             for key in cycle_keys([tuple(transform[v] for v in vertices)
                                    for transform in transforms]):
                 other = lookup.get(key)
-                if other is None or key in ambiguous or source.flags['.hide_' + name][other]:
+                if (other is None or key in ambiguous
+                        or source.flags['.hide_' + kind.suffix][other]):
                     raise SymmetryError('A selected element has no unique visible mirrored '
                                         + 'counterpart. Reveal any hidden counterpart with Alt+H.')
                 orbit.add(other)
@@ -118,7 +148,7 @@ def plan(data: MeshData, maps: dict[int, Integers], mode: tuple[bool, ...]) -> P
                 vertices = domain[item]
                 return (*(sum(source.positions.item(v, axis) for v in vertices)/len(vertices)
                           for axis in maps), float(item))
-            complete[kind].update(orbit)
-            positive[kind].add(max(orbit, key=side))
-            negative[kind].add(min(orbit, key=side))
-    return Plan(complete, positive, negative, all(a == b for a, b in zip(complete, selected)))
+            complete.of(kind).update(orbit)
+            positive.of(kind).add(max(orbit, key=side))
+            negative.of(kind).add(min(orbit, key=side))
+    return Plan(complete, positive, negative, complete == selected)

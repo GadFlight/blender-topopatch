@@ -1,24 +1,30 @@
 # SPDX-License-Identifier: CC0-1.0
-"""Private replacement plans for grid, concentric and concentric/grid interiors."""
+"""Private publication plans: a replacement's mesh or a coordinate result."""
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Literal, final
 import bpy
 from . import batch_data
 from .batch_arrays import integer_list
 from bmesh.types import BMFace, BMesh, BMVert
 from mathutils import Vector
-from .attributes import FacePhase
-from . import recovery_mesh
-from .geometry import CircleRetry, check_deadline
-from .mesh_utils import add_history
-from .exact_patch import ExactPatch, Resolution, selected_patch
-from .batch_constraints import Constraints
-from . import batch_circle_replace as circle_replace
-from . import mesh_snapshot as snapshots
+from .mesh_utils import HistoryRecord, add_history
 from .publication import Publication
-from .analysis_engine import NativeFinish, using_native
-from .surface import GoalShape, ProjectionStatus
+from .analysis_engine import NativeFinish
 
 type Interior = Literal['GRID', 'CONCENTRIC', 'CONCENTRIC_GRID']  # The constructed layouts.
+
+
+@dataclass(frozen=True)
+class SelectionFlags:
+    """Vertex, edge and face selection flags a coordinate result restores."""
+    vertices: batch_data.Flags
+    edges: batch_data.Flags
+    faces: batch_data.Flags
+
+    @classmethod
+    def of(cls, flags: Mapping[str, batch_data.Flags]) -> 'SelectionFlags':
+        return cls(flags['.select_vert'], flags['.select_edge'], flags['.select_poly'])
 
 
 def publish(source: BMesh, live: BMesh) -> None:
@@ -28,7 +34,7 @@ def publish(source: BMesh, live: BMesh) -> None:
     stay in place.
     """
     temporary = bpy.data.meshes.new('Topopatch commit')
-    history = [(type(element), element.index) for element in source.select_history]
+    history = [HistoryRecord.of(element) for element in source.select_history]
     try:
         source.to_mesh(temporary)
         live.clear()
@@ -56,9 +62,8 @@ class Replacement:
     new_vertices: list[BMVert]
     _new_faces: list[BMFace]
     _face_indices: tuple[int, ...] | None
-    seed_index: int | None
     coordinates: batch_data.CoordinatePlan | None
-    selection: tuple[batch_data.Flags, batch_data.Flags, batch_data.Flags] | None
+    selection: 'SelectionFlags | None'
     publication: Publication | None
     # The Rust helper's finishing stage of the published fill (`region_finish.rs`).
     finish: NativeFinish | None
@@ -70,7 +75,6 @@ class Replacement:
         self.new_vertices = []
         self._new_faces = []
         self._face_indices = None
-        self.seed_index = None
         self.coordinates = None
         self.selection = None
         self.publication = None
@@ -86,8 +90,7 @@ class Replacement:
     @classmethod
     def coordinate_plan(cls, source: BMesh, positions: dict[int, Vector], *,
                         faces: tuple[int, ...] | None = None,
-                        selection: tuple[batch_data.Flags, batch_data.Flags,
-                                         batch_data.Flags] | None = None) -> 'Replacement':
+                        selection: 'SelectionFlags | None' = None) -> 'Replacement':
         result = cls(source)
         result._face_indices = faces
         result.selection = selection
@@ -103,7 +106,7 @@ class Replacement:
             else:
                 result = self._source.copy()
             try:
-                _ = self.apply(result)
+                self.apply(result)
             except BaseException:
                 result.free()
                 raise
@@ -129,12 +132,11 @@ class Replacement:
             self.publication.free()
             self.publication = None
 
-    def apply(self, live: BMesh) -> int | None:
+    def apply(self, live: BMesh) -> None:
         if self.publication is not None:
             result = self.publication.apply(live)
             self.new_vertices = result.vertices
             self._new_faces = result.faces
-            self.seed_index = result.seed
             self.applied = True
         else:
             assert self.coordinates is not None
@@ -142,72 +144,12 @@ class Replacement:
             for index, row in zip(integer_list(self.coordinates.indices),
                                   self.coordinates.positions.tolist(), strict=True):
                 live.verts[index].co = Vector(row)
-            if self.selection is not None:
-                for elements, flags in zip((live.verts, live.edges, live.faces),
-                                            self.selection, strict=True):
-                    for row, element in enumerate(elements):
-                        element.select = flags.item(row)
+            if (selection := self.selection) is not None:
+                for row, vertex in enumerate(live.verts):
+                    vertex.select = selection.vertices.item(row)
+                for row, edge in enumerate(live.edges):
+                    edge.select = selection.edges.item(row)
+                for row, face in enumerate(live.faces):
+                    face.select = selection.faces.item(row)
             live.select_history.validate()
             live.normal_update()
-        return self.seed_index
-
-
-def replacement(bm: BMesh, mode: Interior, surrounding_layers: int = 0,
-                goal_shape: GoalShape = 'FLAT',
-                *, projection_status: ProjectionStatus,
-                patch: ExactPatch | None = None,
-                relax_interior: bool = False,
-                deadline: float | None = None,
-                donor_source: recovery_mesh.MeshState | None = None,
-                data: batch_data.MeshData | None = None,
-                constraints: Constraints | None = None, allow_tris: bool = False,
-                resolution: Resolution | None = None,
-                finish: dict[str, object] | None = None) -> Replacement:
-    """Complete circular construction and both surrounding passes before native publication.
-
-    With the Rust helper a missing `patch` is resolved in the replacement's own call;
-    `resolution` receives it. `finish` asks that call to finish the published circle
-    (`Replacement.finish`).
-    """
-    check_deadline(deadline, 'preparing the circle replacement')
-    data = data or (constraints.data if constraints is not None else
-                    batch_data.MeshData(snapshots.capture_prepared(bm, 0)))
-    if constraints is not None and constraints.data is not data:
-        raise ValueError('TopoCircle symmetry does not belong to this input phase')
-    if patch is None and not using_native():
-        patch = selected_patch(data, () if constraints is None else constraints.maps,
-                               deadline=deadline, replacement=True)
-        if resolution is not None:
-            resolution.patch = patch
-    captured = recovery_mesh.MeshState.capture(bm) if donor_source is None else donor_source
-    attributes = FacePhase.unchanged(captured, data.source)
-    planned: circle_replace.Plan | None = None
-    try:
-        if captured.shapes:
-            raise CircleRetry('This mesh has shape keys, which depend on the existing vertices. '
-                + 'Replacing those vertices would lose their alternate shapes. '
-                + 'Circularize keeps the vertices and preserves the shape keys.')
-        planned = circle_replace.plan(data, patch, mode, attributes, surrounding_layers,
-            goal_shape, projection_status, constraints,
-            relax_interior, deadline, allow_tris=allow_tris, resolution=resolution, finish=finish)
-        check_deadline(deadline, 'publishing the completed circle')
-        publication = Publication.create(captured, data, tuple(planned.records), tuple(planned.selected),
-            initial=planned.positions, phase=planned.phase, keep_history=True, canonical_only=True)
-        vertex, neighbor, face = planned.seed
-        record = planned.records[0]
-        def mapped(row: int) -> int:
-            return (publication.phase.vertex_rows.item(record.ring[row]) if row < len(record.ring)
-                    else publication.phase.created_vertices[0][row-len(record.ring)])
-        publication.seed = (mapped(vertex), mapped(neighbor),
-                            publication.phase.created_faces[0][face])
-        finished = planned.finish
-        planned = None  # Publication owns the prepared records.
-        plan = Replacement.topology_plan(bm, publication)
-        plan.finish = finished
-        return plan
-    finally:
-        if planned is not None:
-            planned.free()
-        attributes.free()
-        if donor_source is None:
-            captured.free()

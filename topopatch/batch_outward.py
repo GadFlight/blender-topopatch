@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: CC0-1.0
 """Coordinate-only outward relaxation over owned topology and reflection indices."""
 from dataclasses import dataclass
+from math import dist
 from typing import final
 import numpy as np
 from mathutils import Vector
 from .geometry_core import remaining_seconds
 from .batch_boundary import native_refusal
+from .batch_arrays import AxisMap, map_buffers, Maps, MirrorRows, UNPAIRED, Unpaired
 from .batch_data import CoordinatePlan, Flags, Floats, FloatVector, Integers, MeshData, integer_list
-from .geometry import CircleRetry, check_deadline, polygon_failure, native_call
-from .symmetry import MissingSourceMirror, SymmetryError
+from .geometry import CircleRetry, PatchProblem, check_deadline, polygon_failure, native_call
+from .symmetry import Member, MissingSourceMirror, Orbit, SymmetryError
 from . import batch_face_checks as face_checks
 from . import batch_screening
-from . import analysis_engine
+from . import analysis_engine, crossings
 from . import batch_relaxation as relaxation
 
 
@@ -21,39 +23,60 @@ class Patch:
     interior: Integers
 
 
+@dataclass(frozen=True)
+class OrbitGroups:
+    """The vertex orbits among some vertices, one row each, and per member the sign that
+    reflects a position onto the orbit's first member."""
+    members: Integers
+    signs: np.ndarray[tuple[int, int, int], np.dtype[np.float32]]
+
+
+@dataclass(frozen=True)
+class Normals:
+    """Unit normals of a table's faces and of its moving vertices."""
+    faces: Floats
+    vertices: Floats
+
+
+@dataclass(frozen=True)
+class FaceGeometry:
+    """Unit normals and areas of a table's faces (native `region_conform::FaceGeometry`)."""
+    normals: Floats
+    areas: FloatVector
+
+
 @final
 class Reflections:
-    maps: tuple[tuple[int, Integers], ...]
-    cached: dict[int, tuple[tuple[int, int], ...]]
+    maps: Maps
+    cached: dict[int, Orbit]
 
-    def __init__(self, maps: tuple[tuple[int, Integers], ...]) -> None:
+    def __init__(self, maps: Maps) -> None:
         self.maps = maps
         self.cached = {}
 
-    def orbit(self, vertex: int) -> tuple[tuple[int, int], ...]:
+    def orbit(self, vertex: int) -> Orbit:
         cached = self.cached.get(vertex)
         if cached is not None:
             return cached
-        members = [(vertex, 0)]
-        for axis, mapping in self.maps:
-            for member, mask in tuple(members):
-                other = mapping.item(member)
-                if other < 0:
-                    raise MissingSourceMirror(member, axis)
-                members.append((other, mask | (1 << axis)))
-        by_mask = dict((mask, member) for member, mask in members)
-        if any(mapping.item(member) != by_mask[mask ^ (1 << axis)] for member,
-               mask in members for axis, mapping in self.maps):
+        members = [Member(vertex, 0)]
+        for entry in self.maps:
+            for member in tuple(members):
+                other = entry.map.get(member.vertex)
+                if other is UNPAIRED:
+                    raise MissingSourceMirror(member.vertex, entry.axis)
+                members.append(Member(other, member.mask | (1 << entry.axis)))
+        result = Orbit(tuple(members))
+        by_mask = result.by_mask()
+        if any(entry.map.get(member.vertex) != by_mask[member.mask ^ (1 << entry.axis)]
+               for member in members for entry in self.maps):
             raise SymmetryError('The enabled symmetry axes give conflicting vertex matches.')
-        result = tuple(members)
         self.cached[vertex] = result
         return result
 
     def expand(self, vertices: set[int]) -> set[int]:
-        return {other for vertex in vertices for other, _ in self.orbit(vertex)}
+        return {member.vertex for vertex in vertices for member in self.orbit(vertex)}
 
-    def groups(self, vertices: Integers) -> tuple[
-            Integers, np.ndarray[tuple[int, int, int], np.dtype[np.float32]]]:
+    def groups(self, vertices: Integers) -> OrbitGroups:
         visited: set[int] = set()
         indices: list[list[int]] = []
         signs: list[list[tuple[float, float, float]]] = []
@@ -61,14 +84,102 @@ class Reflections:
             if int(vertex) in visited:
                 continue
             orbit = self.orbit(int(vertex))
-            indices.append([other for other, _ in orbit])
-            signs.append([
-                (-1. if mask & 1 else 1., -1. if mask & 2 else 1., -1. if mask & 4 else 1.) for _,
-                mask in orbit])
-            visited.update(other for other, _ in orbit)
+            indices.append(list(orbit.vertices()))
+            signs.append([(-1. if member.mask & 1 else 1., -1. if member.mask & 2 else 1.,
+                           -1. if member.mask & 4 else 1.) for member in orbit])
+            visited.update(orbit.vertices())
         width = 1 << len(self.maps)
-        return (np.array(indices, dtype=np.int32).reshape(-1, width),
-                np.array(signs, dtype=np.float32).reshape(-1, width, 3))
+        return OrbitGroups(np.array(indices, dtype=np.int32).reshape(-1, width),
+                           np.array(signs, dtype=np.float32).reshape(-1, width, 3))
+
+
+type SourceMaps = Maps
+
+
+def restore_symmetry(data: MeshData, maps: SourceMaps, deadline: float | None) -> SourceMaps:
+    """Complete missing border pairs using reciprocal, unique neighborhoods in the capture."""
+    if not maps:
+        return maps
+    native = data.native_regions(deadline)
+    if native is not None:
+        with native_call('restoring mirror pairs'):
+            owner = native.restore_symmetry(data.source_map_owner(maps) or map_buffers(maps),
+                                            remaining_seconds(deadline))
+        if owner is None:
+            return maps
+        restored = tuple(AxisMap(view.axis,MirrorRows(np.frombuffer(view.rows,dtype=np.int32)))
+                         for view in owner.maps_view())
+        data.bind_source_maps(restored,owner)
+        return restored
+
+    data.index()
+    source = data.source
+    selected = source.flags['.select_vert']
+    faces = source.flags['.select_poly']
+    def neighbors(v: int) -> list[int]:
+        return integer_list(data.neighbors(v))
+    def inferred(v: int, mapping: MirrorRows) -> int | Unpaired:
+        """The one vertex whose paired neighbors mirror those of `v`."""
+        anchors: set[int] = set()
+        adjacent = neighbors(v)
+        for n in adjacent:
+            other = mapping.get(n)
+            if other is not UNPAIRED:
+                if mapping.get(other)!=n:
+                    return UNPAIRED
+                anchors.add(other)
+        if len(anchors)<2:
+            return UNPAIRED
+        found = UNPAIRED
+        for w in neighbors(min(anchors)):
+            check_deadline(deadline,'restoring mirror pairs')
+            if mapping.get(w) is UNPAIRED and len(data.vertex_edges.at(w))==len(adjacent) and anchors.issubset(neighbors(w)):
+                if found is not UNPAIRED:
+                    return UNPAIRED
+                found = w
+        return found
+
+    def border(v: int) -> bool:
+        for e in integer_list(data.vertex_edges.at(v)):
+            linked = data.edge_faces.at(e)
+            if len(linked)<2 or not np.all(faces[linked]):
+                return True
+        return False
+
+    def point(v: int) -> tuple[float,float,float]:
+        return source.positions.item(v,0),source.positions.item(v,1),source.positions.item(v,2)
+
+    repairs: list[tuple[int,int,int]] = []
+    for column,entry in enumerate(maps):
+        axis, mapping = entry.axis, entry.map
+        for v in integer_list(np.flatnonzero(selected & ~mapping.matched()
+                                             & ~data.hidden_geometry).astype(np.int32)):
+            check_deadline(deadline,'restoring mirror pairs')
+            if not border(v):
+                continue
+            w = inferred(v,mapping)
+            if w is UNPAIRED or w==v or data.hidden_geometry.item(w) or inferred(w,mapping)!=v:
+                continue
+            target = list(point(v))
+            target[axis] *= -1
+            gap = dist(target,point(w))
+            if all(2*gap<dist(point(i),point(n)) for i in (v,w) for n in neighbors(i)):
+                repairs.append((column,v,w))
+    if not repairs:
+        return maps
+    rows = [entry.map for entry in maps]
+    for column,v,w in repairs:
+        rows[column] = rows[column].with_pairs(np.array([v],dtype=np.int32),
+                                               np.array([w],dtype=np.int32))
+    result = tuple(AxisMap(entry.axis,mapping) for entry,mapping in zip(maps,rows,strict=True))
+    correspondence = Reflections(result)
+    try:
+        for _,v,_ in repairs:
+            check_deadline(deadline,'restoring mirror pairs')
+            _ = correspondence.orbit(v)
+    except SymmetryError:
+        return maps
+    return result
 
 
 class PolygonTable:
@@ -112,12 +223,12 @@ class PolygonTable:
         self.next = np.searchsorted(scope, self.next).astype(np.int32)
         self.previous = np.searchsorted(scope, self.previous).astype(np.int32)
 
-    def normals(self, positions: Floats) -> tuple[Floats, Floats]:
+    def normals(self, positions: Floats) -> Normals:
         points: Floats = positions[self.corners]
         before: Floats = positions[self.previous] - points
         after: Floats = positions[self.next] - points
         cross: Floats = np.cross(after, before)
-        face_normals, _ = self.face_geometry(positions)
+        face_normals = self.face_geometry(positions).normals
         cross_length: FloatVector = np.asarray(np.linalg.norm(cross, axis=1), dtype=np.float32)
         dots: FloatVector = np.asarray(np.sum(before * after, axis=1), dtype=np.float32)
         angles: FloatVector = np.arctan2(cross_length, dots)
@@ -127,7 +238,7 @@ class PolygonTable:
         normals /= np.maximum(sizes[:, None], np.finfo(np.float32).tiny)
         moving: Floats = np.zeros((len(self.moving), 3), dtype=np.float32)
         moving[self.present] = normals[self.moving[self.present]]
-        return face_normals, moving
+        return Normals(face_normals, moving)
 
     def blocked(self, positions: Floats, reference: Floats, deadline: float | None, *,
                 final: bool = False) -> set[int]:
@@ -138,7 +249,8 @@ class PolygonTable:
         if final:
             return {int(v) for face in self.final_failures(positions, deadline)
                     if affected.item(face) for v in integer_list(self.polygons[face])}
-        normals, areas = self.face_geometry(reference)
+        geometry = self.face_geometry(reference)
+        normals, areas = geometry.normals, geometry.areas
         bad: set[int] = set()
         accepted = np.zeros(len(self.polygons), dtype=np.bool_)
         for size in (3, 4):
@@ -162,7 +274,7 @@ class PolygonTable:
         offsets = np.append(self.starts, np.int32(len(self.corners)))
         return face_checks.failures(positions[self.corners], offsets, deadline)
 
-    def face_geometry(self, positions: Floats) -> tuple[Floats, FloatVector]:
+    def face_geometry(self, positions: Floats) -> FaceGeometry:
         """BM_face_calc_area is half Newell's length; local origins reduce cancellation."""
         points: Floats = positions[self.corners]
         origins = points[self.starts][self.owners]
@@ -171,7 +283,7 @@ class PolygonTable:
         lengths: FloatVector = np.asarray(np.linalg.norm(cross, axis=1), dtype=np.float32)
         normals: Floats = (
             cross / np.maximum(lengths[:, None], np.finfo(np.float32).tiny)).astype(np.float32)
-        return normals, lengths * np.float32(.5)
+        return FaceGeometry(normals, lengths * np.float32(.5))
 
 
 @final
@@ -184,7 +296,7 @@ class Faces(PolygonTable):
 
 
 def plan(mesh: MeshData, patch: Patch | None, layers: int, move_boundary: bool,
-         maps: tuple[tuple[int, Integers], ...], manifold: Flags | None,
+         maps: Maps, manifold: Flags | None,
          deadline: float | None) -> CoordinatePlan:
     """Plan from owned arrays; only final n-gon verification calls a temporary Mesh adapter."""
     check_deadline(deadline, 'preparing outward relaxation')
@@ -192,27 +304,30 @@ def plan(mesh: MeshData, patch: Patch | None, layers: int, move_boundary: bool,
         with native_call('relaxing the surroundings', refusal=native_refusal):
             regions = mesh.native_regions(deadline)
             assert regions is not None
-            indices, positions = regions.relax_outward(
-                layers, move_boundary, mesh.source_map_owner(maps) or maps,
+            moved = regions.relax_outward(
+                layers, move_boundary, mesh.source_map_owner(maps) or map_buffers(maps),
                 remaining_seconds(deadline))
-        return CoordinatePlan(np.frombuffer(indices, dtype=np.int32),
-                              np.frombuffer(positions, dtype=np.float32).reshape(-1, 3))
+        return CoordinatePlan(np.frombuffer(moved.rows, dtype=np.int32),
+                              np.frombuffer(moved.positions, dtype=np.float32).reshape(-1, 3))
     # The Rust helper plans the whole selection above; a region is Python Code Only input.
     assert not analysis_engine.using_native(), 'A relaxation region needs Python Code Only'
     rim, interior = set(map(int, patch.rim)), set(map(int, patch.interior))
-    if move_boundary and (manifold is None or not np.all(manifold[patch.rim])):
-        raise CircleRetry('The boundary touches nonmanifold geometry. '
-                          + 'Keep Relax Boundary off, or repair those connections first.')
+    if move_boundary:
+        broken = patch.rim if manifold is None else patch.rim[~manifold[patch.rim]]
+        if len(broken):
+            raise PatchProblem.from_indices('The boundary touches nonmanifold geometry. '
+                + 'Keep Relax Boundary off, or repair those connections first.', set(integer_list(broken)))
     mesh.index()
     symmetry = Reflections(maps)
     source = mesh.source
-    _, movable = relaxation.grow(mesh, rim, interior, layers, move_boundary, deadline)
+    movable = relaxation.grow(mesh, rim, interior, layers, move_boundary, deadline).movable
     relaxation.protect(movable, rim, interior, move_boundary, mesh.hidden_geometry, symmetry.orbit)
     vertices = np.array(sorted(movable), dtype=np.int32)
     if len(vertices) == 0:
         return CoordinatePlan(vertices, source.positions[vertices])
     faces = Faces(mesh, vertices)
-    groups, signs = symmetry.groups(vertices)
+    orbit_groups = symmetry.groups(vertices)
+    groups, signs = orbit_groups.members, orbit_groups.signs
     neighbors = [integer_list(mesh.neighbors(v)) for v in integer_list(vertices)]
     linked = np.array([v for row in neighbors for v in row], dtype=np.int32)
     ring_edges = np.concatenate([mesh.vertex_edges.at(v) for v in rim])
@@ -238,7 +353,12 @@ def plan(mesh: MeshData, patch: Patch | None, layers: int, move_boundary: bool,
         blocked = symmetry.expand({scope.item(v) for v in bad}) & movable
         return set(integer_list(np.searchsorted(scope, sorted(blocked)).astype(np.int32)))
     def final_blocks(proposal: Floats, _baseline: Floats) -> set[int]:
-        return faces.blocked(proposal, initial, deadline, final=True)
+        bad = faces.blocked(proposal, initial, deadline, final=True)
+        moved = {scope.item(v): Vector((proposal.item(v, 0), proposal.item(v, 1), proposal.item(v, 2)))
+                 for v in integer_list(vertices)}
+        crossed = crossings.vertices(mesh, crossings.started(mesh, moved, set(), deadline))
+        rows = np.searchsorted(scope, np.array(sorted(crossed & movable), dtype=np.int32))
+        return bad | set(integer_list(rows.astype(np.int32)))
     positions = relaxation.Sweep(initial,vertices,neighbors,faces,tolerance,True,
                                  deadline,project,expand,final_blocks).run()
     if (np.any(np.not_equal(positions[vertices], initial[vertices]))

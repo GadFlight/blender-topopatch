@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: CC0-1.0
 //! PolygonArea contracts independently of Python buffer transport.
-use super::PolygonArea;
+use _analysis::area::PolygonArea;
 
 #[test]
 fn area_retains_topology_and_remeasures_positions() {

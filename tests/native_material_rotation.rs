@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: CC0-1.0
-use super::*;
-
+use _analysis::region_context::untangle::*;
+use _analysis::{Point, budget::Budget};
+use std::collections::BTreeSet;
 /// Two rows of quads across x = -2..2, mirrored in x. The vertices on x = ±1 are pulled
 /// apart so that every other division of a pair of quads is convex.
 fn mirrored_strip() -> (Vec<Point>, Vec<Vec<usize>>, Vec<usize>) {
@@ -24,8 +25,9 @@ fn mirrored_strip() -> (Vec<Point>, Vec<Vec<usize>>, Vec<usize>) {
 
 fn has_edge(faces: &[Vec<usize>], a: usize, b: usize) -> bool {
     faces.iter().any(|f| {
-        (0..f.len())
-            .any(|i| crate::vector::edge(f[i], f[(i + 1) % f.len()]) == crate::vector::edge(a, b))
+        (0..f.len()).any(|i| {
+            _analysis::vector::edge(f[i], f[(i + 1) % f.len()]) == _analysis::vector::edge(a, b)
+        })
     })
 }
 
@@ -57,7 +59,7 @@ fn rotation_turns_the_shared_edge_and_its_reflection_together() {
     assert!(
         faces
             .iter()
-            .all(|f| crate::face_checks::valid_indexed(&points, f))
+            .all(|f| _analysis::face_checks::valid_indexed(&points, f))
     );
 }
 

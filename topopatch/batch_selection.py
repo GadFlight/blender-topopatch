@@ -7,7 +7,7 @@ from numpy.typing import NDArray
 from mathutils import Vector
 from .batch_data import Flags, Integers, MeshData, frozen, integer_list
 from .geometry import CircleRetry, PatchProblem, SeparatePatches, check_deadline
-from .batch_boundary import require_visible
+from .batch_boundary import require_visible, smaller_patches
 
 
 @dataclass
@@ -219,10 +219,11 @@ def boundary(data: MeshData, selection: Selection, deadline: float | None) -> li
     face_graph = {f: {other for edge in integer_list(data.face_edges(f))
                      for other in integer_list(data.edge_faces.at(edge)) if other in face_set}
                   for f in face_set}
-    if len(components(face_graph, deadline)) != 1:
+    patches = components(face_graph, deadline)
+    if len(patches) != 1:
         raise SeparatePatches('The selected faces form separate patches. This command needs one '
                           + 'connected area or matching copies under the enabled mesh symmetry '
-                          + 'axes.')
+                          + 'axes.', smaller_patches(data, patches))
     uses = np.bincount(source.corner_edges[corners], minlength=len(source.edges))
     rim = np.flatnonzero(np.equal(uses, 1)).astype(np.int32)
     if not len(rim):
@@ -263,10 +264,18 @@ def boundary(data: MeshData, selection: Selection, deadline: float | None) -> li
 
 
 def path(data: MeshData, deadline: float | None) -> tuple[int, ...]:
-    return path_input(data, deadline)[0]
+    return path_input(data, deadline).chain
 
 
-def path_input(data: MeshData, deadline: float | None) -> tuple[tuple[int, ...], bool]:
+@dataclass(frozen=True, slots=True)
+class PathGuide:
+    """A selected path: its vertex chain (a closed path repeats its start) and whether it
+    is the border of selected faces."""
+    chain: tuple[int, ...]
+    boundary: bool
+
+
+def path_input(data: MeshData, deadline: float | None) -> PathGuide:
     """Return the guide and whether it came from the border of selected faces."""
     check_deadline(deadline,'finding selected paths')
     selection = selected(data, deadline)
@@ -275,7 +284,7 @@ def path_input(data: MeshData, deadline: float | None) -> tuple[tuple[int, ...],
     if len(vertices) < 2:
         raise CircleRetry('Select a vertex path or loop, following edges or stepping across faces.')
     if len(selection.faces) and any(len(n) > 2 for n in neighbors.values()):
-        return tuple(boundary(data, selection, deadline)), True
+        return PathGuide(tuple(boundary(data, selection, deadline)), True)
     isolated = {v for v, adjacent in neighbors.items() if not adjacent}
     if isolated:
         raise PatchProblem.from_indices(
@@ -345,4 +354,4 @@ def path_input(data: MeshData, deadline: float | None) -> tuple[tuple[int, ...],
             + 'the ends of those edges. Inspect them for stray or overlapping faces before smoothing.',
             set(integer_list(bad_vertices)))
     check_deadline(deadline, 'finding selected paths')
-    return tuple(chain), False
+    return PathGuide(tuple(chain), False)

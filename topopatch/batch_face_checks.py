@@ -1,18 +1,50 @@
 # SPDX-License-Identifier: CC0-1.0
 """One intrinsic polygon policy for local relaxation limits and final publication."""
+from collections.abc import Iterable
 from math import fsum
 from mathutils import Vector
 import numpy as np
 from .batch_arrays import Floats, Integers
-from .geometry_core import check_deadline, triangle_indices
+from .geometry_core import (COLLAPSED_WIDTH, FLOAT32_EPSILON, NO_REASON, CircleRetry, check_deadline,
+                            shown_triangles)
+from .mesh_utils import RefusedInput
 
 
-FLOAT32_EPSILON = float(np.finfo(np.float32).eps)
-# A face no wider than this fraction of its longest edge has collapsed: its corners
-# differ only by float32 rounding, so its consistent orientation means nothing.
-COLLAPSED_WIDTH = 16*FLOAT32_EPSILON
 FITTED_FACE_FAILURE = ('A face in this proposed fill could not be split into stable, consistently '
                        'oriented triangles after fitting to the surface.')
+FITTED_FACES_CROSS = ('Two faces of the proposed fill intersect after fitting to the surface. Try '
+                      'another Interior or a broader selection.')
+FOLDED_FILL = ('The best fill found folds sharply where the surface is smooth. Enable Whatever Works '
+               'to accept a folded fill, or try another Interior or a broader selection.')
+
+
+def folded_refusal(vertices: Iterable[int], message: str = FOLDED_FILL) -> RefusedInput:
+    """The fold refusal, naming the existing vertices nearest the folds when any were found
+    (native `Finish::fold_vertices`, Python `batch_rebuild.fold_sources`)."""
+    located = tuple(sorted(set(vertices)))
+    error = RefusedInput(message + (' Show Problem Vertices marks the existing vertices nearest '
+                                    + 'the fold.' if located else ''))
+    error.vertices = located
+    return error
+
+
+# Name the search that met a fitted face failure (native `face_checks.rs`).
+ROWS_FACE_FAILURE = ('The row layout search could not fit a valid fill to this surface. A proposed face '
+                     'folded over or collapsed during fitting. Try Inset Grid, a broader selection, or '
+                     'filling the selection in parts.')
+INSET_FACE_FAILURE = ('The inset layout search could not fit a valid fill to this surface. A proposed '
+                      'face folded over or collapsed during fitting. Try another Interior or fill the '
+                      'selection in parts.')
+ADAPTIVE_FACE_FAILURE = ('The row and Inset Grid searches could not fit a valid fill to this surface. '
+                         'Each encountered a face that folded over or collapsed during fitting. Try a '
+                         'broader selection or fill the selection in parts.')
+
+
+def summarize(error: CircleRetry, summary: str) -> CircleRetry:
+    """`summary` in place of a bare fitted face failure; any other refusal unchanged."""
+    if str(error)==FITTED_FACE_FAILURE and error.reasons==NO_REASON and type(error) is CircleRetry:
+        return CircleRetry(summary)
+    return error
 
 
 def quad_edge_rotations(face: tuple[int,...], other: tuple[int,...], j: int
@@ -28,6 +60,15 @@ def quad_edge_rotations(face: tuple[int,...], other: tuple[int,...], j: int
     if len(set(ring))!=6:
         return ()
     return tuple((t[:4],t[3:]+t[:1]) for t in (ring[1:]+ring[:1],ring[2:]+ring[:2]))
+
+
+def collapsed(points: list[Vector]) -> bool:
+    """Whether a face has no area beyond rounding, so its shape says nothing."""
+    local = [tuple(float(a)-float(b) for a,b in zip(p,points[0],strict=True)) for p in points]
+    around = list(zip(local,local[1:]+local[:1],strict=True))
+    normal = [sum(a[i]*b[j]-a[j]*b[i] for a,b in around) for i,j in ((1,2),(2,0),(0,1))]
+    longest = max((sum((y-x)**2 for x,y in zip(a,b,strict=True)) for a,b in around),default=0.)
+    return sum(n*n for n in normal)<=(longest*COLLAPSED_WIDTH)**2
 
 
 def failures(points: Floats, offsets: Integers, deadline: float | None) -> list[int]:
@@ -62,12 +103,12 @@ def failures(points: Floats, offsets: Integers, deadline: float | None) -> list[
         polygon = points[offsets.item(face):offsets.item(face+1)]
         source = [Vector((polygon.item(i, 0), polygon.item(i, 1), polygon.item(i, 2)))
                   for i in range(len(polygon))]
-        if not valid_polygon(source):
+        if not valid_polygon(source, deadline):
             result.append(face)
     return result
 
 
-def valid_polygon(source: list[Vector]) -> bool:
+def valid_polygon(source: list[Vector], deadline: float | None = None) -> bool:
     """Check one polygon whose vertices are already Blender vectors."""
     origin=source[0]
     x,y,z=origin.x,origin.y,origin.z
@@ -80,7 +121,10 @@ def valid_polygon(source: list[Vector]) -> bool:
     margin=squared*8*FLOAT32_EPSILON
     longest=max(fsum((a-b)**2 for a,b in zip(p,q)) for p,q in zip(local,local[1:]+local[:1]))
     valid=squared>(longest*COLLAPSED_WIDTH)**2
-    for a,b,c in triangle_indices(source):
+    shown=shown_triangles(source, deadline)
+    if shown is None:
+        return False
+    for a,b,c in shown:
         ax,ay,az=local[a]
         bx,by,bz=local[b]
         cx,cy,cz=local[c]

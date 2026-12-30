@@ -19,8 +19,10 @@ try {
     }
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
     $wheels = Join-Path $target "$profile-wheels"
-    & $Maturin build --locked --profile $profile --target-dir $target `
-        --manifest-path (Join-Path $crate 'Cargo.toml') --out $wheels
+    # pyproject.toml selects the extension package (`crates/extension`).
+    Push-Location $crate
+    try { & $Maturin build --locked --profile $profile --target-dir $target --out $wheels }
+    finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { throw 'Topopatch engine build failed' }
     $library = Join-Path $target "$profile/_analysis.dll"
     if ($Distribution) {

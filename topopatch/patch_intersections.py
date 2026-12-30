@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: CC0-1.0
 """Triangle sweep for intersections between faces of a fitted patch."""
 from collections.abc import Callable
+from dataclasses import dataclass
 from itertools import chain
 from math import sqrt
 import numpy as np
 from mathutils import Vector
 from .adaptive_topology import Patch, Point
+from .batch_arrays import Flags, integer_list
+from .fill_score import cross, dot, sub
 from .geometry_core import check_deadline, triangle_indices
 
 
@@ -14,21 +17,17 @@ def shrink(tri: tuple[Point,...]) -> tuple[Point,...]:
     return tuple((a+1e-7*(x-a),b+1e-7*(y-b),c+1e-7*(z-c)) for a,b,c in tri)
 
 
-def sub(a: Point, b: Point) -> Point:
-    return a[0]-b[0],a[1]-b[1],a[2]-b[2]
+@dataclass(frozen=True,slots=True)
+class Contact:
+    """How far two faces cross: transverse crossing length and coplanar overlap area."""
+    length: float
+    area: float
+
+    def __add__(self, other: 'Contact') -> 'Contact':
+        return Contact(self.length+other.length,self.area+other.area)
 
 
-def cross(a: Point, b: Point) -> Point:
-    x,y,z = a
-    u,v,w = b
-    return y*w-z*v,z*u-x*w,x*v-y*u
-
-
-def dot(a: Point,b: Point) -> float:
-    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
-
-
-def contact(a: tuple[Point,...],b: tuple[Point,...],shared: bool) -> tuple[float,float]:
+def contact(a: tuple[Point,...],b: tuple[Point,...],shared: bool) -> Contact:
     """Measure transverse crossing length and coplanar overlap area after the SAT."""
     if shared:
         a,b=shrink(a),shrink(b)
@@ -58,7 +57,7 @@ def contact(a: tuple[Point,...],b: tuple[Point,...],shared: bool) -> tuple[float
             return min(values,default=float('inf')),max(values,default=-float('inf'))
         lo,hi=span(a,b[0],nb)
         other_lo,other_hi=span(b,a[0],na)
-        return max(0.,min(hi,other_hi)-max(lo,other_lo)),0.
+        return Contact(max(0.,min(hi,other_hi)-max(lo,other_lo)),0.)
     polygon=list(b)
     for i,p in enumerate(a):
         side=cross(na,sub(a[(i+1)%3],p))
@@ -72,7 +71,7 @@ def contact(a: tuple[Point,...],b: tuple[Point,...],shared: bool) -> tuple[float
         polygon=clipped
     normals=(cross(sub(u,polygon[0]),sub(v,polygon[0]))
              for u,v in zip(polygon[1:],polygon[2:]))
-    return 0.,sum(sqrt(dot(n,n)) for n in normals)*.5
+    return Contact(0.,sum(sqrt(dot(n,n)) for n in normals)*.5)
 
 
 def triangles_overlap(left: tuple[Point,...], right: tuple[Point,...], shared: bool) -> bool:
@@ -95,10 +94,41 @@ def triangles_overlap(left: tuple[Point,...], right: tuple[Point,...], shared: b
     return True
 
 
+def flat(triangles: 'Floats') -> Flags:
+    """Which triangles are no thicker than the rounding of their stored coordinates."""
+    edges=np.roll(triangles,-1,axis=1)-triangles
+    normals=np.cross(edges[:,0],edges[:,1])
+    longest=np.asarray(np.max(np.asarray(np.sum(edges*edges,axis=2),dtype=np.float64),axis=1),dtype=np.float64)
+    rounding=4.*float(np.finfo(np.float32).eps)*np.asarray(np.max(np.abs(triangles),axis=(1,2)),
+                                                          dtype=np.float64)
+    return np.asarray(np.sum(normals*normals,axis=1)<=longest*rounding*rounding,dtype=np.bool_)
+
+
+def resplit(points: 'Floats', triangles: list[tuple[int,int,int]], owners: list[int]) -> None:
+    """Split faces through a corner that lies on a straight run of edges. The usual diagonal can
+    leave a flat triangle there. Which way that one folds is rounding, and the triangle beside it
+    then meets the next face's corner halfway along an edge, so either would count as crossing."""
+    for i in integer_list(np.flatnonzero(flat(points[np.asarray(triangles,dtype=np.intp)])).astype(np.int32)):
+        row=triangles[i]
+        corners: Floats=points[np.asarray(row,dtype=np.intp)]
+        if not flat(corners[None]).item():
+            continue  # A triangle beside it already took this one's place.
+        def across(k: int, corners: Floats=corners) -> float:
+            edge: Floats=np.asarray(corners[(k+2)%3]-corners[(k+1)%3],dtype=np.float64)
+            return float(np.linalg.norm(edge))
+        k=max(range(3),key=across)
+        corner,a,b=row[k],row[(k+1)%3],row[(k+2)%3]
+        beside=next((j for j,t in enumerate(triangles) if owners[j]==owners[i]
+                     and a in t and b in t and corner not in t),None)
+        if beside is not None:
+            far=next(v for v in triangles[beside] if v not in (a,b))
+            triangles[i],triangles[beside]=(corner,a,far),(corner,far,b)
+
+
 def triangles_clear(layout: Patch, deadline: float | None,
                     crossing: Callable[[int,int],None] | None = None, *,
                     active_faces: int | None = None, exterior_only: bool = False,
-                    measured: Callable[[int,int,tuple[float,float]],None] | None = None,
+                    measured: Callable[[int,int,Contact],None] | None = None,
                     stop_at_first: bool = False) -> bool:
     """Check pairs containing a face in the active prefix, or all pairs by default."""
     vertices = [Vector(point) for point in layout.points]
@@ -111,8 +141,10 @@ def triangles_clear(layout: Patch, deadline: float | None,
             owners.append(owner)
     if not indices:
         return True
+    points=np.asarray(layout.points,dtype=np.float64)
+    resplit(points,indices,owners)
     indices_array=np.asarray(indices,dtype=np.intp)
-    triangles=np.asarray(layout.points,dtype=np.float64)[indices_array]
+    triangles=points[indices_array]
     low=np.asarray(np.min(triangles,axis=1),dtype=np.float64)
     high=np.asarray(np.max(triangles,axis=1),dtype=np.float64)
     extent=np.asarray(np.max(high,axis=0),dtype=np.float64)-np.asarray(np.min(low,axis=0),dtype=np.float64)

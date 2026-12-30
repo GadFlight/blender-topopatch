@@ -28,9 +28,39 @@ def window_deadline(hard: float | None, seconds: float) -> float | None:
     return end if hard is None else min(end, hard)
 
 
+# The share of the time left that an exhaustive search goes on for once a fill has passed,
+# or a contest looks for an unfolded one once a folded one has. Finishing needs the rest.
+SEARCH_SHARE = .8
+
+
+def fraction(deadline: float | None, share: float) -> float | None:
+    """A deadline after `share` of the time left."""
+    if deadline is None:
+        return None
+    now = monotonic()
+    return now+max(0.,deadline-now)*share
+
+
 def finished(worst: float = 1.) -> bool:
     end = deadline(None,worst)
     return end is not None and monotonic() >= end
+
+
+@contextmanager
+def first(first_valid: bool) -> Generator[None]:
+    """Whether the searches inside take their first valid fill, within the same window."""
+    engine = current_engine() if using_native() else None
+    start = started.get()
+    def tell() -> None:
+        if engine is not None:
+            engine.set_fill_elapsed(None if start is None else monotonic()-start, first_only.get())
+    token = first_only.set(first_valid)
+    try:
+        tell()
+        yield
+    finally:
+        first_only.reset(token)
+        tell()
 
 
 @contextmanager

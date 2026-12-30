@@ -7,8 +7,8 @@ experiment harness, so this module has no Blender dependency.
 """
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from math import log, sqrt
-from .adaptive_topology import FlowScore, Patch, Quad
+from math import sqrt
+from .adaptive_topology import Patch, Quad
 
 type Edge = tuple[int, int]
 
@@ -73,88 +73,33 @@ def apply(patch: Patch, edits: tuple[Rotation, ...]) -> Patch | None:
     return Patch(patch.boundary, patch.points, tuple(faces))
 
 
-def compound_rotations(patch: Patch, mappings: tuple[tuple[int, ...], ...],
-                       check: Callable[[], None] = lambda: None) -> list[tuple[Rotation, ...]]:
-    """Close each rotation under supplied reflections, retaining disjoint face edits.
-
-    Self-images occur once. Different edits sharing a face cannot be applied atomically
-    by this move family; they require a larger polygon retriangulation and are omitted.
-    Closure under generators also includes combined axes. Order follows the first
-    original rotation in each group, independently of dictionary/hash iteration.
-    """
-    edits: list[Rotation] = []
-    for edit in rotations(patch, check=check):
-        check()
-        edits.append(edit)
-    lookup = {(e.removed, e.inserted): i for i, e in enumerate(edits)}
-    seen: set[tuple[int, ...]] = set()
-    result: list[tuple[Rotation, ...]] = []
-    for index in range(len(edits)):
-        check()
-        pending = [index]
-        orbit = {index}
-        complete = True
-        for row in pending:
-            check()
-            edit = edits[row]
-            for mapping in mappings:
-                key = (edge_key(*(mapping[v] for v in edit.removed)),
-                       edge_key(*(mapping[v] for v in edit.inserted)))
-                other = lookup.get(key)
-                if other is None:
-                    complete = False
-                    break
-                if other not in orbit:
-                    orbit.add(other)
-                    pending.append(other)
-            if not complete:
-                break
-        key_rows = tuple(sorted(orbit))
-        if not complete or key_rows in seen:
-            continue
-        seen.add(key_rows)
-        group = tuple(edits[row] for row in key_rows)
-        faces = [face for edit in group for face in edit.faces]
-        inserted = [edit.inserted for edit in group]
-        if len(set(faces)) != len(faces) or len(set(inserted)) != len(inserted):
-            continue
-        result.append(group)
-    return result
-
-
 @dataclass(frozen=True)
 class Shape:
     mean: float
     worst: float
-    min_angle_sine: float
-
-
-def layout_rank(corners: Shape, flow: FlowScore) -> tuple[float, ...]:
-    """Use the full physical assessment when the candidate geometry is available."""
-    cost = flow.cost() if flow.cells is not None else (
-        2*log(max(1., corners.mean))+.5*log(max(1., corners.worst))+flow.path_cost)
-    return (cost, corners.mean, corners.worst, flow.terminated, flow.mean_winding,
-            flow.worst_winding, flow.worst_bend, flow.poles)
 
 
 def shape(patch: Patch) -> Shape:
     """Area-weighted corner condition: one for a square, large for slivers or shear."""
     weighted = area_sum = 0.0
     worst = 1.0
-    sine = 1.0
-    for condition,area,minimum in cell_shapes(patch):
-        sine = min(sine,minimum)
-        weighted += area*condition
-        area_sum += area
-        worst = max(worst, condition)
-    return Shape(weighted/area_sum if area_sum > 0 else worst, worst, sine)
+    for cell in cell_shapes(patch):
+        weighted += cell.area*cell.condition
+        area_sum += cell.area
+        worst = max(worst, cell.condition)
+    return Shape(weighted/area_sum if area_sum > 0 else worst, worst)
 
 
-def cell_shapes(patch: Patch) -> Iterator[tuple[float,float,float]]:
-    """Yield each face's worst corner condition, area weight and minimum sine."""
+@dataclass(frozen=True, slots=True)
+class CellShape:
+    """One face's worst corner condition and mean corner area (native `explore::FaceShape`)."""
+    condition: float
+    area: float
+
+
+def cell_shapes(patch: Patch) -> Iterator[CellShape]:
     points = patch.points
     for face in patch.faces:
-        sine = 1.
         condition = 1.
         area = 0.0
         size = len(face)
@@ -171,7 +116,5 @@ def cell_shapes(patch: Patch) -> Iterator[tuple[float,float,float]]:
             squared = uu+vv
             condition = max(condition, squared/max(squared*1e-15, 2*cross)
                             if squared > 0 else 1e15)
-            product = sqrt(uu*vv)
-            sine = min(sine, cross/product if product > 0 else 0.)
             area += cross/size
-        yield condition,area,sine
+        yield CellShape(condition,area)

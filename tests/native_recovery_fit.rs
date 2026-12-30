@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: CC0-1.0
-use super::*;
-
+use _analysis::density_inset::{DensityRequest, Scan};
+use _analysis::disk_input::RowRequest;
+use _analysis::fill_options::{Coarseness, Level, Loops, Reference};
+use _analysis::recovery_disk::*;
+use _analysis::{
+    Point,
+    budget::Budget,
+    errors::{Error, Fault},
+    region_context::{Problem, RegionContext},
+    work_queue::Expanded,
+};
+use std::collections::BTreeSet;
 /// A nonplanar selected quad and a small vertical retained face above its center.
 /// The quad split on diagonal 0-2 passes below that face; split on 1-3 it passes through.
 fn crossing_fixture() -> (RegionContext, Vec<Point>) {
@@ -12,10 +22,11 @@ fn crossing_fixture() -> (RegionContext, Vec<Point>) {
         [0.5, 0.6, 0.6],
         [0.5, 0.4, 0.6],
     ]);
-    let mesh = crate::splice::from_patch(points, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]).unwrap();
+    let mesh =
+        _analysis::splice::from_patch(points, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]).unwrap();
     let ctx = RegionContext::new(
         &mesh,
-        [8, 8, 2, 8, 8, 2].map(|n| vec![0; n]).into(),
+        _analysis::domains::FlagColumns::cleared(mesh.counts()),
         &Budget::start(None),
     )
     .unwrap();
@@ -24,39 +35,34 @@ fn crossing_fixture() -> (RegionContext, Vec<Point>) {
 
 fn crossing_record(rim: &[Point], cycle: Vec<usize>) -> Record {
     let layout = Expanded::mapped(4, rim.to_vec(), vec![cycle]);
-    (
-        vec![0, 1, 2, 3],
-        vec![0],
-        vec![],
-        vec![],
-        vec![],
+    Record {
+        ring: vec![0, 1, 2, 3],
+        faces: vec![0],
+        edges: vec![],
+        vertices: vec![],
+        counts: Default::default(),
         layout,
-        None,
-        true,
-    )
+        selected: true,
+    }
 }
 
 fn density_options(factor: f64) -> Options {
     Options {
         mode: "ADAPTIVE".into(),
-        loops: None,
-        goal: "ORIGINAL".into(),
-        guide: None,
-        flat_fallback: false,
-        partial: false,
-        relax: false,
-        spacing: 1,
-        automatic: false,
-        guided: false,
+        loops: Loops::Automatic,
+        coarseness: Coarseness::Level(Level::Spacing(1)),
         axes: vec![],
         layers: 0,
         move_boundary: false,
-        tangent: None,
-        density: Some((factor, 0)),
+        tangent: false,
+        density: Some(DensityRequest {
+            factor,
+            scan: Scan::Exact,
+        }),
         trial_factor: factor,
-        density_footprint: None,
+        reference: Reference::Source,
+        border_offset: 0,
         walk: None,
-        relax_winner: false,
         inset: false,
         allow_tris: false,
         inset_grid_fallback: false,
@@ -66,11 +72,15 @@ fn density_options(factor: f64) -> Options {
 #[test]
 fn automatic_search_ceiling_does_not_reduce_surface_row_density() {
     let mut options = density_options(1.);
-    options.spacing = 20;
+    options.coarseness = Coarseness::Level(Level::Spacing(20));
     options.density = None;
-    assert_eq!(options.row_request("ORIGINAL"), Some((None, 20, false)));
-    options.automatic = true;
-    assert_eq!(options.row_request("ORIGINAL"), Some((None, 1, false)));
+    let request = |spacing| RowRequest {
+        factor: None,
+        spacing,
+    };
+    assert_eq!(options.row_request(), Some(request(20)));
+    options.coarseness = Coarseness::Automatic { coarsest: 20 };
+    assert_eq!(options.row_request(), Some(request(1)));
 }
 
 // The family coordinator scores each fitted family once and publishes the one nearest the
@@ -78,7 +88,6 @@ fn automatic_search_ceiling_does_not_reduce_surface_row_density() {
 // Developed starts before Plane, but Plane must be ranked before Developed.
 #[test]
 fn original_surface_publishes_fitted_rows() {
-    Python::initialize();
     let side = 5;
     let points: Vec<Point> = (0..side * side)
         .map(|v| [(v % side) as f32, (v / side) as f32, 0.])
@@ -91,11 +100,11 @@ fn original_surface_publishes_fitted_rows() {
             })
         })
         .collect();
-    let mesh = crate::splice::from_patch(points, faces).unwrap();
+    let mesh = _analysis::splice::from_patch(points, faces).unwrap();
     let budget = Budget::start(None);
     let ctx = RegionContext::new(
         &mesh,
-        [25, 40, 16, 25, 40, 16].map(|n| vec![0; n]).into(),
+        _analysis::domains::FlagColumns::cleared(mesh.counts()),
         &budget,
     )
     .unwrap();
@@ -105,13 +114,12 @@ fn original_surface_publishes_fitted_rows() {
         .chain((1..4).rev().map(|y| y * side))
         .collect();
     let members: Vec<usize> = (0..16).collect();
-    let disk = super::super::prepare_owned(
+    let disk = _analysis::disk_prepare::prepare_owned(
         &ctx,
         ring.clone(),
         members.iter().copied().collect(),
         vec![],
         vec![],
-        "ORIGINAL",
         false,
         Some(members.iter().copied().collect()),
         None,
@@ -124,57 +132,60 @@ fn original_surface_publishes_fitted_rows() {
         true,
     )
     .unwrap_or_else(|problem| {
-        let message = Python::attach(|py| problem.exception(py).value(py).to_string());
+        let message = _analysis::errors::Fault::from(problem).to_string();
         panic!("grid disk preparation: {message}")
     });
-    let images = vec![(ring, members, 0, true)];
+    let images = vec![_analysis::region_context::images::Image {
+        ring,
+        faces: members,
+        mask: 0,
+        selected: true,
+    }];
     let options = density_options(2.);
-    let quality = crate::result_quality::Quality {
+    let quality = _analysis::result_quality::Quality {
         worst_cell: 1.,
-        worst_bend: 0.,
         considered: 0,
         exits: 0,
+        helical: 0,
         poles: 0,
         mean_cell: 1.,
-        mean_bend: 0.,
-        mean_winding: 0.,
-        worst_winding: 0.,
         path_cost: 0.,
         shape_cost: 0.,
+        faces: 1,
+        spread: 0.,
     };
     let scored = std::sync::atomic::AtomicUsize::new(0);
-    let score = |_: Python<'_>, _: &Finished| {
+    let score = |_: &Finished| {
         scored.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(quality)
+        Ok::<_, Fault>(quality)
     };
     let mut tried = Vec::new();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
         .build()
         .unwrap();
-    let (finished, family) = pool
+    let finished = pool
         .install(|| {
-            Python::attach(|py| {
-                contest(
-                    &disk,
-                    py,
-                    &images,
-                    &Default::default(),
-                    &options,
-                    None,
-                    &score,
-                    &mut tried,
-                    &budget,
-                )
-                .map_err(|failure| failure.exception(py).value(py).to_string())
-            })
+            contest(
+                &disk,
+                &images,
+                &Default::default(),
+                &options,
+                None,
+                &score,
+                &mut tried,
+                &budget,
+            )
+            .map_err(|failure| Fault::from(failure).to_string())
         })
         .unwrap_or_else(|message| panic!("a Density fill: {message}; tried {tried:?}"));
-    assert_eq!(family, Family::Rows);
     assert_eq!(scored.into_inner(), 1);
     assert_eq!(
         tried,
-        vec![(Family::Rows, Some(finished.records[0].5.input.2.len()))]
+        vec![TriedFamily {
+            family: Family::Rows,
+            faces: Some(finished.records[0].layout.input.faces.len()),
+        }]
     );
 }
 
@@ -185,7 +196,7 @@ fn crossing_quad_takes_its_other_diagonal() {
     let (source, rim) = crossing_fixture();
     let budget = Budget::start(None);
     let mut records = vec![crossing_record(&rim, vec![1, 2, 3, 0])];
-    let (phase, moved) = finish_records(
+    let Spliced { phase, moved } = finish_records(
         &source,
         &mut records,
         Default::default(),
@@ -206,9 +217,9 @@ fn crossing_quad_takes_its_other_diagonal() {
     let corners: Vec<_> = phase.corners(face).iter().map(|&v| v as usize).collect();
     // The stored cycle now starts on the other diagonal, 2-0, with the same winding.
     assert_eq!(corners, [2, 3, 0, 1]);
-    assert_eq!(records[0].5.input.2, vec![vec![2, 3, 0, 1]]);
+    assert_eq!(records[0].layout.input.faces, vec![vec![2, 3, 0, 1]]);
     let crossed =
-        crate::region_context::untangle::exterior_contacts(&phase, &created, &moved, &budget)
+        _analysis::region_context::untangle::exterior_contacts(&phase, &created, &moved, &budget)
             .unwrap();
     assert!(crossed.is_empty(), "{crossed:?}");
 
@@ -227,7 +238,7 @@ fn crossing_quad_takes_its_other_diagonal() {
         )
         .is_ok()
     );
-    assert_eq!(records[0].5.input.2, vec![vec![0, 1, 2, 3]]);
+    assert_eq!(records[0].layout.input.faces, vec![vec![0, 1, 2, 3]]);
 }
 
 // The same fit and composition used by recovery, with no interpreter on the worker.
@@ -237,21 +248,20 @@ fn physical_candidate_finishes_and_refuses_on_a_rust_thread() {
         let rim = vec![0, 1, 2, 3];
         let points = vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
         let layout = Expanded::mapped(4, points.clone(), vec![rim.clone()]);
-        let mesh = crate::splice::from_patch(points, vec![rim.clone()]).unwrap();
+        let mesh = _analysis::splice::from_patch(points, vec![rim.clone()]).unwrap();
         let budget = Budget::start(None);
         let ctx = RegionContext::new(
             &mesh,
-            [4, 4, 1, 4, 4, 1].map(|n| vec![0; n]).into(),
+            _analysis::domains::FlagColumns::cleared(mesh.counts()),
             &budget,
         )
         .unwrap();
-        let disk = super::super::prepare_owned(
+        let disk = _analysis::disk_prepare::prepare_owned(
             &ctx,
             rim.clone(),
             [0].into(),
             vec![],
             vec![],
-            "FLAT",
             false,
             None,
             None,
@@ -266,64 +276,27 @@ fn physical_candidate_finishes_and_refuses_on_a_rust_thread() {
         .unwrap();
         let mut options = Options {
             mode: "GRID".into(),
-            loops: None,
-            goal: "FLAT".into(),
-            guide: None,
-            flat_fallback: false,
-            partial: false,
-            relax: true,
-            spacing: 1,
-            automatic: false,
-            guided: false,
+            loops: Loops::Automatic,
+            coarseness: Coarseness::Level(Level::Spacing(1)),
             axes: vec![],
             layers: 0,
             move_boundary: false,
-            tangent: None,
+            tangent: false,
             density: None,
             trial_factor: 1.,
-            density_footprint: None,
+            reference: Reference::Border,
+            border_offset: 0,
             walk: None,
-            relax_winner: false,
             inset: true,
             allow_tris: false,
             inset_grid_fallback: false,
         };
-        options.axes.push(0);
-        let target = disk
-            .fit_target("FLAT", &options, &[], &budget)
-            .ok()
-            .unwrap();
-        assert!(matches!(
-            complete_candidate(
-                &layout,
-                &target,
-                &options,
-                &[],
-                FitStatus::default(),
-                None,
-                None,
-                &budget
-            ),
-            Err(Error::Solve("Projected fill folds.", 0))
-        ));
-        options.axes.clear();
-        let target = disk
-            .fit_target("FLAT", &options, &[], &budget)
-            .ok()
-            .unwrap();
-        let (mapped, relaxed, status) = complete_candidate(
-            &layout,
-            &target,
-            &options,
-            &[],
-            FitStatus::default(),
-            None,
-            None,
-            &budget,
-        )
-        .unwrap();
-        assert_eq!(relaxed.as_ref().unwrap().input, layout.input);
-        let images = vec![(rim.clone(), vec![0], 0, true)];
+        let images = vec![_analysis::region_context::images::Image {
+            ring: rim.clone(),
+            faces: vec![0],
+            mask: 0,
+            selected: true,
+        }];
         let members = rim.into_iter().collect();
         let expired = Budget::start(Some(0.));
         assert!(matches!(
@@ -332,11 +305,9 @@ fn physical_candidate_finishes_and_refuses_on_a_rust_thread() {
                 images.clone(),
                 Default::default(),
                 &options,
-                "FLAT",
                 &members,
-                mapped.clone(),
-                relaxed.clone(),
-                status.clone(),
+                layout.clone(),
+                FitStatus::default(),
                 &expired,
             ),
             Err(Problem::Calculation(Error::Timeout))
@@ -348,11 +319,9 @@ fn physical_candidate_finishes_and_refuses_on_a_rust_thread() {
             images,
             Default::default(),
             &options,
-            "FLAT",
             &members,
-            mapped,
-            relaxed,
-            status,
+            layout,
+            FitStatus::default(),
             &expired,
         )
         .ok()
@@ -363,4 +332,160 @@ fn physical_candidate_finishes_and_refuses_on_a_rust_thread() {
     })
     .join()
     .unwrap();
+}
+
+/// A measurement the deadline cut off must never rank or read as a good fit.
+#[test]
+fn unmeasured_fit_is_neither_perfect_nor_unfolded() {
+    use _analysis::disk_input::SurfaceFit;
+    use _analysis::row_source::ComposedFit;
+    let measured = |gap, folded| {
+        SurfaceFit::Measured(ComposedFit {
+            gap,
+            target: 1.,
+            source_gap: gap,
+            folded,
+        })
+    };
+    let unmeasured = SurfaceFit::default();
+    assert_eq!(unmeasured, SurfaceFit::Unmeasured);
+    assert!(!unmeasured.unfolded() && unmeasured.source_gap().is_none());
+    assert!(measured(0.5, false).unfolded() && !measured(0.5, true).unfolded());
+    assert!(measured(0.5, false).rank() < unmeasured.rank());
+    let score = |fit: SurfaceFit| {
+        let budget = _analysis::budget::Budget::start(None);
+        let rank = _analysis::fill_score::Rank::measured(
+            Default::default(),
+            _analysis::fill_score::Measures {
+                fit: fit.rank(),
+                faces: 4,
+                quality: 1.,
+                spread: 0.,
+                shallow: 0.,
+                seam: 0.,
+                allowances: 0,
+                gap: fit.source_gap(),
+            },
+            &budget,
+        );
+        _analysis::candidate_audit::Score::ranked(rank)
+    };
+    let has_gap = |fit| score(fit).terms.iter().any(|term| term.name == "gap");
+    assert!(has_gap(measured(0.5, false)) && !has_gap(unmeasured));
+}
+
+/// A finished fill stands when the time runs out while a better fit of it is being compared.
+#[test]
+fn a_timeout_in_an_optional_comparison_keeps_the_finished_material_fill() {
+    use _analysis::material_recovery::{MaterialFill, finish_materials};
+    const SIDE: usize = 5;
+    // A curved sheet whose two halves have different materials.
+    let points: Vec<Point> = (0..SIDE * SIDE)
+        .map(|v| {
+            let (x, y) = ((v % SIDE) as f32, (v / SIDE) as f32);
+            [x, y, 0.3 * (x * 1.3).sin() * (y * 0.9).cos()]
+        })
+        .collect();
+    let faces: Vec<Vec<usize>> = (0..(SIDE - 1) * (SIDE - 1))
+        .map(|f| f / (SIDE - 1) * SIDE + f % (SIDE - 1))
+        .map(|v| vec![v, v + 1, v + SIDE + 1, v + SIDE])
+        .collect();
+    let slots: Vec<i32> = (0..faces.len())
+        .map(|f| i32::from(f % (SIDE - 1) >= 2))
+        .collect();
+    let mesh = _analysis::splice::from_patch(points, faces.clone()).unwrap();
+    let mut budget = Budget::start(None);
+    // No fill of a curved sheet meets this target, so finishing looks for a better fit.
+    budget.retry_surface(1e-6);
+    let ctx = RegionContext::new(
+        &mesh,
+        _analysis::domains::FlagColumns::faces_selected(mesh.counts()),
+        &budget,
+    )
+    .unwrap();
+    let last = SIDE - 1;
+    let ring: Vec<usize> = (0..last)
+        .chain((0..last).map(|y| y * SIDE + last))
+        .chain((1..SIDE).rev().map(|x| last * SIDE + x))
+        .chain((1..SIDE).rev().map(|y| y * SIDE))
+        .collect();
+    let members: Vec<usize> = (0..faces.len()).collect();
+    let disk = _analysis::disk_prepare::prepare_owned(
+        &ctx,
+        ring.clone(),
+        members.iter().copied().collect(),
+        vec![],
+        vec![],
+        false,
+        Some(members.iter().copied().collect()),
+        None,
+        true,
+        &[],
+        None,
+        true,
+        None,
+        true,
+    )
+    .ok()
+    .expect("the sheet is a disk");
+    let images = vec![_analysis::region_context::images::Image {
+        ring,
+        faces: members,
+        mask: 0,
+        selected: true,
+    }];
+    let options = Options {
+        density: None,
+        reference: Reference::Border,
+        inset: true,
+        ..density_options(1.)
+    };
+    let scored = std::sync::atomic::AtomicUsize::new(0);
+    let score = |_: &Finished| {
+        scored.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(Fault::from(Error::Timeout))
+    };
+    let MaterialFill {
+        finished, slots, ..
+    } = finish_materials(
+        &disk,
+        &images,
+        &Default::default(),
+        slots,
+        &options,
+        false,
+        false,
+        None,
+        &score,
+        &budget,
+    )
+    .map_err(|failure| Fault::from(failure).to_string())
+    .unwrap_or_else(|message| panic!("the finished fill was dropped: {message}"));
+    // Once for the coverage fit and once for the tighter retry.
+    assert_eq!(scored.into_inner(), 2);
+    assert!(finished.status.limited);
+    assert_eq!(slots.len(), finished.records[0].layout.input.faces.len());
+}
+
+/// Every factor of the source's face count keeps its count on a resampled source.
+#[test]
+fn a_resampled_source_keeps_the_requested_counts() {
+    use _analysis::density_inset::Direction;
+    let options = Options {
+        walk: Some(Walk {
+            origin: 1.,
+            direction: Direction::Denser,
+            bounds: [1.25, 1.75],
+        }),
+        ..density_options(1.5)
+    };
+    let resampled = options.resampled(20, 40);
+    let walk = resampled.walk.unwrap();
+    assert_eq!(resampled.trial_factor, 0.75);
+    assert_eq!((walk.origin, walk.bounds), (0.5, [0.625, 0.875]));
+    let border = Options {
+        reference: Reference::Border,
+        ..options
+    };
+    assert_eq!(border.resampled(20, 40).trial_factor, 1.5);
 }

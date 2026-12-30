@@ -22,8 +22,13 @@ pub(crate) struct CirclePatch {
 }
 #[pymethods]
 impl CirclePatch {
-    fn rows(&self) -> (Vec<usize>, Vec<usize>) {
-        (self.ring.clone(), self.faces.clone())
+    #[getter]
+    fn ring(&self) -> Vec<usize> {
+        self.ring.clone()
+    }
+    #[getter]
+    fn faces(&self) -> Vec<usize> {
+        self.faces.clone()
     }
     fn targets(&self) -> Vec<Point> {
         self.targets.clone()
@@ -56,27 +61,34 @@ pub(crate) fn prepare(
         return Err(Error::Invalid("Invalid TopoCircle source rows"));
     }
     if faces.is_empty() {
-        return Err(Error::Solve(
-            "Select a filled surface patch or its closed boundary.",
-            0,
-        ));
+        return Err(Error::Solve {
+            message: "Select a filled surface patch or its closed boundary.",
+            reasons: 0,
+        });
     }
     faces.sort_unstable();
     faces.dedup();
-    let (area, surface_area, measured) = crate::mesh_measure::surface(mesh, &faces, budget)?;
+    let crate::mesh_measure::Measure {
+        displayed: area,
+        area: surface_area,
+        center: measured,
+    } = crate::mesh_measure::surface(mesh, &faces, budget)?;
     if area <= 0. || surface_area <= 0. {
-        return Err(Error::Solve(
-            "The selected patch has no measurable surface area.",
-            0,
-        ));
+        return Err(Error::Solve {
+            message: "The selected patch has no measurable surface area.",
+            reasons: 0,
+        });
     }
-    let measured = [measured.0 as f32, measured.1 as f32, measured.2 as f32];
+    let measured = measured.map(|x| x as f32);
     let points: Vec<_> = ring
         .iter()
         .flat_map(|&v| mesh.positions[v * 3..v * 3 + 3].iter().copied())
         .collect();
     let mut targets: Vec<Point> = crate::circle_fit::fit(&points, 0.)
-        .map_err(|message| Error::Solve(message, 0))?
+        .map_err(|message| Error::Solve {
+            message,
+            reasons: 0,
+        })?
         .into_iter()
         .map(|p| p.map(|v| v as f32))
         .collect();

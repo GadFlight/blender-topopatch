@@ -3,7 +3,15 @@
 //! to. Python Code Only makes the same decisions in `batch_rebuild.rebuild`.
 use super::finished::{Finish, FinishRequest};
 use super::{Problem, RegionContext, recovery::disk, route};
-use crate::{Point, budget::Budget, errors::Error, surface_projector::SurfaceProjector};
+use crate::Position;
+use crate::density_inset::{DensityBrowser, DensityRequest, Halt, ImageCounts, Interruption, Scan};
+use crate::fill_options::{Coarseness, Loops};
+use crate::py_errors::PyResult;
+use crate::source_constraints::{MapsInput, SourceConstraints};
+use crate::{
+    budget::Budget,
+    errors::{Error, Fault},
+};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,56 +22,70 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct FillRequest {
     pub mode: String,
     pub goal: String,
-    pub flat_fallback: bool,
-    /// Only Polygon's own shaping sets a projection guide; Python never sends one.
-    #[pyo3(default, from_py_with = no_guide)]
-    pub guide: Option<SurfaceProjector>,
     pub cleanse_border: bool,
     pub allow_boundary_adaptation: bool,
     pub allow_hidden_border: bool,
     /// Allow Material Boundary Changes: plan a refused request again without material borders.
     pub material_changes: bool,
     /// Rim positions prepared as explicit coordinates.
-    pub initial: Vec<(usize, Point)>,
+    #[pyo3(from_py_with = crate::py_base::extract_positions)]
+    pub initial: Vec<Position>,
     pub prepared: bool,
     pub layers: usize,
     pub relax_boundary: bool,
     pub tangent_surroundings: Option<bool>,
-    pub finish_relax: bool,
     pub allow_tris: bool,
     pub seam_axes: Vec<usize>,
-    pub loops: Option<usize>,
-    pub coarse_spacing: usize,
-    pub coarse_auto: bool,
-    pub guided: bool,
-    /// The Density factor and scan.
-    pub density: Option<(f64, i32)>,
+    #[pyo3(from_py_with = crate::py_fill::loops)]
+    pub loops: Loops,
+    #[pyo3(from_py_with = crate::py_fill::coarseness)]
+    pub coarseness: Coarseness,
+    #[pyo3(from_py_with = crate::py_fill::density_request)]
+    pub density: Option<crate::density_inset::DensityRequest>,
     pub inset: bool,
     pub density_area: Option<f64>,
     pub density_floor: f64,
-    /// The source count and offset a previous fill recorded for Density.
-    pub density_recovery: Option<(i64, i64)>,
+    #[pyo3(from_py_with = crate::py_fill::density_recovery)]
+    pub density_recovery: Option<crate::density_inset::DensityRecovery>,
     pub hidden_border_used: bool,
     /// Development recording of band relaxation steps.
     pub recording: bool,
-    /// A Denser or Looser step: station, scan and the known station.
-    pub walk: Option<(f64, i32, Option<f64>)>,
-    /// Measure a Density request against the faces around the selection, so the
-    /// requested density matches its surroundings (Topopatch on Original Surface).
+    #[pyo3(from_py_with = crate::py_fill::walk_request)]
+    pub walk: Option<crate::density_inset::WalkRequest>,
+    /// Measure a Density request against the faces around the selection, so the requested
+    /// density matches its surroundings. Without it the request multiplies the faces replaced.
     pub density_reference: bool,
-    /// Repair Intersections: repair crossing source faces before planning the fill, and
-    /// measure the Density reference on the source as selected.
-    pub repair_intersections: bool,
+    /// Repair crossing source faces before planning the fill, and measure the Density
+    /// reference on the source as selected.
+    #[pyo3(from_py_with = crate::py_fill::repair)]
+    pub repair: Option<super::untangle::Reach>,
     /// What the operator asks of the fill it publishes; without it the fill is not
     /// finished here.
     pub finish: Option<super::finished::FinishRequest>,
 }
 
-/// Python never sends a projection guide; `FillRequest` takes none from it.
-fn no_guide(_: &Bound<'_, PyAny>) -> PyResult<Option<SurfaceProjector>> {
-    Err(pyo3::exceptions::PyValueError::new_err(
-        "A fill request cannot carry a projection guide",
-    ))
+/// The Density a measured request searched for: its face-count target, the unit face area
+/// and the conversion from count ratios to displayed Density.
+#[pyclass(frozen, get_all, skip_from_py_object, module = "_analysis")]
+#[derive(Clone, Copy)]
+pub(crate) struct SearchedDensity {
+    pub target: f64,
+    pub unit_area: f64,
+    pub scale: f64,
+}
+
+/// One plan's outcome, and whether Python may report it as a refusal.
+struct Attempted {
+    filled: Planned,
+    refusable: bool,
+}
+
+/// A stage's outcome, whether Python may report it as a refusal, and the finishing stage
+/// of the fill it publishes.
+struct Staged {
+    filled: Planned,
+    refusable: bool,
+    finish: Option<Finish>,
 }
 
 /// A Density request measured against its surroundings (`Filled.reference`): the
@@ -100,12 +122,12 @@ impl FillRequest {
             "RELAX" | "GRID" | "ADAPTIVE" | "CONCENTRIC" | "CONCENTRIC_GRID"
         ) || !matches!(self.goal.as_str(), "ORIGINAL" | "FLAT" | "DOME")
             || self.seam_axes.iter().any(|&axis| axis >= 3)
-            || self.density.is_some_and(|(factor, scan)| {
-                !factor.is_finite() || factor <= 0. || !(-1..=1).contains(&scan)
-            })
-            || self.walk.is_some_and(|(station, scan, _)| {
-                !station.is_finite() || station <= 0. || !matches!(scan, -1 | 1)
-            })
+            || self
+                .density
+                .is_some_and(|density| !density.factor.is_finite() || density.factor <= 0.)
+            || self
+                .walk
+                .is_some_and(|walk| !walk.station.is_finite() || walk.station <= 0.)
             || !self.density_floor.is_finite()
         {
             return Err(Error::Invalid("Invalid fill request"));
@@ -123,16 +145,11 @@ impl FillRequest {
         disk::DiskRequest {
             mode: self.mode.clone(),
             loops: self.loops,
-            goal: self.goal.clone(),
-            flat_fallback: self.flat_fallback,
-            relax: self.finish_relax,
-            coarse_spacing: self.coarse_spacing,
-            automatic: self.coarse_auto,
-            guided: self.guided,
+            coarseness: self.coarseness,
             axes: self.seam_axes.clone(),
             layers: self.layers,
             move_boundary: self.relax_boundary,
-            tangent: self.tangent_surroundings,
+            tangent: self.tangent(),
             density: self.density,
             inset: self.inset,
             cleanse: self.cleanse_border,
@@ -140,7 +157,6 @@ impl FillRequest {
             prepared: self.prepared,
             moved_rim: !self.initial.is_empty(),
             allow_tris: self.allow_tris,
-            guide: self.guide.clone(),
             density_area: self.density_area,
             hidden_join: self.hidden_border_used,
             floor: self.density_floor,
@@ -150,14 +166,21 @@ impl FillRequest {
 
     /// The target a band fill searches for a Density factor
     /// (`ProjectionStatus.density_search_target`).
-    fn search_target(&self, factor: f64, scan: i32, images: Option<(usize, usize)>) -> f64 {
+    fn search_target(
+        &self,
+        factor: f64,
+        scan: crate::density_inset::Scan,
+        images: Option<crate::density_inset::ImageCounts>,
+    ) -> f64 {
         let (original, offset, denominator) = match (self.density_recovery, images) {
             (None, None) => return factor,
-            (None, Some((total, repeated))) => (total as i64, 0, repeated as f64),
-            (Some((original, offset)), images) => (
-                original,
-                offset,
-                images.map_or((original - offset) as f64, |(_, repeated)| repeated as f64),
+            (None, Some(images)) => (images.total as i64, 0, images.repeated as f64),
+            (Some(recovery), images) => (
+                recovery.original,
+                recovery.offset,
+                images.map_or((recovery.original - recovery.offset) as f64, |images| {
+                    images.repeated as f64
+                }),
             ),
         };
         let count = crate::density_inset::target_count(original.max(0) as usize, factor, scan);
@@ -166,10 +189,10 @@ impl FillRequest {
 }
 
 /// A request's resolved route and the outcome of the stage it resolved to: the band
-/// fill or step, the band or region relaxation, or the disk fill. `failure` is the
-/// exception that ended that stage; Python raises it where it reports that stage. With
-/// the route's goal refusal neither is set. Without a route, `failure` is the exception
-/// that ended route resolution.
+/// fill or step, the band or region relaxation, or the disk fill. `failure` is what
+/// ended that stage; Python raises it where it reports that stage. With the route's goal
+/// refusal neither is set. Without a route, `failure` is the failure that ended route
+/// resolution.
 ///
 /// With Allow Material Boundary Changes, a request that keeps material borders and is
 /// refused is planned again without them: `unconstrained` is that second outcome, which
@@ -178,10 +201,35 @@ impl FillRequest {
 /// `density` is the Density factor the fill searched for and its unit face area when
 /// the request was measured against its surroundings. `finish` is the finishing stage
 /// of the published fill (`region_finish.rs`).
-#[pyclass(frozen, get_all, module = "_analysis")]
 #[derive(Default)]
+pub(crate) struct Planned {
+    route: Option<route::Route>,
+    band_relaxation: Option<crate::region_relax::Completed<crate::band_relax::BandRelaxed>>,
+    regions_relaxation: Option<crate::region_relax::Completed<crate::region_relax::Relaxed>>,
+    band_fill: Option<crate::band_recovery::BandFill>,
+    band_browsed: Option<super::recovery::BandBrowsed>,
+    disk_fill: Option<disk::DiskFilled>,
+    failure: Option<Halt>,
+    unconstrained: Option<Box<Planned>>,
+    density: Option<SearchedDensity>,
+    finish: Option<Finish>,
+    /// The source a Flat or Dome request was planned on.
+    shaped: Option<crate::goal_surface::Shaped>,
+}
+
+/// A fill request's outcome (`Planned`) with what Repair Intersections did first: the
+/// source vertices it moved before the fill was planned, or why it left the source as it
+/// was, in which case the fill went ahead anyway.
+pub(crate) struct Fill {
+    planned: Planned,
+    repaired: Vec<Position>,
+    unrepaired: Option<Fault>,
+}
+
+/// `Fill` as Python receives it: its outcome and every nested outcome carry the repair.
+#[pyclass(frozen, get_all, module = "_analysis")]
 pub(crate) struct Filled {
-    pub route: Option<Py<route::Route>>,
+    pub route: Option<Py<route::Routed>>,
     pub band_relaxation: Option<Py<PyAny>>,
     pub regions_relaxation: Option<Py<PyAny>>,
     pub band_fill: Option<Py<PyAny>>,
@@ -190,106 +238,198 @@ pub(crate) struct Filled {
     pub failure: Option<Py<PyAny>>,
     pub unconstrained: Option<Py<Filled>>,
     /// Count target, unit face area and conversion from count ratios to displayed Density.
-    pub density: Option<(f64, f64, f64)>,
+    pub density: Option<SearchedDensity>,
     pub finish: Option<Py<super::finished::Finish>>,
-    /// The source vertices Repair Intersections moved before the fill was planned.
-    pub repaired: Vec<(usize, Point)>,
+    /// Where a Flat or Dome goal put source vertices before the fill was planned on them.
+    pub shaped: Vec<crate::py_base::PyPosition>,
+    /// The source with those positions, and the surface they lie on.
+    pub shaped_source: Option<Py<PyAny>>,
+    /// The crossing source vertices moved apart before the fill was planned.
+    pub repaired: Vec<crate::py_base::PyPosition>,
     /// Why Repair Intersections left the source as it was; the fill went ahead anyway.
     pub unrepaired: Option<Py<PyAny>>,
+}
+
+crate::py_errors::traversed!(Filled: route, band_relaxation, regions_relaxation, band_fill, band_browsed, disk_fill, failure, unconstrained, unrepaired);
+
+impl Fill {
+    /// This fill as Python receives it. `signals` holds the exception that interrupted a
+    /// Density walk, when one did: it is the interrupted stage's exception.
+    pub(crate) fn into_python(
+        self,
+        py: Python<'_>,
+        signals: &mut crate::py_fill::SignalCheck,
+    ) -> PyResult<Filled> {
+        // One exception object, shared by this outcome and the unconstrained one.
+        let unrepaired = self
+            .unrepaired
+            .map(|fault| super::recovery::exception(py, fault));
+        self.planned
+            .into_python(py, signals, &self.repaired, unrepaired.as_ref())
+    }
+}
+
+impl Planned {
+    fn into_python(
+        self,
+        py: Python<'_>,
+        signals: &mut crate::py_fill::SignalCheck,
+        repaired: &[Position],
+        unrepaired: Option<&Py<PyAny>>,
+    ) -> PyResult<Filled> {
+        let unconstrained = self
+            .unconstrained
+            .map(|planned| -> PyResult<_> {
+                Ok(Py::new(
+                    py,
+                    planned.into_python(py, signals, repaired, unrepaired)?,
+                )?)
+            })
+            .transpose()?;
+        Ok(Filled {
+            route: self
+                .route
+                .map(|route| route.into_pyobject(py).map(Bound::unbind))
+                .transpose()?,
+            band_relaxation: self
+                .band_relaxation
+                .map(|relaxed| relaxed.into_py_any(py))
+                .transpose()?,
+            regions_relaxation: self
+                .regions_relaxation
+                .map(|relaxed| relaxed.into_py_any(py))
+                .transpose()?,
+            band_fill: self
+                .band_fill
+                .map(|fill| crate::py_fill::PyBandFill(fill).into_py_any(py))
+                .transpose()?,
+            band_browsed: self
+                .band_browsed
+                .map(|browsed| browsed.map(crate::py_fill::PyBandFill).into_py_any(py))
+                .transpose()?,
+            disk_fill: self
+                .disk_fill
+                .map(|fill| -> PyResult<_> {
+                    Ok(fill.into_python(py, signals)?.into_any().unbind())
+                })
+                .transpose()?,
+            failure: self.failure.map(|halt| signals.exception(py, halt)),
+            unconstrained,
+            density: self.density,
+            finish: self.finish.map(|finish| Py::new(py, finish)).transpose()?,
+            shaped: self
+                .shaped
+                .as_ref()
+                .map_or_else(Vec::new, |shaped| crate::py_base::to_python(&shaped.moved)),
+            shaped_source: self
+                .shaped
+                .map(|shaped| super::PyRegionContext(shaped.context).into_py_any(py))
+                .transpose()?,
+            repaired: crate::py_base::to_python(repaired),
+            unrepaired: unrepaired.map(|error| error.clone_ref(py)),
+        })
+    }
 }
 
 const EMPTY_BRIDGE: &str = "An empty bridge has no original face count for Density. Choose Adaptive Fill and adjust Coarseness.";
 
 /// Resolve the route of `request` and run the stage it resolves to; with Allow Material
 /// Boundary Changes, plan a refused request again without its material borders
-/// (`patch_plan.rebuild` under Python Code Only).
+/// (`patch_plan.rebuild` under Python Code Only). `material_slots` are the mesh's face
+/// slots when the fill keeps material borders; `browser` carries a Density walk's
+/// scored intervals between steps, whose walk asks `interrupted` once per interval.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill(
     ctx: &RegionContext,
-    py: Python<'_>,
+    interrupted: &mut Interruption<'_>,
     request: FillRequest,
-    select_mode: (bool, bool, bool),
-    maps: &Bound<'_, PyAny>,
-    material_slots: Option<Bound<'_, PyAny>>,
-    browser: Option<PyRefMut<'_, crate::density_inset::DensityBrowser>>,
+    select_mode: crate::region_context::route::SelectMode,
+    maps: MapsInput,
+    material_slots: Option<&[i32]>,
+    browser: Option<&mut DensityBrowser>,
+    started: std::time::Instant,
     seconds: Option<f64>,
-) -> PyResult<Filled> {
+) -> Result<Fill, Fault> {
     request.validate()?;
-    if !crate::budget::valid_seconds(seconds) || request.walk.is_some() != browser.is_some() {
+    if !crate::budget::valid_seconds(seconds)
+        || request.walk.is_some() != browser.is_some()
+        || material_slots.is_some_and(|slots| slots.len() != ctx.flags.hidden.faces.len())
+    {
         return Err(Error::Invalid("Invalid fill request").into());
     }
-    let budget = Budget::start(seconds);
-    let repair = if request.repair_intersections {
-        repair(ctx, py, maps, &budget)?
-    } else {
-        Repair::default()
+    let budget = Budget::since(started, seconds);
+    let Repair {
+        moved,
+        refusal,
+        source,
+    } = match request.repair {
+        Some(reach) => repair(ctx, &maps, reach, &budget)?,
+        None => Repair::default(),
     };
-    // Relax without surroundings publishes the repair alone (`plan_patch` under Python
-    // Code Only).
-    if !repair.moved.is_empty()
+    // Repair Intersections with a Relax without surroundings publishes the repair alone
+    // (`plan_patch` under Python Code Only).
+    if !moved.is_empty()
+        && request.repair == Some(super::untangle::Reach::Around)
         && request.mode == "RELAX"
         && request.layers == 0
         && !request.relax_boundary
     {
-        return Ok(Filled {
-            repaired: repair.moved,
-            ..Filled::default()
+        return Ok(Fill {
+            planned: Planned::default(),
+            repaired: moved,
+            unrepaired: None,
         });
     }
-    let (work, work_maps) = match &repair.source {
-        Some((repaired, maps)) => (repaired, maps.bind(py).clone()),
-        None => (ctx, maps.clone()),
-    };
-    let stamp = |filled: Filled| Filled {
-        repaired: repair.moved.clone(),
-        unrepaired: repair.refusal.as_ref().map(|error| error.clone_ref(py)),
-        ..filled
+    let (work, work_maps) = match &source {
+        Some(RepairedSource { context, maps }) => (context, maps.clone()),
+        None => (ctx, maps),
     };
     let filled = planned(
         work,
         ctx,
-        py,
+        interrupted,
         request.clone(),
         select_mode,
         &work_maps,
         material_slots,
         browser,
         &budget,
-        &stamp,
     );
-    if !request.repair_intersections {
-        return filled;
-    }
-    // A refused plan still reports the repair it was planned on.
-    match filled {
-        Err(error) if refusal(py, error.value(py).as_any()) => Ok(stamp(Filled {
-            failure: Some(error.into_value(py).into_any()),
-            ..Filled::default()
-        })),
-        filled => filled,
-    }
+    let planned = match filled {
+        Ok(planned) => planned,
+        // A refused plan still reports the repair it was planned on.
+        Err(error) if request.repair.is_some() && error.is_refusal() => Planned {
+            failure: Some(error.into()),
+            ..Planned::default()
+        },
+        Err(error) => return Err(error),
+    };
+    Ok(Fill {
+        planned,
+        repaired: moved,
+        unrepaired: refusal,
+    })
 }
 
-/// `fill` on `ctx`, the repaired source when Repair Intersections moved it; `measured`
+/// `fill` on `ctx`, the repaired source when a repair moved it; `measured`
 /// is the source as the user selected it, which the Density reference is measured on.
 #[allow(clippy::too_many_arguments)]
 fn planned(
     ctx: &RegionContext,
     measured: &RegionContext,
-    py: Python<'_>,
+    interrupted: &mut Interruption<'_>,
     request: FillRequest,
-    select_mode: (bool, bool, bool),
-    maps: &Bound<'_, PyAny>,
-    material_slots: Option<Bound<'_, PyAny>>,
-    browser: Option<PyRefMut<'_, crate::density_inset::DensityBrowser>>,
+    select_mode: crate::region_context::route::SelectMode,
+    maps: &MapsInput,
+    material_slots: Option<&[i32]>,
+    browser: Option<&mut DensityBrowser>,
     budget: &Budget,
-    stamp: &dyn Fn(Filled) -> Filled,
-) -> PyResult<Filled> {
+) -> Result<Planned, Fault> {
     let retry = request.material_changes && material_slots.is_some();
     let strict = attempt(
         ctx,
         measured,
-        py,
+        &mut *interrupted,
         request.clone(),
         select_mode,
         maps,
@@ -298,99 +438,99 @@ fn planned(
         budget,
     );
     if !retry {
-        return strict.map(|(filled, _)| stamp(filled));
+        return strict.map(|attempted| attempted.filled);
     }
     let strict = match strict {
-        Ok((filled, false)) => return Ok(stamp(filled)),
-        Ok((filled, true)) => filled,
-        Err(error) if refusal(py, error.value(py).as_any()) => Filled {
-            failure: Some(error.into_value(py).into_any()),
-            ..Filled::default()
+        Ok(Attempted {
+            filled,
+            refusable: false,
+        }) => return Ok(filled),
+        Ok(Attempted { filled, .. }) => filled,
+        Err(error) if error.is_refusal() => Planned {
+            failure: Some(error.into()),
+            ..Planned::default()
         },
         Err(error) => return Err(error),
     };
     // The second plan starts a Density walk afresh, as a new request would.
-    let fresh = request
-        .walk
-        .map(|_| Bound::new(py, crate::density_inset::DensityBrowser::default()))
-        .transpose()?;
+    let mut fresh = request.walk.map(|_| DensityBrowser::default());
     let unconstrained = match attempt(
         ctx,
         measured,
-        py,
+        interrupted,
         request,
         select_mode,
         maps,
         None,
-        fresh.as_ref().map(Bound::borrow_mut),
+        fresh.as_mut(),
         budget,
     ) {
-        Ok((filled, _)) => filled,
-        Err(error) => Filled {
-            failure: Some(error.into_value(py).into_any()),
-            ..Filled::default()
+        Ok(attempted) => attempted.filled,
+        Err(error) => Planned {
+            failure: Some(error.into()),
+            ..Planned::default()
         },
     };
-    Ok(stamp(Filled {
-        unconstrained: Some(Py::new(py, stamp(unconstrained))?),
+    Ok(Planned {
+        unconstrained: Some(Box::new(unconstrained)),
         ..strict
-    }))
+    })
 }
 
-/// Repair Intersections before the fill (`plan_patch` under Python Code Only): the moved
+/// The most of a request's time that a repair inside the patch may take. It is made whether
+/// or not the user asked, so it must leave planning its time.
+/// Python Code Only uses patch_operator.INSIDE_REPAIR_SHARE.
+const INSIDE_REPAIR_SHARE: f64 = 0.2;
+
+/// The repair before the fill (`plan_patch` under Python Code Only): the moved
 /// source vertices, or the refusal that left the source as it was, and the repaired
 /// source with its mirror constraints.
 #[derive(Default)]
 struct Repair {
-    moved: Vec<(usize, Point)>,
-    refusal: Option<Py<PyAny>>,
-    source: Option<(RegionContext, Py<PyAny>)>,
+    moved: Vec<Position>,
+    refusal: Option<Fault>,
+    source: Option<RepairedSource>,
+}
+
+/// The repaired source and the mirror maps bound to it.
+struct RepairedSource {
+    context: RegionContext,
+    maps: MapsInput,
 }
 
 fn repair(
     ctx: &RegionContext,
-    py: Python<'_>,
-    maps: &Bound<'_, PyAny>,
-    budget: &Budget,
-) -> PyResult<Repair> {
-    let members = py
-        .detach(|| repair_members(ctx, budget))
-        .map_err(|problem| problem.exception(py))?;
+    maps: &MapsInput,
+    reach: super::untangle::Reach,
+    outer: &Budget,
+) -> Result<Repair, Fault> {
+    let inside = reach == super::untangle::Reach::Inside;
+    let budget = &if inside {
+        outer.fraction(INSIDE_REPAIR_SHARE)
+    } else {
+        outer.clone()
+    };
+    // The repair inside the patch is optional: running out of its share must not end the fill.
+    let members = repair_members(ctx, outer)?;
     if members.is_empty() {
         return Ok(Repair::default());
     }
     // A repair-only Relax returns before routing, which normally validates the maps.
-    let owned = crate::source_constraints::read_maps(
-        py,
-        maps,
-        &ctx.mesh.topology,
-        ctx.flags.hidden_vertices.len(),
-        budget,
-    )?;
-    let repaired = (|| -> PyResult<Vec<(usize, Point)>> {
-        let moved = super::report(
-            py,
-            py.detach(|| super::untangle::smooth(ctx, &members, budget)),
-        )?;
+    let owned = maps.clone().validated_for(ctx, outer)?;
+    let repaired = (|| -> Result<Vec<Position>, Fault> {
+        let moved = super::report(super::untangle::smooth(ctx, &members, reach, budget))?;
         if owned.is_empty() || moved.is_empty() {
             return Ok(moved);
         }
-        let owner = py.detach(|| {
-            crate::source_constraints::SourceConstraints::from_owned(ctx, owned.clone(), budget)
-        })?;
+        let owner = SourceConstraints::from_owned(ctx, owned.clone(), budget)?;
         // The complete reflected repair, refused if it still crosses or collapses a face.
-        let moved = owner.project(py, moved, true, true, budget.remaining())?;
-        if !moved.is_empty()
-            && !super::report(
-                py,
-                py.detach(|| super::untangle::validate(ctx, &moved, budget)),
-            )?
-        {
+        let moved = owner.project_owned(moved, true, true, budget.remaining())?;
+        if !moved.is_empty() && !super::report(super::untangle::validate(ctx, &moved, budget))? {
             return Err(Problem::vertices(
                 "The mirrored repair still intersects or collapses a face.",
-                moved.iter().map(|&(v, _)| v),
+                moved.iter().map(|p| p.vertex),
             )
-            .exception(py));
+            .into());
         }
         Ok(moved)
     })();
@@ -399,28 +539,27 @@ fn repair(
         Ok(moved) => {
             let repaired = ctx.with_mesh(&ctx.mesh.updated(&moved)?)?;
             let maps = if owned.is_empty() {
-                maps.clone().unbind()
+                maps.clone()
             } else {
-                Py::new(
-                    py,
-                    py.detach(|| {
-                        crate::source_constraints::SourceConstraints::from_owned(
-                            &repaired, owned, budget,
-                        )
-                    })?,
-                )?
-                .into_any()
+                MapsInput::of(&SourceConstraints::from_owned(&repaired, owned, outer)?)
             };
             Ok(Repair {
                 moved,
                 refusal: None,
-                source: Some((repaired, maps)),
+                source: Some(RepairedSource {
+                    context: repaired,
+                    maps,
+                }),
             })
+        }
+        // Planning reports the crossing that a repair inside the patch could not clear.
+        Err(error) if inside && !outer.expired() && (error.is_refusal() || budget.expired()) => {
+            Ok(Repair::default())
         }
         // The allowance permits a repair; its refusal must not cost a fill that planning
         // can make from the selection as it is.
-        Err(error) if refusal(py, error.value(py).as_any()) => Ok(Repair {
-            refusal: Some(error.into_value(py).into_any()),
+        Err(error) if error.is_refusal() => Ok(Repair {
+            refusal: Some(error),
             ..Repair::default()
         }),
         Err(error) => Err(error),
@@ -431,36 +570,42 @@ fn repair(
 /// (bands, else regions with holes), or the selected faces.
 fn repair_members(ctx: &RegionContext, budget: &Budget) -> Result<Vec<usize>, Problem> {
     let selected = || {
-        (0..ctx.flags.selected_faces.len())
-            .filter(|&f| ctx.flags.selected_faces[f] != 0)
+        (0..ctx.flags.selected.faces.len())
+            .filter(|&f| ctx.flags.selected.faces[f] != 0)
             .collect()
     };
     if !route::edges_close_selection(ctx) {
         return Ok(selected());
     }
     let faces: BTreeSet<usize> = match super::bands::selected(ctx, budget, true) {
-        Ok((Some(bands), _)) => bands
+        Ok(super::bands::BandSelection {
+            bands: Some(bands), ..
+        }) => bands
             .iter()
-            .flat_map(|(_, faces)| faces.iter().copied())
+            .flat_map(|crate::region_context::route::Band { faces, .. }| faces.iter().copied())
             .collect(),
-        Ok((None, _)) => match super::selection::selected(ctx, true, false, true, budget) {
-            Ok(resolved) => resolved
-                .iter()
-                .flat_map(|(_, faces)| faces.iter().copied())
-                .collect(),
-            Err(problem) if route::refusal(&problem) => return Ok(selected()),
-            Err(problem) => return Err(problem),
-        },
+        Ok(super::bands::BandSelection { bands: None, .. }) => {
+            match super::selection::selected(ctx, true, false, true, budget) {
+                Ok(resolved) => resolved
+                    .iter()
+                    .flat_map(|crate::region_context::route::Region { faces, .. }| {
+                        faces.iter().copied()
+                    })
+                    .collect(),
+                Err(problem) if route::refusal(&problem) => return Ok(selected()),
+                Err(problem) => return Err(problem),
+            }
+        }
         Err(problem) if route::refusal(&problem) => return Ok(selected()),
         Err(problem) => return Err(problem),
     };
     Ok(faces.into_iter().collect())
 }
-/// Whether Python reports `error` as a refusal (`geometry.CircleRetry`) rather than a
-/// time limit or an internal failure.
-fn refusal(_py: Python<'_>, error: &Bound<'_, PyAny>) -> bool {
-    error.is_instance_of::<crate::errors::SolveError>()
-        || error.is_instance_of::<crate::errors::ReflectionError>()
+
+/// Whether Python reports `halt` as a refusal (`geometry.CircleRetry`) rather than a
+/// time limit, an internal failure or an interruption.
+fn refusal(halt: &Halt) -> bool {
+    matches!(halt, Halt::Failed(fault) if fault.is_refusal())
 }
 
 /// One plan of `request`: its route and stage, and whether Python may report the
@@ -469,103 +614,151 @@ fn refusal(_py: Python<'_>, error: &Bound<'_, PyAny>) -> bool {
 fn attempt(
     ctx: &RegionContext,
     measured: &RegionContext,
-    py: Python<'_>,
+    interrupted: &mut Interruption<'_>,
     mut request: FillRequest,
-    select_mode: (bool, bool, bool),
-    maps: &Bound<'_, PyAny>,
-    material_slots: Option<Bound<'_, PyAny>>,
-    browser: Option<PyRefMut<'_, crate::density_inset::DensityBrowser>>,
+    select_mode: crate::region_context::route::SelectMode,
+    maps: &MapsInput,
+    material_slots: Option<&[i32]>,
+    browser: Option<&mut DensityBrowser>,
     budget: &Budget,
-) -> PyResult<(Filled, bool)> {
-    let slots =
-        |slots: &Option<Bound<'_, PyAny>>| -> PyResult<Option<pyo3::buffer::PyBuffer<i32>>> {
-            slots.as_ref().map(pyo3::buffer::PyBuffer::get).transpose()
-        };
+) -> Result<Attempted, Fault> {
     let requested_goal = request.goal.clone();
-    let found = ctx.route(
-        py,
-        &request.mode,
-        &request.goal,
-        request.flat_fallback,
-        select_mode,
-        (
-            request.guide.is_some(),
-            request.cleanse_border,
-            request.allow_hidden_border,
-            request.prepared,
-            request.layers,
-            request.relax_boundary,
-            request.density.is_some(),
-        ),
+    let found = super::route(
+        ctx,
+        route::Request {
+            mode: &request.mode,
+            goal: &request.goal,
+            select_mode,
+            cleanse: request.cleanse_border,
+            hidden_border: request.allow_hidden_border,
+            prepared: request.prepared,
+            surroundings: request.layers > 0 || request.relax_boundary,
+        },
         maps,
-        slots(&material_slots)?,
         budget.remaining(),
     )?;
-    // The route's decisions: a taken border permits no further border changes, a Flat
-    // fallback drops material curves and a decided goal replaces the requested one.
+    // A taken border permits no further border changes.
     if found.cleansed.is_some() || found.hidden_join {
         request.cleanse_border = false;
         request.allow_boundary_adaptation = false;
     }
     request.hidden_border_used |= found.hidden_join;
-    let material_slots = if found.drop_materials {
-        None
-    } else {
-        material_slots
-    };
     if let Some(refused) = &found.refusal {
-        let refused = refusal(py, refused.bind(py));
-        return Ok((
-            Filled {
-                route: Some(Py::new(py, found)?),
-                ..Filled::default()
+        let refusable = refused.is_refusal();
+        return Ok(Attempted {
+            filled: Planned {
+                route: Some(found),
+                ..Planned::default()
             },
-            refused,
-        ));
+            refusable,
+        });
     }
-    if let Some(goal) = &found.goal {
-        request.goal = goal.0.clone();
-    }
-    let reference = if request.density_reference && requested_goal == "ORIGINAL" {
-        reference(measured, py, &mut request, &found, budget)?
+    let reference = if request.density_reference {
+        reference(measured, &mut request, &found, &requested_goal, budget)?
     } else {
         None
+    };
+    let shaped = match goal_source(ctx, &mut request, &found, maps, budget) {
+        Ok(shaped) => shaped,
+        Err(fault) => {
+            let refusable = fault.is_refusal();
+            return Ok(Attempted {
+                filled: Planned {
+                    route: Some(found),
+                    failure: Some(fault.into()),
+                    ..Planned::default()
+                },
+                refusable,
+            });
+        }
     };
     let outcome = stage(
-        ctx,
-        py,
+        shaped.as_ref().map_or(ctx, |shaped| &shaped.context),
+        interrupted,
         &request,
-        &requested_goal,
         &found,
         maps,
-        slots(&material_slots)?,
+        material_slots,
         browser,
         budget,
         reference,
     );
-    let (outcome, refused, finish) = match outcome {
+    let Staged {
+        filled: outcome,
+        refusable,
+        finish,
+    } = match outcome {
         Ok(result) => result,
-        Err(error) => {
-            let refused = refusal(py, error.value(py).as_any());
-            (
-                Filled {
-                    failure: Some(error.into_value(py).into_any()),
-                    ..Filled::default()
-                },
-                refused,
-                None,
-            )
-        }
+        Err(halt) => Staged {
+            refusable: refusal(&halt),
+            filled: Planned {
+                failure: Some(halt),
+                ..Planned::default()
+            },
+            finish: None,
+        },
     };
-    Ok((
-        Filled {
-            route: Some(Py::new(py, found)?),
-            density: reference.map(|r| (r.factor, r.area / r.scale, r.scale)),
-            finish: finish.map(|finish| Py::new(py, finish)).transpose()?,
+    Ok(Attempted {
+        filled: Planned {
+            route: Some(found),
+            density: reference.map(|r| SearchedDensity {
+                target: r.factor,
+                unit_area: r.area / r.scale,
+                scale: r.scale,
+            }),
+            finish,
+            shaped,
             ..outcome
         },
-        refused,
-    ))
+        refusable,
+    })
+}
+
+/// The source a Flat or Dome request is planned on: its patches moved onto the shape. The
+/// request then follows that surface as it would any other.
+fn goal_source(
+    ctx: &RegionContext,
+    request: &mut FillRequest,
+    found: &route::Route,
+    maps: &MapsInput,
+    budget: &Budget,
+) -> Result<Option<crate::goal_surface::Shaped>, Fault> {
+    if request.goal == "ORIGINAL" {
+        return Ok(None);
+    }
+    let patches: Vec<_> = if found.kind == "BAND" {
+        found
+            .bands
+            .iter()
+            .map(|band| crate::goal_surface::Patch {
+                rims: band.rims.clone(),
+                faces: band.faces.clone(),
+            })
+            .collect()
+    } else {
+        let regions = found.footprints();
+        if crate::region_conform::goal_facts(ctx, &regions, false, budget)?.missing {
+            return Err(Problem::message(crate::region_conform::OPEN_HOLE).into());
+        }
+        regions
+            .into_iter()
+            .map(|region| crate::goal_surface::Patch {
+                rims: vec![region.ring],
+                faces: region.faces.into_iter().collect(),
+            })
+            .collect()
+    };
+    let shaped = crate::goal_surface::shape(
+        ctx,
+        &patches,
+        &request.goal,
+        &request.initial,
+        maps.clone().validated_for(ctx, budget)?,
+        budget,
+    )?;
+    request.tangent_surroundings = Some(request.tangent());
+    request.goal = "ORIGINAL".into();
+    Ok(Some(shaped))
 }
 
 /// Measure a Density request against the faces around the selection
@@ -574,39 +767,64 @@ fn attempt(
 /// station take the face-count target that scale gives.
 fn reference(
     ctx: &RegionContext,
-    py: Python<'_>,
     request: &mut FillRequest,
     found: &route::Route,
+    goal: &str,
     budget: &Budget,
-) -> PyResult<Option<Reference>> {
-    let Some((station, scan)) = request.density else {
+) -> Result<Option<Reference>, Error> {
+    let Some(DensityRequest {
+        factor: station,
+        scan,
+    }) = request.density
+    else {
         return Ok(None);
     };
-    let active: BTreeSet<usize> = match found.kind.as_str() {
-        "BAND" => found
-            .bands
-            .iter()
-            .flat_map(|band| band.1.iter().copied())
-            .collect(),
+    let (active, rims): (BTreeSet<usize>, Vec<&[usize]>) = match found.kind.as_str() {
+        "BAND" => (
+            found
+                .bands
+                .iter()
+                .flat_map(|band| band.faces.iter().copied())
+                .collect(),
+            found
+                .bands
+                .iter()
+                .flat_map(|band| band.rims.iter().map(Vec::as_slice))
+                .collect(),
+        ),
         "RELAX" | "ROUTED" => return Ok(None),
-        _ => found
-            .images
-            .iter()
-            .flat_map(|image| image.1.iter().copied())
-            .collect(),
+        _ => (
+            found
+                .images
+                .iter()
+                .flat_map(|image| image.faces.iter().copied())
+                .collect(),
+            found
+                .images
+                .iter()
+                .map(|image| image.ring.as_slice())
+                .collect(),
+        ),
     };
-    let Some((source, area)) = py.detach(|| ctx.surrounding_density(active.clone(), budget))?
+    // The ends of a flat band can face each other, so only a patch has an area inside its rim.
+    let flat = goal == "FLAT" && found.kind != "BAND";
+    let Some(crate::region_context::SurroundingDensity {
+        area: source,
+        reference: area,
+    }) = ctx.surrounding_density(active.clone(), &rims, flat, budget)?
     else {
         return Ok(None);
     };
     let count = active.len();
     let scale = area * count as f64 / source;
-    let factor = count_target(station, scale, count, scan == 0);
-    request.density = Some((factor, scan));
+    let factor = count_target(station, scale, count, scan == Scan::Exact);
+    request.density = Some(DensityRequest { factor, scan });
     request.density_area = Some(area / scale);
     if let Some(walk) = &mut request.walk {
-        walk.0 = factor;
-        walk.2 = walk.2.map(|known| count_target(known, scale, count, false));
+        walk.station = factor;
+        walk.known = walk
+            .known
+            .map(|known| count_target(known, scale, count, false));
     }
     Ok(Some(Reference {
         scale,
@@ -621,59 +839,67 @@ fn reference(
 #[allow(clippy::too_many_arguments)]
 fn stage(
     ctx: &RegionContext,
-    py: Python<'_>,
+    interrupted: &mut Interruption<'_>,
     request: &FillRequest,
-    requested_goal: &str,
     found: &route::Route,
-    maps: &Bound<'_, PyAny>,
-    slots: Option<pyo3::buffer::PyBuffer<i32>>,
-    browser: Option<PyRefMut<'_, crate::density_inset::DensityBrowser>>,
+    maps: &MapsInput,
+    slots: Option<&[i32]>,
+    browser: Option<&mut DensityBrowser>,
     budget: &Budget,
     reference: Option<Reference>,
-) -> PyResult<(Filled, bool, Option<Finish>)> {
+) -> Result<Staged, Halt> {
     let finishing = request.finish.as_ref().map(|finish| Finishes {
         request: finish,
         reference,
-        original_disabled: found.goal.as_ref().is_some_and(|goal| goal.4),
-        scan: request.density.map_or(0, |density| density.1),
+        scan: request.density.map_or(Scan::Exact, |density| density.scan),
         inset: request.inset,
     });
-    let regions = || -> Vec<(Vec<usize>, BTreeSet<usize>)> {
+    let regions = || -> Vec<crate::region_context::RegionFaces> {
         found
             .regions
             .iter()
-            .map(|(ring, faces)| (ring.clone(), faces.iter().copied().collect()))
+            .map(|crate::region_context::route::Region { ring, faces }| {
+                crate::region_context::RegionFaces {
+                    ring: ring.clone(),
+                    faces: faces.iter().copied().collect(),
+                }
+            })
             .collect()
+    };
+    let relaxed = |relaxed| Staged {
+        filled: Planned {
+            regions_relaxation: Some(relaxed),
+            ..Planned::default()
+        },
+        refusable: false,
+        finish: None,
     };
     match found.kind.as_str() {
         // The band and its surroundings relax in one call.
-        "BAND" if request.mode == "RELAX" => ctx
-            .relax_band_complete(
-                py,
+        "BAND" if request.mode == "RELAX" => {
+            let relaxed = super::relax_band_complete(
+                ctx,
                 found.bands.clone(),
                 maps,
                 request.initial.clone(),
-                requested_goal,
                 request.recording,
                 request.layers,
                 request.relax_boundary,
-                requested_goal != "FLAT",
+                request.tangent(),
                 budget.remaining(),
-            )?
-            .into_py_any(py)
-            .map(|relaxed| {
-                (
-                    Filled {
-                        band_relaxation: Some(relaxed),
-                        ..Filled::default()
-                    },
-                    false,
-                    None,
-                )
-            }),
+            )?;
+            Ok(Staged {
+                filled: Planned {
+                    band_relaxation: Some(relaxed),
+                    ..Planned::default()
+                },
+                refusable: false,
+                finish: None,
+            })
+        }
         "BAND" => band(
             ctx,
-            py,
+            interrupted,
             request,
             found,
             maps,
@@ -681,119 +907,95 @@ fn stage(
             browser,
             budget,
             finishing.as_ref(),
-        ),
+        )
+        .map_err(|halt| crossed_band(ctx, found, budget, halt)),
         // A face-stepped outline: its regions follow existing edges, not the selection.
-        "ROUTED" => untangled(
+        "ROUTED" => Ok(relaxed(untangled(
             ctx,
-            py,
             &found.regions,
             budget,
-            ctx.relax_complete(
-                py,
+            super::relax_complete(
+                ctx,
                 regions(),
                 Vec::new(),
                 maps,
-                requested_goal,
-                None,
                 request.layers,
                 request.relax_boundary,
                 request.tangent(),
                 budget.remaining(),
                 true,
             ),
-        )?
-        .into_py_any(py)
-        .map(|relaxed| {
-            (
-                Filled {
-                    regions_relaxation: Some(relaxed),
-                    ..Filled::default()
-                },
-                false,
-                None,
-            )
-        }),
-        "RELAX" => untangled(
+        )?)),
+        "RELAX" => Ok(relaxed(untangled(
             ctx,
-            py,
             &found.regions,
             budget,
-            ctx.relax_complete(
-                py,
+            super::relax_complete(
+                ctx,
                 regions(),
                 request.initial.clone(),
                 maps,
-                &request.goal,
-                request.guide.as_ref(),
                 request.layers,
                 request.relax_boundary,
                 request.tangent(),
                 budget.remaining(),
                 false,
             ),
-        )?
-        .into_py_any(py)
-        .map(|relaxed| {
-            (
-                Filled {
-                    regions_relaxation: Some(relaxed),
-                    ..Filled::default()
-                },
-                false,
-                None,
-            )
-        }),
+        )?)),
         _ => {
-            let mut filled = ctx.fill_disk(
-                py,
+            let mut filled = super::fill_disk(
+                ctx,
+                interrupted,
                 found.regions.clone(),
                 found.images.clone(),
                 maps,
-                slots,
+                slots.map(<[i32]>::to_vec),
                 request.disk(),
                 browser,
                 budget.remaining(),
             )?;
-            let refused = disk_refused(py, &filled);
+            let refused = disk_refused(&filled);
             let finish = match &finishing {
                 Some(finishing) => super::recovery::disk::finish(
                     ctx,
-                    py,
                     &mut filled,
                     budget,
-                    |source, phase, moved, records, surface, disabled, counts, sizes| {
+                    |source, phase, moved, records, surface, allowances, counts, sizes| {
                         finishing.run(
-                            source, phase, moved, records, surface, disabled, counts, sizes, budget,
+                            source, phase, moved, records, surface, allowances, counts, sizes,
+                            budget,
                         )
                     },
                 )?,
                 None => None,
             };
-            Ok((
-                Filled {
-                    disk_fill: Some(filled.into_py_any(py)?),
-                    ..Filled::default()
+            Ok(Staged {
+                filled: Planned {
+                    disk_fill: Some(filled),
+                    ..Planned::default()
                 },
-                refused,
+                refusable: refused,
                 finish,
-            ))
+            })
         }
     }
 }
-
 /// The finishing stage a request asks for, with what its route and Density
 /// measurement decided (`region_finish.rs`).
 struct Finishes<'a> {
     request: &'a FinishRequest,
     reference: Option<Reference>,
-    original_disabled: bool,
-    scan: i32,
+    scan: crate::density_inset::Scan,
     inset: bool,
 }
 
 /// One record of a composed fill to finish: its donor faces, the material slots of its
 /// created faces and whether it is the user's copy.
-pub(crate) type FinishRecord = (BTreeSet<usize>, Option<Vec<i32>>, bool);
+pub(crate) struct FinishRecord {
+    pub donors: BTreeSet<usize>,
+    pub slots: Option<Vec<i32>>,
+    pub selected: bool,
+}
 
 impl Finishes<'_> {
     /// Finish the fill composed on `phase` from `source`. `counts` are its original and
@@ -803,24 +1005,28 @@ impl Finishes<'_> {
         &self,
         source: &RegionContext,
         phase: &RegionContext,
-        moved: Vec<(usize, crate::Point)>,
+        moved: Vec<crate::Position>,
         records: Vec<FinishRecord>,
-        surface: (Option<(f64, f64)>, bool),
-        disabled: bool,
-        counts: Option<(usize, usize)>,
-        sizes: Option<((f64, f64), (f64, f64))>,
+        surface: super::finished::SurfaceFit,
+        allowances: usize,
+        counts: Option<crate::density_inset::FaceCounts>,
+        sizes: Option<crate::density_inset::SizeChange>,
         budget: &Budget,
     ) -> Result<Finish, super::Problem> {
         let density = self.reference.map(|reference| {
             // `ProjectionStatus.fitted_density` before the reference is recorded.
             let target = match counts {
-                Some((original, made)) if self.inset && original > 0 && self.scan != 0 => {
-                    made as f64 / original as f64 * reference.scale
+                Some(counts) if self.inset && counts.original > 0 && self.scan != Scan::Exact => {
+                    counts.made as f64 / counts.original as f64 * reference.scale
                 }
                 _ => reference.station,
             };
             super::finished::DensityCheck {
-                reference: (reference.scale, target, reference.area),
+                reference: super::finished::DensityReference {
+                    scale: reference.scale,
+                    target,
+                    area: reference.area,
+                },
                 counts: counts.into_iter().collect(),
                 sizes: sizes.into_iter().collect(),
             }
@@ -831,8 +1037,8 @@ impl Finishes<'_> {
                 phase,
                 moved,
                 records,
-                original_disabled: self.original_disabled || disabled,
                 surface,
+                allowances,
                 density,
             },
             self.request,
@@ -844,22 +1050,20 @@ impl Finishes<'_> {
 /// Whether Python may report a disk fill as a refusal (`batch_rebuild.engine_disk`): a
 /// refused stage, a search with no winner that was not cut short, or a Density step
 /// that found no stop before its time ran out.
-fn disk_refused(py: Python<'_>, filled: &super::recovery::disk::DiskFilled) -> bool {
-    if let Some((_, error)) = &filled.6 {
-        return refusal(py, error.bind(py));
+fn disk_refused(filled: &super::recovery::disk::DiskFilled) -> bool {
+    use super::recovery::disk::{Outcome, StageFailure};
+    if let Outcome::Failed(StageFailure { error, .. }) = &filled.outcome {
+        return matches!(error, crate::density_inset::Halt::Failed(error) if error.is_refusal());
     }
-    if let Some((chosen, bounded, _, _, _, _, expired, _)) = &filled.5 {
-        return chosen.is_none() && !bounded && !expired;
+    if let Outcome::Browsed(step) = &filled.outcome {
+        return step.chosen.is_none() && !step.bounded && !step.expired;
     }
-    filled.4.as_ref().is_some_and(|solved| {
-        let (winner, limited, refused) = (&solved.0, solved.1, &solved.3);
+    filled.solved().is_some_and(|solved| {
+        let (winner, limited, refused) = (&solved.winner, solved.limited, solved.refusal());
         winner.is_none()
             && match refused {
                 Some(error) => {
-                    let error = error.bind(py);
-                    error.is_instance_of::<crate::errors::ReflectionError>()
-                        || error.is_instance_of::<crate::errors::SolveError>()
-                            && !(limited && filled.3)
+                    error.is_reflection() || error.is_solve() && !(limited && filled.changes)
                 }
                 None => !limited,
             }
@@ -871,69 +1075,86 @@ fn disk_refused(py: Python<'_>, filled: &super::recovery::disk::DiskFilled) -> b
 /// unselected face names their corners. Otherwise the relaxation's own refusal stands.
 fn untangled<T>(
     ctx: &RegionContext,
-    py: Python<'_>,
-    regions: &[(Vec<usize>, Vec<usize>)],
+    regions: &[crate::region_context::route::Region],
     budget: &Budget,
-    relaxed: PyResult<T>,
-) -> PyResult<T> {
+    relaxed: Result<T, Fault>,
+) -> Result<T, Fault> {
     let error = match relaxed {
-        Err(error)
-            if crate::errors::reasons(py, &error) & crate::errors::reason::RELAX_INTERSECTION
-                != 0 =>
-        {
-            error
-        }
+        Err(error) if error.reasons() & crate::errors::reason::RELAX_INTERSECTION != 0 => error,
         relaxed => return relaxed,
     };
-    for (_, faces) in regions {
+    for crate::region_context::route::Region { faces, .. } in regions {
         let members: BTreeSet<usize> = faces.iter().copied().collect();
-        let found = py.detach(|| {
-            crate::region_context::untangle::crossing_evidence(
-                ctx,
-                &members,
-                "Relax Patch could not untangle the surface.",
-                budget,
-            )
-        })?;
+        let found = crate::region_context::untangle::crossing_evidence(
+            ctx,
+            &members,
+            "Relax Patch could not untangle the surface.",
+            budget,
+        )?;
         if let Some(problem) = found {
-            return Err(problem.exception(py));
+            return Err(problem.into());
         }
     }
     Err(error)
+}
+
+/// A band's refusal, or the faces of the band that already intersect in the input, when any
+/// do: those are the reason to report and repair, as for a disk (`region_disk::crossing_refusal`).
+fn crossed_band(ctx: &RegionContext, found: &route::Route, budget: &Budget, halt: Halt) -> Halt {
+    if !matches!(&halt, Halt::Failed(fault) if fault.is_refusal() && !fault.is_reflection()) {
+        return halt;
+    }
+    for band in &found.bands {
+        let members: BTreeSet<usize> = band.faces.iter().copied().collect();
+        // An expired check leaves the established refusal.
+        if let Ok(Some(problem)) =
+            crate::region_context::untangle::crossing_evidence(ctx, &members, "", budget)
+        {
+            return problem.into();
+        }
+    }
+    halt
 }
 
 /// Fill the first band and its distinct mirrored copies, or take one Density step on it.
 #[allow(clippy::too_many_arguments)]
 fn band(
     ctx: &RegionContext,
-    py: Python<'_>,
+    interrupted: &mut Interruption<'_>,
     request: &FillRequest,
     found: &route::Route,
-    maps: &Bound<'_, PyAny>,
-    slots: Option<pyo3::buffer::PyBuffer<i32>>,
-    browser: Option<PyRefMut<'_, crate::density_inset::DensityBrowser>>,
+    maps: &MapsInput,
+    slots: Option<&[i32]>,
+    browser: Option<&mut DensityBrowser>,
     budget: &Budget,
     finishing: Option<&Finishes<'_>>,
-) -> PyResult<(Filled, bool, Option<Finish>)> {
-    let (rings, faces) = found
+) -> Result<Staged, Halt> {
+    let crate::region_context::route::Band { rims: rings, faces } = found
         .bands
         .first()
         .ok_or(Error::Invalid("A band route has no band"))?;
     if faces.is_empty() && request.density.is_some() {
-        return Err(super::Problem::message(EMPTY_BRIDGE).exception(py));
+        return Err(Problem::message(EMPTY_BRIDGE).into());
     }
     let rim: Vec<usize> = rings.iter().flatten().copied().collect();
     let own: BTreeSet<usize> = rim.iter().copied().collect();
     let siblings: BTreeMap<BTreeSet<usize>, &Vec<usize>> = found
         .bands
         .iter()
-        .map(|(rings, faces)| (rings.iter().flatten().copied().collect(), faces))
+        .map(
+            |crate::region_context::route::Band { rims: rings, faces }| {
+                (rings.iter().flatten().copied().collect(), faces)
+            },
+        )
         .collect();
     let mut seen = vec![own.clone()];
     let mut copies = Vec::new();
     let mut masks = Vec::new();
-    for (mask, pairs) in &found.reflected {
-        let mapping: BTreeMap<usize, usize> = pairs.iter().copied().collect();
+    for crate::region_context::route::ReflectedRim {
+        mask,
+        images: mapping,
+    } in &found.reflected
+    {
         let target: BTreeSet<usize> = mapping.values().copied().collect();
         if target == own {
             masks.push(*mask);
@@ -955,84 +1176,104 @@ fn band(
             .ok_or(Error::Invalid("A reflected band has no copy"))?;
         let mut region = (*region).clone();
         region.sort_unstable();
-        copies.push((*mask, mirrored, region));
+        copies.push(route::BandCopy {
+            mask: *mask,
+            rims: mirrored,
+            faces: region,
+        });
         seen.push(target);
     }
     let mut sorted = faces.clone();
     sorted.sort_unstable();
-    let band = (rings.clone(), sorted);
-    let style = (request.mode.clone(), request.loops, slots);
+    let band = route::Band {
+        rims: rings.clone(),
+        faces: sorted,
+    };
+    let style = route::StyleRequest {
+        mode: request.mode.clone(),
+        loops: request.loops,
+        slots: slots.map(<[i32]>::to_vec),
+    };
     // The Density image counts of the band and its copies (`set_density_images`).
     let images = request.density.and_then(|_| {
-        let counts: Vec<usize> = found.bands.iter().map(|(_, faces)| faces.len()).collect();
+        let counts: Vec<usize> = found
+            .bands
+            .iter()
+            .map(|crate::region_context::route::Band { faces, .. }| faces.len())
+            .collect();
         let total: usize = counts.iter().sum();
         let repeated = faces.len() * counts.len();
-        (repeated != 0 && total != repeated).then_some((total, repeated))
+        (repeated != 0 && total != repeated).then_some(ImageCounts { total, repeated })
     });
     if let (Some(browser), Some(walk)) = (browser, request.walk) {
-        let browsed = ctx.browse_band(
-            py,
+        let mut browsed = super::browse_band(
+            ctx,
+            interrupted,
             browser,
             band,
             copies,
             request.initial.clone(),
             masks,
-            &request.goal,
             request.seam_axes.clone(),
             request.allow_tris,
-            request.finish_relax,
             request.layers,
             request.relax_boundary,
             request.tangent(),
             maps,
             walk,
-            (
-                !request.cleanse_border && !request.allow_boundary_adaptation,
-                request.density_floor,
-            ),
+            crate::band_recovery::DensityFloor {
+                fixed_border: !request.cleanse_border && !request.allow_boundary_adaptation,
+                floor: request.density_floor,
+            },
             images,
+            request.density_area,
             style,
             budget.remaining(),
         )?;
-        let mut browsed = browsed;
-        let (stopless, bounded, expired) = (browsed.0.is_none(), browsed.1, browsed.6);
-        let finish = match (finishing, browsed.0.as_mut()) {
-            (Some(finishing), Some((_, filled))) => {
-                Some(finish_band(ctx, py, filled, finishing, budget)?)
+        let refused = browsed.chosen.is_none() && !browsed.bounded && !browsed.expired;
+        let finish = match (finishing, browsed.chosen.as_mut()) {
+            (Some(finishing), Some(chosen)) => {
+                Some(finish_band(ctx, &mut chosen.fill, finishing, budget)?)
             }
             _ => None,
         };
-        return Ok((
-            Filled {
-                band_browsed: Some(browsed.into_py_any(py)?),
-                ..Filled::default()
+        return Ok(Staged {
+            filled: Planned {
+                band_browsed: Some(browsed),
+                ..Planned::default()
             },
-            stopless && !bounded && !expired,
+            refusable: refused,
             finish,
-        ));
+        });
     }
-    let (scan, density, measure) = match request.density {
-        Some((factor, scan)) => (
+    let (scan, density, coarseness, measure) = match request.density {
+        Some(DensityRequest { factor, scan }) => (
             scan,
-            request.search_target(factor, scan, images),
-            Some((request.inset && factor < 1., factor)),
+            crate::fill_options::FaceTarget::source(request.search_target(factor, scan, images)),
+            Coarseness::Level(crate::fill_options::Level::Spacing(1)),
+            Some(crate::band_recovery::DensityMeasure {
+                fine_end: request.inset && factor < 1.,
+            }),
         ),
-        None if request.coarse_auto => (0, 1., None),
-        None => (0, 1. / request.coarse_spacing.max(1) as f64, None),
+        None => (
+            Scan::Exact,
+            crate::fill_options::FaceTarget::BORDER,
+            request.coarseness,
+            None,
+        ),
     };
-    let mut filled = ctx.fill_band(
-        py,
+    let mut filled = super::fill_band(
+        ctx,
         band,
         copies,
         request.initial.clone(),
         masks,
         density,
-        &request.goal,
+        coarseness,
         request.seam_axes.clone(),
         request.allow_tris,
         request.inset,
         scan,
-        request.finish_relax,
         request.layers,
         request.relax_boundary,
         request.tangent(),
@@ -1042,68 +1283,64 @@ fn band(
         budget.remaining(),
     )?;
     let finish = finishing
-        .map(|finishing| finish_band(ctx, py, &mut filled, finishing, budget))
+        .map(|finishing| finish_band(ctx, &mut filled, finishing, budget))
         .transpose()?;
-    Ok((
-        Filled {
-            band_fill: Some(filled.into_py_any(py)?),
-            ..Filled::default()
+    Ok(Staged {
+        filled: Planned {
+            band_fill: Some(filled),
+            ..Planned::default()
         },
-        false,
+        refusable: false,
         finish,
-    ))
+    })
 }
 
-/// Finish a band fill and publish the positions Relax Interior gave it with its own.
+/// Finish a band fill and publish the positions the finish gave it with its own.
 fn finish_band(
     ctx: &RegionContext,
-    py: Python<'_>,
-    filled: &mut crate::disk_input::recovery::BandFill,
+    filled: &mut crate::band_recovery::BandFill,
     finishing: &Finishes<'_>,
     budget: &Budget,
-) -> PyResult<Finish> {
-    let phase = &filled.0.6;
+) -> Result<Finish, Problem> {
+    let phase = filled.composition.context_ref();
     let created = phase
         .origin
         .as_ref()
         .map_or(0, |origin| origin.created.iter().map(Vec::len).sum());
     let records: Vec<FinishRecord> = filled
-        .2
+        .records
         .iter()
-        .map(|record| {
-            (
-                record.1.iter().copied().collect(),
-                filled.6.1.clone(),
-                record.7,
-            )
+        .map(|record| FinishRecord {
+            donors: record.faces.iter().copied().collect(),
+            slots: filled.choices.slots.clone(),
+            selected: record.selected,
         })
         .collect();
-    let original: usize = filled.2.iter().map(|record| record.1.len()).sum();
-    let sizes = filled.3;
-    let moved = filled.1.clone();
-    let mut finish = py
-        .detach(|| {
-            finishing.run(
-                ctx,
-                phase,
-                moved,
-                records,
-                (None, false),
-                false,
-                Some((original, created)),
-                sizes,
-                budget,
-            )
-        })
-        .map_err(|problem| problem.exception(py))?;
-    filled.1.extend(finish.moved.iter().copied());
+    let original: usize = filled.records.iter().map(|record| record.faces.len()).sum();
+    let (sizes, surface) = (filled.sizes, filled.surface);
+    let moved = filled.moved.clone();
+    let mut finish = finishing.run(
+        ctx,
+        phase,
+        moved,
+        records,
+        surface,
+        0,
+        Some(crate::density_inset::FaceCounts {
+            original,
+            made: created,
+        }),
+        sizes,
+        budget,
+    )?;
+    filled.moved.extend(finish.moved.iter().copied());
     finish.record(
         phase,
-        &filled.1,
+        &filled.moved,
         crate::candidate_audit::Evidence(
-            crate::candidate_audit::Journal::parents(&filled.2).collect(),
+            crate::recovery_disk::record_parents(&filled.records).collect(),
         ),
-        filled.6.1.as_deref().unwrap_or_default(),
+        filled.choices.slots.as_deref().unwrap_or_default(),
         budget,
     );
     Ok(finish)

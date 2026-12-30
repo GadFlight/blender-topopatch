@@ -18,14 +18,13 @@ class Incompatible(Exception):
 
 
 def extend_map(rim: Sequence[int], count: int, faces: Sequence[Sequence[int]],
-               check: Callable[[],None]) -> tuple[int,...] | None:
+               check: Callable[[],None], *, band_mask: int | None = None) -> tuple[int,...] | None:
     """Extend the rim pairing `rim[i]` through the face cycles to every vertex.
 
     One axis reverses the rim's direction and two keep it. Returns None where the walk
     cannot decide (no consistent rim direction, an uncovered component) and raises
     `Incompatible` on a contradiction.
     """
-    unset=-1
     check()
     boundary=len(rim)
     if boundary<3 or boundary>count or any(v>=boundary for v in rim):
@@ -40,31 +39,36 @@ def extend_map(rim: Sequence[int], count: int, faces: Sequence[Sequence[int]],
             if edge in edges:
                 return None
             edges[edge]=index,corner
-    image=[unset]*count
-    source=[unset]*count
+    image: dict[int,int]={}
+    source: dict[int,int]={}
     for vertex,other in enumerate(rim):
-        if source[other]!=unset:
+        if other in source:
             return None
         image[vertex]=other
         source[other]=vertex
     def turns(forward: bool) -> bool:
         return all(((rim[v]+1)%boundary==rim[(v+1)%boundary]) if forward
                    else ((rim[(v+1)%boundary]+1)%boundary==rim[v]) for v in range(boundary))
-    reversed_=turns(False)
-    if not reversed_ and not turns(True):
+    reversed_=turns(False) if band_mask is None else band_mask.bit_count()%2 == 1
+    if band_mask is None and not reversed_ and not turns(True):
         return None
-    face_image=[unset]*len(faces)
-    face_source=[unset]*len(faces)
+    face_image: dict[int,int]={}
+    face_source: dict[int,int]={}
     pending: list[tuple[int,int]]=[]
-    for vertex in range(boundary):
-        following=(vertex+1)%boundary
-        match (vertex,following) in edges,(following,vertex) in edges:
-            case True,False:
-                pending.append((vertex,following))
-            case False,True:
-                pending.append((following,vertex))
-            case _:
-                return None
+    if band_mask is not None:
+        pending = [(a,b) for a,b in edges if (b,a) not in edges]
+        if len(pending)!=boundary or any(max(a,b)>=boundary for a,b in pending):
+            return None
+    else:
+        for vertex in range(boundary):
+            following=(vertex+1)%boundary
+            match (vertex,following) in edges,(following,vertex) in edges:
+                case True,False:
+                    pending.append((vertex,following))
+                case False,True:
+                    pending.append((following,vertex))
+                case _:
+                    return None
     while pending:
         check()
         edge=pending.pop()
@@ -74,9 +78,9 @@ def extend_map(rim: Sequence[int], count: int, faces: Sequence[Sequence[int]],
         if found is None:
             raise Incompatible
         other,start=found
-        if face_image[face]==other:
+        if face_image.get(face)==other:
             continue
-        if face_image[face]!=unset or face_source[other]!=unset:
+        if face in face_image or other in face_source:
             raise Incompatible
         face_image[face]=other
         face_source[other]=face
@@ -87,16 +91,18 @@ def extend_map(rim: Sequence[int], count: int, faces: Sequence[Sequence[int]],
             to=size+1-step if reversed_ else step
             vertex=faces[face][(corner+step)%size]
             mapped=faces[other][(start+to)%size]
-            if image[vertex]==unset and source[mapped]==unset:
+            if vertex not in image and mapped not in source:
                 image[vertex]=mapped
                 source[mapped]=vertex
-            elif image[vertex]!=mapped:
+            elif image.get(vertex)!=mapped:
                 raise Incompatible
         for side in range(1,size):
             twin=faces[face][(corner+side+1)%size],faces[face][(corner+side)%size]
             if twin in edges:
                 pending.append(twin)
-    return None if unset in image or unset in face_image else tuple(image)
+    if len(image)!=count or len(face_image)!=len(faces):
+        return None
+    return tuple(image[v] for v in range(count))
 
 
 def coordinates(points: Sequence[Vector]) -> tuple[Point,...]:

@@ -6,32 +6,29 @@ use crate::{
     vector::{mathutils_length, sub},
 };
 use std::collections::{BTreeMap, BTreeSet};
-type Graph = BTreeMap<usize, BTreeSet<usize>>;
-#[cfg(test)]
-#[path = "../../tests/native_path_selection.rs"]
-mod tests;
+pub type Graph = BTreeMap<usize, BTreeSet<usize>>;
 type Regions = selection::Resolved;
 struct Selected {
     vertices: BTreeSet<usize>,
-    edges: BTreeSet<usize>,
-    faces: BTreeSet<usize>,
+    pub edges: BTreeSet<usize>,
+    pub faces: BTreeSet<usize>,
     neighbors: Graph,
     complete: bool,
 }
 fn selected(ctx: &RegionContext, budget: &Budget) -> Result<Selected, Problem> {
     ctx.prepare(budget)?;
-    let vertices: BTreeSet<_> = (0..ctx.flags.hidden_vertices.len())
-        .filter(|&v| ctx.flags.selected_vertices[v] != 0 && ctx.flags.hidden_vertices[v] == 0)
+    let vertices: BTreeSet<_> = (0..ctx.flags.hidden.vertices.len())
+        .filter(|&v| ctx.flags.selected.vertices[v] != 0 && ctx.flags.hidden.vertices[v] == 0)
         .collect();
-    let edges: BTreeSet<_> = (0..ctx.flags.hidden_edges.len())
+    let edges: BTreeSet<_> = (0..ctx.flags.hidden.edges.len())
         .filter(|&e| {
-            ctx.flags.selected_edges[e] != 0
-                && ctx.flags.hidden_edges[e] == 0
+            ctx.flags.selected.edges[e] != 0
+                && ctx.flags.hidden.edges[e] == 0
                 && ctx.ends(e).iter().all(|v| vertices.contains(v))
         })
         .collect();
-    let faces = (0..ctx.flags.hidden_faces.len())
-        .filter(|&f| ctx.flags.selected_faces[f] != 0 && ctx.flags.hidden_faces[f] == 0)
+    let faces = (0..ctx.flags.hidden.faces.len())
+        .filter(|&f| ctx.flags.selected.faces[f] != 0 && ctx.flags.hidden.faces[f] == 0)
         .collect();
     let mut neighbors: Graph = vertices.iter().map(|&v| (v, BTreeSet::new())).collect();
     for &e in &edges {
@@ -58,7 +55,7 @@ fn selected(ctx: &RegionContext, budget: &Budget) -> Result<Selected, Problem> {
             .collect();
         for f in touched {
             budget.check()?;
-            if ctx.flags.hidden_faces[f] != 0 {
+            if ctx.flags.hidden.faces[f] != 0 {
                 continue;
             }
             let corners: Vec<_> = ctx
@@ -82,24 +79,12 @@ fn selected(ctx: &RegionContext, budget: &Budget) -> Result<Selected, Problem> {
     })
 }
 fn components(graph: &Graph, budget: &Budget) -> Result<Vec<BTreeSet<usize>>, Problem> {
-    let mut pending: BTreeSet<_> = graph.keys().copied().collect();
-    let mut result = Vec::new();
-    while let Some(&seed) = pending.first() {
-        let mut reached = BTreeSet::from([seed]);
-        let mut stack = vec![seed];
-        pending.remove(&seed);
-        while let Some(v) = stack.pop() {
-            budget.check()?;
-            for &other in &graph[&v] {
-                if pending.remove(&other) {
-                    reached.insert(other);
-                    stack.push(other);
-                }
-            }
-        }
-        result.push(reached);
-    }
-    Ok(result)
+    let members = graph.keys().copied().collect();
+    Ok(crate::region_context::groups(
+        members,
+        budget,
+        |v, reach| graph[&v].iter().copied().for_each(reach),
+    )?)
 }
 fn face_neighbors(
     ctx: &RegionContext,
@@ -189,7 +174,7 @@ fn simple(
     }
     Ok(chain)
 }
-fn closed(
+pub fn closed(
     vertices: &BTreeSet<usize>,
     graph: &Graph,
     budget: &Budget,
@@ -206,10 +191,13 @@ fn closed(
         .unwrap();
     let mut rest = vertices.clone();
     rest.remove(&start);
-    let mut pending = vec![(vec![start], rest)];
+    let mut pending = vec![Partial {
+        path: vec![start],
+        remaining: rest,
+    }];
     let mut found = None;
     let mut trials = 0;
-    while let Some((path, remaining)) = pending.pop() {
+    while let Some(Partial { path, remaining }) = pending.pop() {
         budget.check()?;
         trials += 1;
         if trials > 10000 {
@@ -242,12 +230,21 @@ fn closed(
             {
                 let mut path = path.clone();
                 path.push(v);
-                pending.push((path, rest));
+                pending.push(Partial {
+                    path,
+                    remaining: rest,
+                });
             }
         }
     }
     found.ok_or_else(||Problem::message("The selected corners do not define a closed face-stepped outline through every selected vertex. Complete the border or select its faces."))
 }
+/// A route under construction and the selected vertices it has yet to visit.
+struct Partial {
+    path: Vec<usize>,
+    remaining: BTreeSet<usize>,
+}
+
 fn covering(
     start: usize,
     vertices: &BTreeSet<usize>,
@@ -256,11 +253,14 @@ fn covering(
 ) -> Result<Vec<Vec<usize>>, Problem> {
     let mut remaining = vertices.clone();
     remaining.remove(&start);
-    let mut pending = vec![(vec![start], remaining)];
+    let mut pending = vec![Partial {
+        path: vec![start],
+        remaining,
+    }];
     let mut routes = Vec::new();
     let mut branches = 0;
     let mut steps = 0;
-    while let Some((path, remaining)) = pending.pop() {
+    while let Some(Partial { path, remaining }) = pending.pop() {
         steps += 1;
         if steps % 64 == 0 {
             budget.check()?;
@@ -286,7 +286,10 @@ fn covering(
             {
                 let mut path = path.clone();
                 path.push(v);
-                pending.push((path, rest));
+                pending.push(Partial {
+                    path,
+                    remaining: rest,
+                });
                 extended += 1;
             }
         }
@@ -330,8 +333,8 @@ fn filled_boundary(
     if facts
         .vertices
         .iter()
-        .any(|&v| ctx.flags.hidden_vertices[v] != 0)
-        || facts.edges.iter().any(|&e| ctx.flags.hidden_edges[e] != 0)
+        .any(|&v| ctx.flags.hidden.vertices[v] != 0)
+        || facts.edges.iter().any(|&e| ctx.flags.hidden.edges[e] != 0)
     {
         return Err(Problem::message(
             "Hidden geometry touches this repair area. Topopatch will not change faces you cannot see. Reveal them with Alt+H if they should be repaired too.",
@@ -349,9 +352,11 @@ fn filled_boundary(
             bad,
         ));
     }
-    if ctx.components(&chosen.faces, budget)?.len() != 1 {
-        return Err(Problem::SeparatePatches(
-            "The selected faces form separate patches. This command needs one connected area or matching copies under the enabled mesh symmetry axes.".into(),
+    let patches = ctx.components(&chosen.faces, budget)?;
+    if patches.len() != 1 {
+        return Err(Problem::separate_patches(
+            "The selected faces form separate patches. This command needs one connected area or matching copies under the enabled mesh symmetry axes.",
+            ctx.smaller_patches(&patches),
         ));
     }
     if facts.boundary.is_empty() {
@@ -366,7 +371,7 @@ fn filled_boundary(
         .filter(|&e| {
             ctx.linked(e)
                 .iter()
-                .any(|&f| ctx.flags.hidden_faces[f as usize] != 0)
+                .any(|&f| ctx.flags.hidden.faces[f as usize] != 0)
         })
         .flat_map(|e| ctx.ends(e))
         .collect();
@@ -407,7 +412,10 @@ fn filled_boundary(
     }
     simple(&graph.keys().copied().collect(), &graph, budget)
 }
-pub(super) fn path(ctx: &RegionContext, budget: &Budget) -> Result<(Vec<usize>, bool), Problem> {
+pub(super) fn path(
+    ctx: &RegionContext,
+    budget: &Budget,
+) -> Result<super::smoothed::PathGuide, Problem> {
     let chosen = selected(ctx, budget)?;
     let vertices = &chosen.vertices;
     let graph = &chosen.neighbors;
@@ -417,7 +425,10 @@ pub(super) fn path(ctx: &RegionContext, budget: &Budget) -> Result<(Vec<usize>, 
         ));
     }
     if !chosen.faces.is_empty() && graph.values().any(|n| n.len() > 2) {
-        return filled_boundary(ctx, &chosen, budget).map(|chain| (chain, true));
+        return filled_boundary(ctx, &chosen, budget).map(|chain| super::smoothed::PathGuide {
+            chain,
+            boundary: true,
+        });
     }
     let isolated: BTreeSet<_> = graph
         .iter()
@@ -508,7 +519,7 @@ pub(super) fn path(ctx: &RegionContext, budget: &Budget) -> Result<(Vec<usize>, 
                 .vertex_faces()
                 .at(v)
                 .iter()
-                .any(|&f| ctx.flags.hidden_faces[f as usize] != 0)
+                .any(|&f| ctx.flags.hidden.faces[f as usize] != 0)
         })
         .collect();
     if !hidden.is_empty() {
@@ -530,7 +541,10 @@ pub(super) fn path(ctx: &RegionContext, budget: &Budget) -> Result<(Vec<usize>, 
             bad,
         ));
     }
-    Ok((chain, false))
+    Ok(super::smoothed::PathGuide {
+        chain,
+        boundary: false,
+    })
 }
 pub(super) fn circles(ctx: &RegionContext, budget: &Budget) -> Result<Regions, Problem> {
     let chosen = selected(ctx, budget)?;
@@ -576,8 +590,10 @@ fn resolve_circles(
                 "The circle boundary has no unique route along existing edges.",
             ));
         }
-        let Some((faces, border)) =
-            selection::smallest(ctx, *barriers.first().unwrap(), &barriers, budget)?
+        let Some(selection::Enclosure {
+            faces,
+            boundary: border,
+        }) = selection::smallest(ctx, *barriers.first().unwrap(), &barriers, budget)?
         else {
             return Err(Problem::message(
                 "The routed circle boundary does not enclose one visible filled patch.",
@@ -588,7 +604,10 @@ fn resolve_circles(
                 "The routed circle boundary does not enclose one visible filled patch.",
             ));
         }
-        result.push((route, faces.into_iter().collect()));
+        result.push(crate::region_context::route::Region {
+            ring: route,
+            faces: faces.into_iter().collect(),
+        });
     }
     if result.is_empty() {
         return Err(Problem::message(
@@ -599,7 +618,7 @@ fn resolve_circles(
 }
 pub(super) fn stepped_regions(
     ctx: &RegionContext,
-    maps: &[(usize, Vec<i32>)],
+    maps: &[crate::region_context::AxisMap],
     budget: &Budget,
 ) -> Result<Regions, Problem> {
     let chosen = selected(ctx, budget)?;
@@ -617,15 +636,15 @@ pub(super) fn stepped_regions(
         .collect();
     for f in faces {
         budget.check()?;
-        if ctx.flags.hidden_faces[f] != 0
+        if ctx.flags.hidden.faces[f] != 0
             || ctx
                 .corners(f)
                 .iter()
-                .any(|&v| ctx.flags.hidden_vertices[v as usize] != 0)
+                .any(|&v| ctx.flags.hidden.vertices[v as usize] != 0)
             || ctx
                 .face_edges(f)
                 .iter()
-                .any(|&e| ctx.flags.hidden_edges[e as usize] != 0)
+                .any(|&e| ctx.flags.hidden.edges[e as usize] != 0)
         {
             return Err(Problem::message(
                 "Hidden geometry touches the selected path. Reveal the neighboring faces with Alt+H.",
@@ -652,7 +671,7 @@ pub(super) fn stepped_regions(
             .map_err(|error| Problem::Symmetry(error.surroundings_message()))?;
     }
     let mut result = resolve_circles(ctx, &chosen, budget)?;
-    for (ring, faces) in &mut result {
+    for crate::region_context::route::Region { ring, faces } in &mut result {
         *ring = boundary::resolve(
             ctx,
             &mut faces.iter().copied().collect(),

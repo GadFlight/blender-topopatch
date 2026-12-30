@@ -5,7 +5,8 @@ from bpy.types import Context
 from .mesh_utils import RegistrationOption
 from .exact_patch import ExactPatch, selected_patch
 from .circle_operator import CircleOperation
-from .batch_data import MeshData, Integers
+from .batch_arrays import Maps
+from .batch_data import MeshData
 
 
 @final
@@ -21,7 +22,7 @@ class ExactCircle(CircleOperation):
             self.draw_options(self.layout, context)
 
     @override
-    def circle_input(self, data: MeshData, reflections: tuple[tuple[int, Integers], ...],
+    def circle_input(self, data: MeshData, reflections: Maps,
                      deadline: float | None) -> ExactPatch:
         return selected_patch(data, reflections, deadline=deadline,
                               replacement=self.interior not in ('CIRCULARIZE', 'SMOOTH'))

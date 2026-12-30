@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: CC0-1.0
 //! Exact publication decisions and cooperative stopping on owned quad rows.
-use super::*;
-
+use _analysis::errors::Error;
+use _analysis::validation::*;
 #[test]
 fn quad_checks_accept_regular_and_reject_crossed_reversed_or_collapsed() {
     let points = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
     assert_eq!(
         quad_checks_owned(&points, &[vec![0, 1, 2, 3]], [0., 0., 1.], &|| Ok(())).unwrap(),
-        Some((true, vec![]))
+        Some(true)
     );
     for face in [vec![0, 2, 1, 3], vec![3, 2, 1, 0], vec![0, 1, 1, 3]] {
         assert_eq!(
             quad_checks_owned(&points, &[face], [0., 0., 1.], &|| Ok(())).unwrap(),
-            Some((false, vec![]))
+            Some(false)
         );
     }
     assert_eq!(
@@ -24,11 +24,9 @@ fn quad_checks_accept_regular_and_reject_crossed_reversed_or_collapsed() {
 #[test]
 fn uncertain_thin_quad_is_completed_without_python_fallback() {
     let points = [[0., 0., 0.], [1., 0., 0.], [1., 1e-9, 0.], [0., 1e-9, 0.]];
-    let checked = quad_checks_owned(&points, &[vec![0, 1, 2, 3]], [0., 0., 1.], &|| Ok(()))
-        .unwrap()
-        .unwrap();
-    assert!(checked.0);
-    assert!(checked.1.is_empty());
+    let checked =
+        quad_checks_owned(&points, &[vec![0, 1, 2, 3]], [0., 0., 1.], &|| Ok(())).unwrap();
+    assert_eq!(checked, Some(true));
     assert!(canonical_valid(&points, [0., 0., 1.], 1e-9));
     assert!(!canonical_valid(&points, [0., 0., 1.], 1.));
     assert!(!canonical_valid(&points, [0., 0., -1.], 1e-9));

@@ -1,27 +1,122 @@
 // SPDX-License-Identifier: CC0-1.0
 //! Own an unmirrored growing-repair neighborhood, proposals, checks and gradient repair.
 use super::{Region, repair, suspects, worst_stretch};
+use crate::Position;
 use crate::orbits::Failure;
+use crate::orbits::Member;
+use crate::py_errors::PyResult;
 use crate::repair_topology::RepairContext;
 use crate::source_reflection::SourceReflection;
 use crate::vector::sub;
-use crate::{Point, budget::Budget, diffusion::Diffusion, errors::Error, mesh_input::MeshInput};
+use crate::{
+    Point,
+    budget::Budget,
+    diffusion::Diffusion,
+    errors::{Error, Fault},
+    mesh_input::MeshInput,
+};
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-type Moves = Vec<(usize, Point)>;
-type Diagnostic = (usize, Vec<Point>, Point, f64);
+/// How a growing repair ended. Python reads it as its name (`NativeRepairFailure.kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Complete,
+    PartialReflection,
+    Nonmanifold,
+    Projection,
+    Stretch,
+    Stalled,
+    RepairStretch,
+    Validation,
+    Repair,
+}
+
+impl Outcome {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::PartialReflection => "partial_reflection",
+            Self::Nonmanifold => "nonmanifold",
+            Self::Projection => "projection",
+            Self::Stretch => "stretch",
+            Self::Stalled => "stalled",
+            Self::RepairStretch => "repair_stretch",
+            Self::Validation => "validation",
+            Self::Repair => "repair",
+        }
+    }
+}
+
+/// A growing repair's result: the layers it grew, its worst edge stretch (0 when that is
+/// within the limit), how it ended, and the junction vertices a non-manifold end names.
+pub(crate) struct Growth {
+    pub(crate) layers: usize,
+    pub(crate) worst: f64,
+    pub(crate) outcome: Outcome,
+    pub(crate) junctions: Vec<usize>,
+}
+
+impl Growth {
+    fn ended(layers: usize, worst: f64, outcome: Outcome) -> Self {
+        Self {
+            layers,
+            worst,
+            outcome,
+            junctions: Vec::new(),
+        }
+    }
+}
+/// A source element and its row in the repair region.
+#[derive(Clone, Copy)]
+struct SourceRow {
+    source: usize,
+    row: usize,
+}
+
 struct Trial {
     positions: Vec<Point>,
     active: Vec<bool>,
     fixed: Vec<bool>,
-    export: Vec<(usize, usize)>,
-    faces: Vec<(usize, usize)>,
+    /// Source vertices with their region rows.
+    export: Vec<SourceRow>,
+    /// Source faces with their region rows.
+    faces: Vec<SourceRow>,
     worst: f64,
-    diagnostic: Option<Diagnostic>,
-    edges: Vec<(usize, usize, f64)>,
+    /// The face a failed repair left invalid, as its check reads it.
+    diagnostic: Option<crate::errors::CheckedFace>,
+    edges: Vec<super::RestEdge>,
     validation_faces: Vec<usize>,
     target_fixed: Vec<bool>,
+}
+
+/// A solve's fixed vertices with their positions, the vertices with targets, and the
+/// source faces around the fixed and movable vertices.
+struct Anchored {
+    fixed: Vec<Position>,
+    target_ids: Vec<usize>,
+    faces: Vec<usize>,
+}
+
+/// A solved proposal before it is retained as the trial.
+struct Proposal {
+    positions: Vec<Point>,
+    active: Vec<bool>,
+    pinned: Vec<bool>,
+    target_fixed: Vec<bool>,
+    export: Vec<SourceRow>,
+    edges: Vec<super::RestEdge>,
+    validation_faces: Vec<usize>,
+    worst: f64,
+}
+
+/// A growing repair's starting state: the target vertices, the protected vertices, the
+/// vertices taken in and the layers grown.
+struct Seeded {
+    target_rows: HashSet<usize>,
+    protected: HashSet<usize>,
+    vertices: HashSet<usize>,
+    layers: usize,
 }
 
 #[pyclass]
@@ -37,9 +132,9 @@ pub(crate) struct RepairPlan {
 impl RepairPlan {
     pub(crate) fn source_owned(
         &mut self,
-        maps: impl Into<crate::source_constraints::Maps>,
+        maps: crate::source_constraints::Maps,
         context: &RepairContext,
-    ) -> PyResult<()> {
+    ) -> Result<(), Fault> {
         if !context.belongs_to(&self.mesh) {
             return Err(Error::Invalid("Reflection flags do not belong to the repair mesh").into());
         }
@@ -52,42 +147,16 @@ impl RepairPlan {
         )?);
         Ok(())
     }
-    pub(crate) fn phase_owned(
-        &mut self,
-        maps: impl Into<crate::source_constraints::Maps>,
-        context: &RepairContext,
-        active: Vec<u8>,
-        boundary: HashSet<usize>,
-    ) -> PyResult<()> {
-        if !context.belongs_to(&self.mesh) || active.len() != self.mesh.positions.len() / 3 {
-            return Err(Error::Invalid("Invalid retained phase repair correspondence").into());
-        }
-        let mut reflection = SourceReflection::new(
-            maps,
-            context.hidden.clone(),
-            context.open_rim.clone(),
-            crate::reflection::MIRROR_DISTANCE,
-            self.mesh.positions.len() / 3,
-        )?;
-        reflection.phase = Some(crate::source_reflection::PhaseDomain {
-            active,
-            boundary,
-            projected: HashSet::new(),
-        });
-        self.reflection = Some(reflection);
-        Ok(())
-    }
     #[allow(clippy::too_many_arguments)]
     fn solve(
         &mut self,
-        py: Python<'_>,
         diffusion: &mut Diffusion,
         movable: Vec<usize>,
-        targets: Moves,
+        targets: Vec<Position>,
         protected: Vec<usize>,
         excluded: Vec<usize>,
         seconds: Option<f64>,
-    ) -> PyResult<f64> {
+    ) -> Result<f64, Fault> {
         self.trial = None;
         let count = self.mesh.positions.len() / 3;
         if !crate::budget::valid_seconds(seconds)
@@ -95,62 +164,69 @@ impl RepairPlan {
             || movable
                 .iter()
                 .chain(&protected)
-                .chain(targets.iter().map(|(v, _)| v))
+                .chain(targets.iter().map(|p| &p.vertex))
                 .any(|&v| v >= count)
             || excluded
                 .iter()
                 .any(|&f| f >= self.mesh.topology.offsets.len() - 1)
             || targets
                 .iter()
-                .any(|(_, p)| p.iter().any(|x| !x.is_finite()))
+                .any(|p| p.point.iter().any(|x| !x.is_finite()))
         {
             return Err(Error::Invalid("Invalid retained repair solve").into());
         }
         let budget = Budget::start(seconds);
         let mesh = &self.mesh;
         let point = |v: usize| mesh.point(v);
-        // Concurrent searches may be waiting for Python: hold it only for Python-facing steps.
-        let (fixed, target_ids, faces) = py.detach(|| {
-            let mut fixed: Moves = protected
+        let Anchored {
+            fixed,
+            target_ids,
+            faces,
+        } = {
+            let mut fixed: Vec<Position> = protected
                 .into_iter()
                 .collect::<BTreeSet<_>>()
                 .into_iter()
-                .map(|v| (v, point(v)))
+                .map(|v| Position::new(v, point(v)))
                 .collect();
             let mut indices: HashMap<_, _> = fixed
                 .iter()
                 .enumerate()
-                .map(|(i, (v, _))| (*v, i))
+                .map(|(i, p)| (p.vertex, i))
                 .collect();
-            let target_ids: Vec<_> = targets.iter().map(|&(v, _)| v).collect();
-            for (v, p) in targets {
-                if let Some(&row) = indices.get(&v) {
-                    fixed[row].1 = p;
+            let target_ids: Vec<_> = targets.iter().map(|p| p.vertex).collect();
+            for target in targets {
+                if let Some(&row) = indices.get(&target.vertex) {
+                    fixed[row].point = target.point;
                 } else {
-                    indices.insert(v, fixed.len());
-                    fixed.push((v, p));
+                    indices.insert(target.vertex, fixed.len());
+                    fixed.push(target);
                 }
             }
             self.mesh.prepare_neighborhood(&|| budget.check())?;
             let mut faces = BTreeSet::new();
-            for v in fixed.iter().map(|(v, _)| v).chain(&movable) {
+            for v in fixed.iter().map(|p| &p.vertex).chain(&movable) {
                 budget.check()?;
                 faces.extend(self.mesh.vertex_face_rows(*v).iter().map(|&f| f as usize));
             }
-            Ok::<_, Error>((fixed, target_ids, faces.into_iter().collect::<Vec<_>>()))
-        })?;
+            Anchored {
+                fixed,
+                target_ids,
+                faces: faces.into_iter().collect(),
+            }
+        };
         let excluded: HashSet<_> = excluded.into_iter().collect();
         let missing: Vec<_> = faces
             .iter()
             .copied()
             .filter(|f| !self.faces.contains_key(f))
             .collect();
-        let (start, _) =
+        let start =
             self.region
-                .add_source_faces(py, &self.mesh, missing.clone(), budget.remaining())?;
+                .add_source_faces(&self.mesh, missing.clone(), budget.remaining())?;
         self.faces
             .extend(missing.into_iter().enumerate().map(|(i, f)| (f, start + i)));
-        for &v in fixed.iter().map(|(v, _)| v).chain(&movable) {
+        for &v in fixed.iter().map(|p| &p.vertex).chain(&movable) {
             if !self.region.source_rows.contains_key(&v) {
                 let row = self.region.base.len();
                 self.region.source_rows.insert(v, row);
@@ -158,94 +234,96 @@ impl RepairPlan {
             }
         }
         diffusion.add_source_rows(movable.clone())?;
-        let displacements = fixed.iter().map(|&(v, p)| (v, sub(p, point(v)))).collect();
-        let displacement =
-            if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
-                let groups = reflection.groups(&movable, &budget)?;
-                diffusion.solve_reflected(
-                    py,
-                    movable.clone(),
-                    displacements,
-                    groups,
-                    budget.remaining(),
-                )?
-            } else {
-                diffusion.solve(py, movable.clone(), displacements, budget.remaining())?
-            };
-        let (positions, active, pinned, target_fixed, export, edges, validation_faces, worst) = py
-            .detach(|| -> PyResult<_> {
-                let mut positions = self.region.base.clone();
-                let mut active = vec![false; positions.len()];
-                let mut pinned = active.clone();
-                let mut target_fixed = active.clone();
-                for v in target_ids {
-                    target_fixed[self.region.source_rows[&v]] = true;
+        let displacements = fixed
+            .iter()
+            .map(|p| Position::new(p.vertex, sub(p.point, point(p.vertex))))
+            .collect();
+        let displacement = if let Some(reflection) = self.reflection.as_mut() {
+            let groups = reflection.groups(&movable, &budget)?;
+            diffusion.solve_reflected(movable.clone(), displacements, groups, budget.remaining())?
+        } else {
+            diffusion.solve(movable.clone(), displacements, budget.remaining())?
+        };
+        let Proposal {
+            positions,
+            active,
+            pinned,
+            target_fixed,
+            export,
+            edges,
+            validation_faces,
+            worst,
+        } = {
+            let mut positions = self.region.base.clone();
+            let mut active = vec![false; positions.len()];
+            let mut pinned = active.clone();
+            let mut target_fixed = active.clone();
+            for v in target_ids {
+                target_fixed[self.region.source_rows[&v]] = true;
+            }
+            let mut export = Vec::new();
+            for Position {
+                vertex: v,
+                point: p,
+            } in fixed
+            {
+                let row = self.region.source_rows[&v];
+                positions[row] = p;
+                active[row] = true;
+                pinned[row] = true;
+                export.push(SourceRow { source: v, row });
+            }
+            for (v, delta) in movable.into_iter().zip(displacement) {
+                let row = self.region.source_rows[&v];
+                let base = point(v);
+                positions[row] = std::array::from_fn(|a| base[a] + delta[a] as f32);
+                if positions[row].iter().any(|x| !x.is_finite()) {
+                    return Err(Error::Invalid("A moved vertex position is not finite").into());
                 }
-                let mut export = Vec::new();
-                for (v, p) in fixed {
-                    let row = self.region.source_rows[&v];
-                    positions[row] = p;
-                    active[row] = true;
-                    pinned[row] = true;
-                    export.push((v, row));
-                }
-                for (v, delta) in movable.into_iter().zip(displacement) {
-                    let row = self.region.source_rows[&v];
-                    let base = point(v);
-                    positions[row] = std::array::from_fn(|a| base[a] + delta[a] as f32);
-                    if positions[row].iter().any(|x| !x.is_finite()) {
-                        return Err(Error::Invalid("A moved vertex position is not finite").into());
-                    }
-                    active[row] = true;
-                    export.push((v, row));
-                }
-                let active_faces: Vec<_> = faces
+                active[row] = true;
+                export.push(SourceRow { source: v, row });
+            }
+            let active_faces: Vec<_> = faces
+                .iter()
+                .filter(|f| !excluded.contains(f))
+                .map(|f| self.faces[f])
+                .collect();
+            let validation_faces: Vec<_> = faces.iter().map(|f| self.faces[f]).collect();
+            let edges = self.region.active_edges(&active_faces);
+            if let Some(reflection) = &mut self.reflection {
+                let sources: Vec<_> = export.iter().map(|exported| exported.source).collect();
+                reflection.register(&sources, &self.mesh, &budget)?;
+                let mapping: Vec<_> = export
                     .iter()
-                    .filter(|f| !excluded.contains(f))
-                    .map(|f| self.faces[f])
+                    .filter_map(|&SourceRow { source, row }| {
+                        reflection
+                            .projection_row(source)
+                            .map(|orbit| repair::OrbitRow { row, orbit })
+                    })
                     .collect();
-                let validation_faces: Vec<_> = faces.iter().map(|f| self.faces[f]).collect();
-                let edges = self.region.active_edges(&active_faces);
-                if let Some(reflection) = &mut self.reflection {
-                    let sources: Vec<_> = export.iter().map(|&(v, _)| v).collect();
-                    reflection.register(&sources, &self.mesh, &budget)?;
-                    let mapping: Vec<_> = export
-                        .iter()
-                        .filter_map(|&(v, row)| {
-                            reflection.projection_row(v).map(|orbit| (row, orbit))
-                        })
-                        .collect();
-                    let boundary = reflection.boundary_rows();
-                    let (_, failure) = repair::Reflection {
-                        orbits: &reflection.orbits,
-                        mapping: &mapping,
-                        tolerance: reflection.tolerance,
-                        boundary: boundary.as_deref(),
-                    }
-                    .project(&mut positions, &active);
-                    self.projection_failure = failure.map(|(code, rows, distance)| {
-                        (
-                            code,
-                            rows.into_iter()
-                                .map(|row| reflection.sources[row])
-                                .collect(),
-                            distance,
-                        )
-                    });
+                let projected = repair::Reflection {
+                    orbits: &reflection.orbits,
+                    mapping: &mapping,
+                    tolerance: reflection.tolerance,
                 }
-                budget.check()?;
-                let worst = worst_stretch(&positions, &pinned, &edges);
-                Ok((
-                    positions,
-                    active,
-                    pinned,
-                    target_fixed,
-                    export,
-                    edges,
-                    validation_faces,
-                    worst,
-                ))
-            })?;
+                .project(&mut positions, &active);
+                self.projection_failure = projected
+                    .err()
+                    .map(|failure| failure.mapped(|row| reflection.sources[row]));
+            }
+            budget.check()?;
+            let worst = worst_stretch(&positions, &pinned, &edges);
+            Proposal {
+                positions,
+                active,
+                pinned,
+                target_fixed,
+                export,
+                edges,
+                validation_faces,
+                worst,
+            }
+        };
         self.trial = Some(Trial {
             positions,
             active,
@@ -254,7 +332,10 @@ impl RepairPlan {
             faces: faces
                 .into_iter()
                 .filter(|f| !excluded.contains(f))
-                .map(|f| (f, self.faces[&f]))
+                .map(|f| SourceRow {
+                    source: f,
+                    row: self.faces[&f],
+                })
                 .collect(),
             worst,
             diagnostic: None,
@@ -265,7 +346,7 @@ impl RepairPlan {
         Ok(worst)
     }
 
-    fn failure(&mut self, py: Python<'_>, seconds: Option<f64>) -> PyResult<bool> {
+    fn failure(&mut self, seconds: Option<f64>) -> Result<bool, Fault> {
         if !crate::budget::valid_seconds(seconds) {
             return Err(Error::Invalid("Invalid retained repair budget").into());
         }
@@ -274,45 +355,41 @@ impl RepairPlan {
             .as_mut()
             .ok_or(Error::Invalid("No retained repair proposal"))?;
         trial.diagnostic = None;
-        py.detach(|| {
-            let budget = Budget::start(seconds);
-            budget.check()?;
-            let rows: Vec<_> = trial.faces.iter().map(|&(_, f)| f).collect();
-            let suspects: HashSet<_> = suspects(&self.region, &rows, &trial.positions)
-                .into_iter()
-                .collect();
-            let mut scratch = crate::validation::PolygonCheck::default();
-            for &(source, f) in &trial.faces {
-                if !suspects.contains(&f) {
-                    continue;
-                }
-                budget.check()?;
-                let polygon: Vec<_> = self.region.corners[f]
-                    .iter()
-                    .map(|&v| trial.positions[v])
-                    .collect();
-                if !crate::validation::canonical_polygon(
-                    &polygon,
-                    self.region.normals[f],
-                    self.region.areas[f],
-                    &mut scratch,
-                    &|| budget.check(),
-                )? {
-                    trial.diagnostic = Some((
-                        source,
-                        polygon,
-                        self.region.normals[f],
-                        self.region.areas[f],
-                    ));
-                    return Ok(true);
-                }
+        let budget = Budget::start(seconds);
+        budget.check()?;
+        let rows: Vec<_> = trial.faces.iter().map(|face| face.row).collect();
+        let suspects: HashSet<_> = suspects(&self.region, &rows, &trial.positions)
+            .into_iter()
+            .collect();
+        let mut scratch = crate::validation::PolygonCheck::default();
+        for &SourceRow { row: f, .. } in &trial.faces {
+            if !suspects.contains(&f) {
+                continue;
             }
-            Ok::<_, Error>(false)
-        })
-        .map_err(Into::into)
+            budget.check()?;
+            let polygon: Vec<_> = self.region.corners[f]
+                .iter()
+                .map(|&v| trial.positions[v])
+                .collect();
+            if !crate::validation::canonical_polygon(
+                &polygon,
+                self.region.normals[f],
+                self.region.areas[f],
+                &mut scratch,
+                &|| budget.check(),
+            )? {
+                trial.diagnostic = Some(crate::errors::CheckedFace {
+                    points: polygon,
+                    normal: self.region.normals[f],
+                    area: self.region.areas[f],
+                });
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    fn repair(&mut self, py: Python<'_>, intrinsic: bool, seconds: Option<f64>) -> PyResult<bool> {
+    fn repair(&mut self, intrinsic: bool, seconds: Option<f64>) -> Result<bool, Fault> {
         if !crate::budget::valid_seconds(seconds) {
             return Err(Error::Invalid("Invalid retained repair budget").into());
         }
@@ -320,41 +397,38 @@ impl RepairPlan {
             .trial
             .as_mut()
             .ok_or(Error::Invalid("No retained repair proposal"))?;
-        py.detach(|| {
-            let rows: Vec<_> = trial.faces.iter().map(|&(_, f)| f).collect();
-            let valid = if let Some(reflection) = &self.reflection {
-                let mapping: Vec<_> = trial
-                    .export
-                    .iter()
-                    .filter_map(|&(v, row)| reflection.projection_row(v).map(|orbit| (row, orbit)))
-                    .collect();
-                let boundary = reflection.boundary_rows();
-                let (valid, failure) = repair::run_projected(
-                    &self.region,
-                    &rows,
-                    &mut trial.positions,
-                    &trial.active,
-                    &trial.fixed,
-                    Some(&repair::Reflection {
-                        orbits: &reflection.orbits,
-                        mapping: &mapping,
-                        tolerance: reflection.tolerance,
-                        boundary: boundary.as_deref(),
-                    }),
-                    intrinsic,
-                    seconds,
-                )?;
-                self.projection_failure = failure.map(|(code, rows, distance)| {
-                    (
-                        code,
-                        rows.into_iter()
-                            .map(|row| reflection.sources[row])
-                            .collect(),
-                        distance,
-                    )
-                });
-                valid
-            } else {
+        let rows: Vec<_> = trial.faces.iter().map(|face| face.row).collect();
+        let valid = if let Some(reflection) = &self.reflection {
+            let mapping: Vec<_> = trial
+                .export
+                .iter()
+                .filter_map(|&SourceRow { source, row }| {
+                    reflection
+                        .projection_row(source)
+                        .map(|orbit| repair::OrbitRow { row, orbit })
+                })
+                .collect();
+            let swept = repair::run_projected(
+                &self.region,
+                &rows,
+                &mut trial.positions,
+                &trial.active,
+                &trial.fixed,
+                Some(&repair::Reflection {
+                    orbits: &reflection.orbits,
+                    mapping: &mapping,
+                    tolerance: reflection.tolerance,
+                }),
+                intrinsic,
+                seconds,
+            )?;
+            let valid = matches!(swept, repair::Swept::Valid);
+            if let repair::Swept::Projection(failure) = swept {
+                self.projection_failure = Some(failure.mapped(|row| reflection.sources[row]));
+            }
+            valid
+        } else {
+            matches!(
                 repair::run_projected(
                     &self.region,
                     &rows,
@@ -364,43 +438,43 @@ impl RepairPlan {
                     None,
                     intrinsic,
                     seconds,
-                )?
-                .0
-            };
-            if valid {
-                trial.worst = worst_stretch(&trial.positions, &trial.fixed, &trial.edges);
-            }
-            Ok::<_, Error>(valid)
-        })
-        .map_err(Into::into)
+                )?,
+                repair::Swept::Valid
+            )
+        };
+        if valid {
+            trial.worst = worst_stretch(&trial.positions, &trial.fixed, &trial.edges);
+        }
+        Ok(valid)
     }
 
-    fn valid(
-        &self,
-        py: Python<'_>,
-        exterior: bool,
-        intrinsic: bool,
-        seconds: Option<f64>,
-    ) -> PyResult<bool> {
+    fn valid(&self, exterior: bool, intrinsic: bool, seconds: Option<f64>) -> Result<bool, Error> {
         if !crate::budget::valid_seconds(seconds) {
-            return Err(Error::Invalid("Invalid retained repair budget").into());
+            return Err(Error::Invalid("Invalid retained repair budget"));
         }
         let trial = self.trial_ref()?;
         let rows = if exterior {
-            trial.faces.iter().map(|&(_, f)| f).collect()
+            trial.faces.iter().map(|face| face.row).collect()
         } else {
             trial.validation_faces.clone()
         };
-        py.detach(|| {
-            self.region.valid_points(
-                &rows,
-                &trial.positions,
-                &trial.target_fixed,
-                intrinsic,
-                seconds,
-            )
-        })
-        .map_err(Into::into)
+        self.region.valid_points(
+            &rows,
+            &trial.positions,
+            &trial.target_fixed,
+            intrinsic,
+            seconds,
+        )
+    }
+
+    /// The retained proposal's source vertices with their positions.
+    pub(crate) fn trial_positions(&self) -> Result<Vec<Position>, Error> {
+        let trial = self.trial_ref()?;
+        Ok(trial
+            .export
+            .iter()
+            .map(|&SourceRow { source, row }| Position::new(source, trial.positions[row]))
+            .collect())
     }
 
     fn trial_ref(&self) -> Result<&Trial, Error> {
@@ -412,27 +486,27 @@ impl RepairPlan {
 
 #[pymethods]
 impl RepairPlan {
-    fn reflection_failure(&self) -> Option<Failure> {
-        self.projection_failure.clone()
+    fn reflection_failure(&self) -> Option<crate::py_errors::OrbitFailure> {
+        self.projection_failure.clone().map(Into::into)
     }
 
-    pub(crate) fn geometry(&self) -> PyResult<Moves> {
-        let trial = self.trial_ref()?;
-        Ok(trial
-            .export
-            .iter()
-            .map(|&(source, row)| (source, trial.positions[row]))
-            .collect())
+    fn geometry(&self) -> PyResult<Vec<crate::py_base::PyPosition>> {
+        Ok(crate::py_base::to_python(&self.trial_positions()?))
     }
 
     /// Why the face a failed repair left invalid fails its check
     /// (`validation::face_damage`), when the repair recorded one.
     fn failed_face(&self) -> PyResult<Option<String>> {
-        let Some((_, polygon, normal, area)) = &self.trial_ref()?.diagnostic else {
+        let Some(crate::errors::CheckedFace {
+            points,
+            normal,
+            area,
+        }) = &self.trial_ref()?.diagnostic
+        else {
             return Ok(None);
         };
         Ok(Some(
-            crate::validation::face_damage(polygon, *normal, *area, &|| Ok(()))?.ok_or(
+            crate::validation::face_damage(points, *normal, *area, &|| Ok(()))?.ok_or(
                 Error::Invalid("Native repair disagreed with its diagnostic predicate"),
             )?,
         ))
@@ -459,10 +533,9 @@ impl RepairPlan {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn grow(
         &mut self,
-        py: Python<'_>,
         diffusion: &mut Diffusion,
         context: &RepairContext,
-        targets: Moves,
+        targets: Vec<Position>,
         mut frontier: Vec<usize>,
         protected: Vec<usize>,
         excluded: Vec<usize>,
@@ -471,7 +544,7 @@ impl RepairPlan {
         initial_layers: usize,
         tolerate_stretch: bool,
         seconds: Option<f64>,
-    ) -> PyResult<(usize, f64, &'static str, Vec<usize>)> {
+    ) -> Result<Growth, Fault> {
         self.trial = None;
         self.projection_failure = None;
         let count = self.mesh.positions.len() / 3;
@@ -483,7 +556,7 @@ impl RepairPlan {
             || !matches!(validation, "NONE" | "SOURCE" | "EXTERIOR" | "INTRINSIC")
             || targets
                 .iter()
-                .map(|(v, _)| v)
+                .map(|p| &p.vertex)
                 .chain(&frontier)
                 .chain(&protected)
                 .any(|&v| v >= count)
@@ -492,29 +565,26 @@ impl RepairPlan {
                 .any(|&f| f >= self.mesh.topology.offsets.len() - 1)
             || targets
                 .iter()
-                .any(|(_, p)| p.iter().any(|x| !x.is_finite()))
+                .any(|p| p.point.iter().any(|x| !x.is_finite()))
         {
             return Err(Error::Invalid("Invalid growing repair input").into());
         }
         let budget = Budget::start(seconds);
         budget.check()?;
-        // Concurrent searches may be waiting for Python: reflection expansion, layer
-        // growth and the movable split run detached.
-        let prepared = py.detach(|| -> PyResult<_> {
-            let target_rows: HashSet<_> = targets.iter().map(|(v, _)| *v).collect();
-            if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
+        let prepared = 'prepared: {
+            let target_rows: HashSet<_> = targets.iter().map(|p| p.vertex).collect();
+            if let Some(reflection) = self.reflection.as_mut() {
                 let roots: Vec<_> = target_rows.iter().copied().collect();
                 if reflection.expand(&roots, &budget)? != target_rows {
-                    return Ok(None);
+                    break 'prepared None;
                 }
             }
-            let protected: HashSet<_> =
-                if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
-                    frontier = reflection.expand(&frontier, &budget)?.into_iter().collect();
-                    reflection.expand(&protected, &budget)?
-                } else {
-                    protected.into_iter().collect()
-                };
+            let protected: HashSet<_> = if let Some(reflection) = self.reflection.as_mut() {
+                frontier = reflection.expand(&frontier, &budget)?.into_iter().collect();
+                reflection.expand(&protected, &budget)?
+            } else {
+                protected.into_iter().collect()
+            };
             let mut vertices = target_rows.clone();
             let mut layers = 0;
             frontier.sort_unstable();
@@ -527,35 +597,58 @@ impl RepairPlan {
                 vertices.extend(&frontier);
                 layers += 1;
             }
-            Ok(Some((target_rows, protected, vertices, layers)))
-        })?;
-        let Some((target_rows, protected, mut vertices, mut layers)) = prepared else {
-            return Ok((0, 0., "partial_reflection", Vec::new()));
+            Some(Seeded {
+                target_rows,
+                protected,
+                vertices,
+                layers,
+            })
+        };
+        let Some(Seeded {
+            target_rows,
+            protected,
+            mut vertices,
+            mut layers,
+        }) = prepared
+        else {
+            return Ok(Growth::ended(0, 0., Outcome::PartialReflection));
         };
         let mut unchecked: Vec<_> = vertices.iter().copied().collect();
-        let mut previous: Option<(f64, usize)> = None;
+        /// The worst stretch at the last layer count that exceeded the limit.
+        #[derive(Clone, Copy)]
+        struct Previous {
+            worst: f64,
+            layers: usize,
+        }
+        let mut previous: Option<Previous> = None;
         let mut stalled = false;
         let mut pinned = HashSet::new();
         enum Step {
             Junctions(Vec<usize>),
             Partial,
-            Ready(Vec<usize>, Vec<usize>),
+            Ready {
+                fixed: Vec<usize>,
+                movable: Vec<usize>,
+            },
         }
         loop {
-            let step = py.detach(|| -> PyResult<_> {
+            let step = 'step: {
                 budget.check()?;
                 let junctions = context.junction_rows(&unchecked, &budget)?;
                 if !junctions.is_empty() {
-                    return Ok(Step::Junctions(junctions));
+                    break 'step Step::Junctions(junctions);
                 }
-                if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
+                if let Some(reflection) = self.reflection.as_mut() {
                     for &v in &unchecked {
                         if target_rows.contains(&v) {
                             continue;
                         }
                         let orbit = reflection.orbit(v, &budget)?;
-                        if orbit.iter().any(|&(v, _)| !context.is_movable(v)) {
-                            pinned.extend(orbit.iter().map(|&(v, _)| v));
+                        if orbit
+                            .iter()
+                            .any(|&Member { row: v, .. }| !context.is_movable(v))
+                        {
+                            pinned.extend(orbit.iter().map(|&Member { row: v, .. }| v));
                         }
                     }
                 }
@@ -577,7 +670,7 @@ impl RepairPlan {
                     })
                     .collect();
                 movable.sort_unstable();
-                if let Some(reflection) = self.reflection.as_mut().filter(|r| r.phase.is_none()) {
+                if let Some(reflection) = self.reflection.as_mut() {
                     let active: HashSet<_> = movable
                         .iter()
                         .chain(&fixed)
@@ -586,20 +679,23 @@ impl RepairPlan {
                         .collect();
                     let rows: Vec<_> = active.iter().copied().collect();
                     if reflection.expand(&rows, &budget)? != active {
-                        return Ok(Step::Partial);
+                        break 'step Step::Partial;
                     }
                 }
-                Ok(Step::Ready(fixed, movable))
-            })?;
-            let (fixed, movable) = match step {
-                Step::Junctions(junctions) => {
-                    return Ok((layers, 0., "nonmanifold", junctions));
-                }
-                Step::Partial => return Ok((layers, 0., "partial_reflection", Vec::new())),
-                Step::Ready(fixed, movable) => (fixed, movable),
+                Step::Ready { fixed, movable }
+            };
+            let Step::Ready { fixed, movable } = step else {
+                return Ok(match step {
+                    Step::Junctions(junctions) => Growth {
+                        layers,
+                        worst: 0.,
+                        outcome: Outcome::Nonmanifold,
+                        junctions,
+                    },
+                    _ => Growth::ended(layers, 0., Outcome::PartialReflection),
+                });
             };
             let mut worst = self.solve(
-                py,
                 diffusion,
                 movable,
                 targets.clone(),
@@ -608,26 +704,27 @@ impl RepairPlan {
                 budget.remaining(),
             )?;
             if self.projection_failure.is_some() {
-                return Ok((layers, worst, "projection", Vec::new()));
+                return Ok(Growth::ended(layers, worst, Outcome::Projection));
             }
-            if worst > stretch_limit && previous.is_some_and(|(last, _)| last - worst < last * 0.01)
+            if worst > stretch_limit
+                && previous.is_some_and(|p: Previous| p.worst - worst < p.worst * 0.01)
             {
                 stalled = true;
             }
             if stalled && (!tolerate_stretch || worst > 2. * stretch_limit) {
-                return Ok((layers, worst, "stretch", Vec::new()));
+                return Ok(Growth::ended(layers, worst, Outcome::Stretch));
             }
             let tolerated = stalled && tolerate_stretch;
             let stretch_exceeded = worst > stretch_limit && !tolerated;
-            let mut reason = "stalled";
+            let mut reason = Outcome::Stalled;
             if !stretch_exceeded {
-                let failed = self.failure(py, budget.remaining())?;
+                let failed = self.failure(budget.remaining())?;
                 let intrinsic = validation == "INTRINSIC";
                 let needs_repair =
-                    failed || (intrinsic && !self.valid(py, false, true, budget.remaining())?);
-                let repaired = !needs_repair || self.repair(py, intrinsic, budget.remaining())?;
+                    failed || (intrinsic && !self.valid(false, true, budget.remaining())?);
+                let repaired = !needs_repair || self.repair(intrinsic, budget.remaining())?;
                 if self.projection_failure.is_some() {
-                    return Ok((layers, worst, "projection", Vec::new()));
+                    return Ok(Growth::ended(layers, worst, Outcome::Projection));
                 }
                 if repaired {
                     worst = self.trial_ref()?.worst;
@@ -639,40 +736,38 @@ impl RepairPlan {
                     let validated = worst > ceiling
                         || validation == "NONE"
                         || self.valid(
-                            py,
                             validation == "EXTERIOR",
                             validation == "INTRINSIC",
                             budget.remaining(),
                         )?;
                     if worst > ceiling {
-                        reason = "repair_stretch";
+                        reason = Outcome::RepairStretch;
                     } else if !validated {
-                        reason = "validation";
+                        reason = Outcome::Validation;
                     } else {
-                        return Ok((
+                        return Ok(Growth::ended(
                             layers,
                             if worst > stretch_limit { worst } else { 0. },
-                            "complete",
-                            Vec::new(),
+                            Outcome::Complete,
                         ));
                     }
                 } else {
-                    reason = "repair";
+                    reason = Outcome::Repair;
                 }
             }
             let mut growth = 1;
             if stretch_exceeded {
-                if let Some((last, previous_layers)) = previous
-                    && last > worst
+                if let Some(last) = previous
+                    && last.worst > worst
                 {
-                    let per_layer = (last - worst) / (layers - previous_layers) as f64;
+                    let per_layer = (last.worst - worst) / (layers - last.layers) as f64;
                     growth = ((worst - stretch_limit) / per_layer).ceil().clamp(1., 32.) as usize;
                 }
-                previous = Some((worst, layers));
+                previous = Some(Previous { worst, layers });
             }
             let mut added = false;
             for _ in 0..growth {
-                frontier = py.detach(|| context.next_layer(&frontier, &vertices, &budget))?;
+                frontier = context.next_layer(&frontier, &vertices, &budget)?;
                 if frontier.is_empty() {
                     break;
                 }
@@ -682,19 +777,16 @@ impl RepairPlan {
                 added = true;
             }
             if frontier.is_empty() && !added {
-                return Ok((
+                return Ok(Growth::ended(
                     layers,
                     worst,
-                    if stretch_exceeded { "stretch" } else { reason },
-                    Vec::new(),
+                    if stretch_exceeded {
+                        Outcome::Stretch
+                    } else {
+                        reason
+                    },
                 ));
             }
         }
-    }
-
-    pub(crate) fn reflection_source(&self) -> Option<usize> {
-        self.reflection
-            .as_ref()
-            .and_then(|reflection| reflection.failed)
     }
 }

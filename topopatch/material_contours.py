@@ -7,8 +7,8 @@ left-to-right sums rather than Python's compensated `sum`, and values the Rust c
 f32 are rounded to f32 here.
 """
 from bisect import bisect_right
-from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from itertools import chain, pairwise
 from math import copysign, inf, isfinite, isinf, isnan, log, log1p, sqrt, trunc
 import numpy as np
@@ -19,20 +19,33 @@ from .adaptive_topology import Patch, Point
 from .batch_face_checks import valid_polygon
 from .disk_partners import generated_maps
 from .geometry_core import check_deadline
-from .material_crossings import Layout, arcs, d2, dot, fit, mix, sub
+from .fill_score import cross, dot, sub
+from .material_crossings import Layout, arcs, d2, fit, mix
 from .material_plan import domain_loops
-from .material_strips import interface_count as interface_count
+from .row_mesh import Edge, distance, edge
 from .patch_intersections import triangles_clear
 from .symmetry import MIRROR_DISTANCE
 from .topopatch_geometry import quadrangulate
 
-type Edge = tuple[int,int]
 type Admit = Callable[[Layout,float | None],bool]
-type ContourMesh = tuple[list[Point],list[tuple[int,...]]]
 
 
-def _edge(a: int,b: int) -> Edge:
-    return min(a,b),max(a,b)
+@dataclass(frozen=True, slots=True)
+class ContourMesh:
+    """Rows between two contours: the new positions and the quads indexing them
+    (native `ContourMesh`)."""
+    points: list[Point]
+    quads: list[tuple[int,...]]
+
+
+# Ordered field by field: open interfaces of equal gain rank by their splits in this order.
+@dataclass(frozen=True, order=True, slots=True)
+class InterfaceSplit:
+    """An interface edge from `a` to `b` and the two quads sharing it, `first` and `second`."""
+    a: int
+    b: int
+    first: int
+    second: int
 
 
 def _sum(values: Iterable[float]) -> float:
@@ -46,10 +59,6 @@ def _sum(values: Iterable[float]) -> float:
 def _fmax(a: float,b: float) -> float:
     """Rust's f64::max, which ignores a NaN operand."""
     return b if isnan(a) else a if isnan(b) or a>=b else b
-
-
-def _fmin(a: float,b: float) -> float:
-    return b if isnan(a) else a if isnan(b) or a<=b else b
 
 
 def _round(x: float) -> float:
@@ -85,19 +94,9 @@ def _sub32(a: Point,b: Point) -> Point:
     return _f32(a[0]-b[0]),_f32(a[1]-b[1]),_f32(a[2]-b[2])
 
 
-def _cross(a: Point,b: Point) -> Point:
-    return a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]
-
-
 def _cross32(a: Point,b: Point) -> Point:
     return (_f32(_f32(a[1]*b[2])-_f32(a[2]*b[1])),_f32(_f32(a[2]*b[0])-_f32(a[0]*b[2])),
             _f32(_f32(a[0]*b[1])-_f32(a[1]*b[0])))
-
-
-def _distance(a: Point,b: Point) -> float:
-    # Not math.dist, whose extra-precision norm can differ from Rust's in the last bit.
-    x,y,z = a[0]-b[0],a[1]-b[1],a[2]-b[2]
-    return sqrt(x*x+y*y+z*z)
 
 
 def _normalized32(a: Point) -> Point:
@@ -121,22 +120,71 @@ def quad_pair_rim(face: Sequence[int],other: Sequence[int],j: int
     return ring if len(set(ring))==6 else None
 
 
+@dataclass(frozen=True, slots=True)
+class LabelledLink:
+    """A quad seen from one of its edges: the edge opposite it and the quad's material slot."""
+    opposite: Edge
+    label: int
+
+
+@dataclass(frozen=True, slots=True)
+class FaceLink:
+    """A quad seen from one of its edges: the edge opposite it and the quad's face index."""
+    opposite: Edge
+    face: int
+
+
+@dataclass(frozen=True, slots=True)
+class ClosedRow:
+    """The edges a closed row of quads crosses, and their mean length."""
+    length: float
+    edges: list[Edge]
+
+
+@dataclass(frozen=True, slots=True)
+class Advance:
+    """How many stations a cell takes along each of two contours."""
+    first: int
+    second: int
+
+
+@dataclass(slots=True)
+class EdgeUse:
+    """How many faces use an edge, and how many more run along it than against it."""
+    count: int = 0
+    balance: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class LongInterface:
+    """A material edge worth splitting, and its squared length."""
+    squared: float
+    split: InterfaceSplit
+
+
+@dataclass(frozen=True, slots=True)
+class OpenInterface:
+    """A material edge with its mirror images, and what splitting them gains."""
+    gain: float
+    splits: list[InterfaceSplit]
+
+
 def split_crossing_rows(layout: Layout, width: float, deadline: float | None) -> Layout | None:
     """Bisect a closed row in a generated patch when that improves the spacing
     along the material curves it crosses. Open rows would split the exterior rim."""
-    points,faces,labels = layout
+    points,faces,labels = layout.points,layout.faces,layout.labels
     if width<=0. or any(len(f)!=4 for f in faces):
         return None
-    links: dict[Edge,list[tuple[Edge,int]]] = {}
+    links: dict[Edge,list[LabelledLink]] = {}
     for f,label in zip(faces,labels):
         check_deadline(deadline,'finding material rows')
         for i in range(4):
-            links.setdefault(_edge(f[i],f[(i+1)%4]),[]).append((_edge(f[(i+2)%4],f[(i+3)%4]),label))
+            links.setdefault(edge(f[i],f[(i+1)%4]),[]).append(LabelledLink(edge(f[(i+2)%4],f[(i+3)%4]),label))
     seen: set[Edge] = set()
     split: set[Edge] = set()
     for seed in sorted(links):
         owners = links[seed]
-        if len(owners)!=2 or owners[0][1]==owners[1][1] or seed in seen:
+        if len(owners)!=2 or owners[0].label==owners[1].label or seed in seen:
             continue
         pending = [seed]
         row: list[Edge] = []
@@ -150,12 +198,12 @@ def split_crossing_rows(layout: Layout, width: float, deadline: float | None) ->
             seen.add(e)
             neighbors = links[e]
             closed &= len(neighbors)==2
-            if len(neighbors)==2 and neighbors[0][1]!=neighbors[1][1]:
-                d = _distance(points[e[0]],points[e[1]])
+            if len(neighbors)==2 and neighbors[0].label!=neighbors[1].label:
+                d = distance(points[e[0]],points[e[1]])
                 if d>0.:
                     gain += d*(abs(_ln(d/width))-abs(_ln(d/(2.*width))))
             row.append(e)
-            pending.extend(other for other,_ in neighbors)
+            pending.extend(link.opposite for link in neighbors)
         if closed and gain>0.:
             split.update(row)
     if not split or len(faces)+len(split)>65536:
@@ -165,8 +213,8 @@ def split_crossing_rows(layout: Layout, width: float, deadline: float | None) ->
 
 def material_goals(layout: Layout,wanted: int) -> dict[int,int]:
     areas: dict[int,float]={}
-    for cell,slot in zip(layout[1],layout[2],strict=True):
-        areas[slot]=areas.get(slot,0.)+face_area(layout[0],cell)
+    for cell,slot in zip(layout.faces,layout.labels,strict=True):
+        areas[slot]=areas.get(slot,0.)+face_area(layout.points,cell)
     total=_sum(areas[slot] for slot in sorted(areas))
     return {slot:round(value*wanted/total) for slot,value in areas.items()} if total else {}
 
@@ -175,20 +223,20 @@ def densify_closed_rows(layout: Layout, boundary: int, target: float, masks: tup
                         admit: Admit, deadline: float | None) -> Layout | None:
     """Densify a generated fill by bisecting complete interior quad strips. A
     split preserves the original through paths and introduces no new poles."""
-    points,faces,_ = layout
+    points,faces = layout.points,layout.faces
     if target<=len(faces) or any(len(f)!=4 for f in faces):
         return None
     maps = generated_maps(boundary,points,faces,masks,MIRROR_DISTANCE,
                           lambda:check_deadline(deadline,'matching mirrored material rows'))
     if maps is None:
         return None
-    links: dict[Edge,list[tuple[Edge,int]]] = {}
+    links: dict[Edge,list[FaceLink]] = {}
     for i,f in enumerate(faces):
         check_deadline(deadline,'finding closed rows')
         for j in range(4):
-            links.setdefault(_edge(f[j],f[(j+1)%4]),[]).append((_edge(f[(j+2)%4],f[(j+3)%4]),i))
+            links.setdefault(edge(f[j],f[(j+1)%4]),[]).append(FaceLink(edge(f[(j+2)%4],f[(j+3)%4]),i))
     seen: set[Edge] = set()
-    rows: list[tuple[float,list[Edge]]] = []
+    rows: list[ClosedRow] = []
     for seed in sorted(links):
         if seed in seen:
             continue
@@ -203,13 +251,13 @@ def densify_closed_rows(layout: Layout, boundary: int, target: float, masks: tup
             seen.add(e)
             row.add(e)
             closed &= len(links[e])==2
-            pending.extend(v for v,_ in links[e])
-            pending.extend(_edge(mapping[e[0]],mapping[e[1]]) for mapping in maps)
+            pending.extend(link.opposite for link in links[e])
+            pending.extend(edge(mapping[e[0]],mapping[e[1]]) for mapping in maps)
         if closed:
             ordered = sorted(row)
-            mean = _sum(_distance(points[a],points[b]) for a,b in ordered)/len(ordered)
-            rows.append((mean,ordered))
-    rows.sort(key=lambda item:-item[0])
+            mean = _sum(distance(points[a],points[b]) for a,b in ordered)/len(ordered)
+            rows.append(ClosedRow(mean,ordered))
+    rows.sort(key=lambda row:-row.length)
 
     def extra(n: int) -> int:
         return 3 if n==4 else 1 if n==2 else 0
@@ -217,24 +265,24 @@ def densify_closed_rows(layout: Layout, boundary: int, target: float, masks: tup
     goals=material_goals(layout,_usize(_round(target)))
     def select(check_each: bool) -> Layout | None:
         counts: dict[int,int]={}
-        for slot in layout[2]:
+        for slot in layout.labels:
             counts[slot]=counts.get(slot,0)+1
         cuts = [0]*len(faces)
         chosen: set[Edge] = set()
         count = len(faces)
         best: Layout | None = None
-        for _,row in rows:
+        for row in (closed.edges for closed in rows):
             check_deadline(deadline,'choosing closed rows')
             delta: dict[int,int] = {}
             for e in row:
-                for _,i in links[e]:
-                    delta[i] = delta.get(i,0)+1
+                for link in links[e]:
+                    delta[link.face] = delta.get(link.face,0)+1
             gain = sum(extra(cuts[i]+n)-extra(cuts[i]) for i,n in sorted(delta.items()))
             if count+gain>65536 or abs(count-target)<=abs((count+gain)-target):
                 continue
             added: dict[int,int]={}
             for i,n in delta.items():
-                slot=layout[2][i]
+                slot=layout.labels[i]
                 added[slot]=added.get(slot,0)+extra(cuts[i]+n)-extra(cuts[i])
             before=sum(abs(counts[s]-goals[s]) for s in added)
             after=sum(abs(counts[s]+n-goals[s]) for s,n in added.items())
@@ -262,114 +310,8 @@ def densify_closed_rows(layout: Layout, boundary: int, target: float, masks: tup
     return candidate if candidate is not None else select(True)
 
 
-def densify_quad_pairs(layout: Layout, target: float,
-                       conflicts: Callable[[Layout,float | None],set[int]], deadline: float | None) -> Layout:
-    """Add one face per nonoverlapping pair of quads. A station on the old
-    common edge and three spokes fill the unchanged six-edge outline.
-    Coherent row insertion takes precedence over this density adjustment."""
-    wanted = _usize(_fmin(_round(target),65536.))
-
-    def normal(p: Point,q: Point,r: Point) -> Point:
-        return _cross(sub(q,p),sub(r,p))
-
-    def area(n: Point) -> float:
-        return sqrt(dot(n,n))
-
-    goals=material_goals(layout,wanted)
-    while len(layout[1])<wanted:
-        points,cells,labels = layout
-        owners: dict[Edge,tuple[int,int]] = {}
-        choices: list[tuple[float,int,int,tuple[int,int,int,int,int,int],int,Point]] = []
-        for i,face in enumerate(cells):
-            check_deadline(deadline,'pairing quads to densify')
-            for k,(a,b) in enumerate(zip(face,(*face[1:],*face[:1]))):
-                key = _edge(a,b)
-                previous = owners.get(key)
-                owners[key] = i,k
-                if previous is None:
-                    continue
-                j,position = previous
-                if labels[i]!=labels[j]:
-                    continue
-                rim = quad_pair_rim(cells[j],face,position)
-                if rim is None:
-                    continue
-                corners = [points[v] for v in rim]
-                p,q,_,s,t,_ = corners
-                x,y = normal(p,q,s),normal(s,t,p)
-                side_a,side_b = area(x),area(y)
-                if side_a*side_b<=0. or dot(x,y)<=.95*side_a*side_b:
-                    continue
-                station = .5*(p[0]+s[0]),.5*(p[1]+s[1]),.5*(p[2]+s[2])
-                best: tuple[float,int] | None = None
-                for start in range(2):
-                    smallest = inf
-                    largest = 0.
-                    valid = True
-                    for turn in (0,2,4):
-                        at = [corners[(start+turn+d)%6] for d in range(3)]
-                        quad = [Vector(v) for v in (*at,station)]  # Vectors hold the f32 corners.
-                        tri = normal(at[0],at[1],station)
-                        surface = area(tri)+area(normal(at[1],at[2],station))
-                        if surface<=0. or dot(tri,x)<=0. or not valid_polygon(quad):
-                            valid = False
-                            break
-                        smallest = _fmin(smallest,surface)
-                        largest = _fmax(largest,surface)
-                    if valid:
-                        rating = smallest/largest
-                        if best is None or rating>best[0]:
-                            best = rating,start
-                if best is not None:
-                    balance,start = best
-                    choices.append(((side_a+side_b)*balance,i,j,rim,start,station))
-        choices.sort(key=lambda choice:(-choice[0],choice[1],choice[2]))
-        # A collision in one neighborhood leaves disjoint pairs eligible.
-        respect_area=True
-        while choices:
-            counts=Counter(labels)
-            groups: list[tuple[int,int,int]]=[]
-            coords,polys,slots = list(layout[0]),list(layout[1]),list(layout[2])
-            used: set[int] = set()
-            for _,i,j,rim,start,station in choices:
-                check_deadline(deadline,'densifying quad pairs')
-                if len(polys)==wanted:
-                    break
-                if i in used or j in used or polys[i]!=cells[i] or polys[j]!=cells[j]:
-                    continue
-                if respect_area and counts[labels[i]]>=goals.get(labels[i],wanted):
-                    continue
-                counts[labels[i]]+=1
-                groups.append((i,j,len(polys)))
-                used.update((i,j))
-                v = len(coords)
-                coords.append(station)
-                a,b,c = (tuple(rim[(k+start+d)%6] for d in range(3))+(v,) for k in (0,2,4))
-                polys[i] = a
-                polys[j] = b
-                polys.append(c)
-                slots.append(labels[i])
-            following = tuple(coords),tuple(polys),tuple(slots)
-            if not groups:
-                if respect_area:
-                    respect_area=False
-                    continue
-                return layout
-            blocked=conflicts(following,deadline)
-            if not blocked:
-                layout=following
-                break
-            refused={(i,j) for i,j,k in groups if not blocked.isdisjoint((i,j,k))}
-            if not refused:
-                return layout
-            choices=[entry for entry in choices if (entry[1],entry[2]) not in refused]
-        if len(layout[1])==len(cells):
-            break
-    return layout
-
-
 def split_rows(layout: Layout, split: set[Edge], deadline: float | None) -> Layout | None:
-    points,faces,labels = layout
+    points,faces,labels = layout.points,layout.faces,layout.labels
     coords = list(points)
     mids: dict[Edge,int] = {}
     for a,b in sorted(split):
@@ -380,21 +322,21 @@ def split_rows(layout: Layout, split: set[Edge], deadline: float | None) -> Layo
     slots: list[int] = []
     for f,label in zip(faces,labels):
         check_deadline(deadline,'splitting material rows')
-        cuts = [(i,v) for i in range(4) if (v:=mids.get(_edge(f[i],f[(i+1)%4]))) is not None]
+        cuts = {i:v for i in range(4) if (v:=mids.get(edge(f[i],f[(i+1)%4]))) is not None}
         if not cuts:
             polys.append(f)
-        elif len(cuts)==2 and cuts[1][0]==cuts[0][0]+2:
-            (i,a),(j,b) = cuts
+        elif len(cuts)==2 and (i:=min(cuts))+2==(j:=max(cuts)):
+            a,b = cuts[i],cuts[j]
             polys.extend(((a,f[i+1],f[j],b),(b,f[(j+1)%4],f[i],a)))
         elif len(cuts)==4:
             c = len(coords)
             coords.append((_sum(points[v][0] for v in f)*.25,_sum(points[v][1] for v in f)*.25,
                            _sum(points[v][2] for v in f)*.25))
-            polys.extend((f[i],cuts[i][1],c,cuts[(i+3)%4][1]) for i in range(4))
+            polys.extend((f[i],cuts[i],c,cuts[(i+3)%4]) for i in range(4))
         else:
             return None
         slots.extend([label]*(len(polys)-len(slots)))
-    return (tuple(coords),tuple(polys),tuple(slots)) if len(polys)<=65536 else None
+    return Layout(tuple(coords),tuple(polys),tuple(slots)) if len(polys)<=65536 else None
 
 
 def bridge_contours(a: Sequence[Point], b: Sequence[Point], deadline: float | None
@@ -406,10 +348,10 @@ def bridge_contours(a: Sequence[Point], b: Sequence[Point], deadline: float | No
         return None
     pts = [_f32p(p) for p in chain(a,b)]
     vectors = [Vector(p) for p in pts]
-    starts = sorted(range(n),key=lambda j:_distance(a[0],b[j]))
+    starts = sorted(range(n),key=lambda j:distance(a[0],b[j]))
     best: list[tuple[int,...]] | None = None
     best_cost = inf
-    steps = ((1,1),(2,0),(0,2))
+    steps = Advance(1,1),Advance(2,0),Advance(0,2)
     for offset in starts[:4]:
         def lower(i: int) -> int:
             return i%m
@@ -436,8 +378,8 @@ def bridge_contours(a: Sequence[Point], b: Sequence[Point], deadline: float | No
                 base = cost[at(i,j)]
                 if not isfinite(base):
                     continue
-                for s,(di,dj) in enumerate(steps):
-                    if i+di>m or j+dj>n:
+                for s,step in enumerate(steps):
+                    if i+step.first>m or j+step.second>n:
                         continue
                     q = cell(i,j,s)
                     if not valid_polygon([vectors[k] for k in q]):
@@ -448,10 +390,10 @@ def bridge_contours(a: Sequence[Point], b: Sequence[Point], deadline: float | No
                         # Differences of the f32 corners are taken in f32, then measured in f64.
                         u = _sub32(poly[(k+3)%4],poly[k])
                         v = _sub32(poly[(k+1)%4],poly[k])
-                        x = _cross(u,v)
+                        x = cross(u,v)
                         penalty = _fmax(penalty,(dot(u,u)+dot(v,v))/_fmax(2.*sqrt(dot(x,x)),1e-20))
                     score = base+log1p(penalty)
-                    to = at(i+di,j+dj)
+                    to = at(i+step.first,j+step.second)
                     if score<cost[to]:
                         cost[to] = score
                         prev[to] = s
@@ -461,17 +403,17 @@ def bridge_contours(a: Sequence[Point], b: Sequence[Point], deadline: float | No
         i,j = m,n
         while i+j>0:
             s = prev[at(i,j)]
-            i -= steps[s][0]
-            j -= steps[s][1]
+            i -= steps[s].first
+            j -= steps[s].second
             faces.append(cell(i,j,s))
         # Across the cyclic cut the same spoke can be visited twice. Only the
         # two prescribed contours may be boundary edges of the stitched band.
-        owners: dict[Edge,list[int]] = {}
+        uses: dict[Edge,EdgeUse] = {}
         for f in faces:
             for x,y in zip(f,(*f[1:],*f[:1])):
-                row = owners.setdefault(_edge(x,y),[0,0])
-                row[0] += 1
-                row[1] += 1 if x<y else -1
+                use = uses.setdefault(edge(x,y),EdgeUse())
+                use.count += 1
+                use.balance += 1 if x<y else -1
 
         def on_loop(x: int,y: int) -> bool:
             if x<m and y<m:
@@ -480,7 +422,7 @@ def bridge_contours(a: Sequence[Point], b: Sequence[Point], deadline: float | No
                 return y==x+1 or (x==m and y==m+n-1)
             return False
 
-        if (all(row[0]==1 if on_loop(x,y) else row==[2,0] for (x,y),row in owners.items())
+        if (all(use.count==1 if on_loop(x,y) else use==EdgeUse(2,0) for (x,y),use in uses.items())
                 and triangles_clear(Patch(0,tuple(pts),tuple(faces)),deadline)):
             best_cost = cost[at(m,n)]
             best = faces
@@ -489,7 +431,7 @@ def bridge_contours(a: Sequence[Point], b: Sequence[Point], deadline: float | No
 
 def _nearest(surface: BVHTree, point: Point, deadline: float | None) -> Point:
     check_deadline(deadline,'projecting material contour rows')
-    hit = nearest_point(surface,Vector(point))[0]  # Vector rounds the query to f32.
+    hit = nearest_point(surface,Vector(point)).location  # Vector rounds the query to f32.
     if hit is None:
         # The Rust helper cannot build an empty TriangleDistance.
         raise ValueError('Empty nearest surface')
@@ -511,7 +453,7 @@ def contour_rows(a: Sequence[Point], b: Sequence[Point], count: int, inset: bool
         best = inf
         for offset in range(n):
             check_deadline(deadline,'matching inset contours')
-            gaps = [_distance(a[i],b[(offset+n-i)%n]) for i in range(n)]
+            gaps = [distance(a[i],b[(offset+n-i)%n]) for i in range(n)]
             cost = _sum(g*g for g in gaps)
             if cost<best:
                 best,start = cost,offset
@@ -530,15 +472,15 @@ def contour_rows(a: Sequence[Point], b: Sequence[Point], count: int, inset: bool
                 j = (i+1)%n
                 faces.append((prior[i],prior[j],following[j],following[i]))
             prior = following
-        return points,faces
+        return ContourMesh(points,faces)
     if count==1:
         bridged = bridge_contours(a,b,deadline)
-        return None if bridged is None else (points,bridged)
+        return None if bridged is None else ContourMesh(points,bridged)
 
     def lengths(ring: Sequence[Point]) -> list[float]:
         arc = [0.]
         for p,q in zip(ring,(*ring[1:],*ring[:1])):
-            arc.append(arc[-1]+_distance(p,q))
+            arc.append(arc[-1]+distance(p,q))
         return arc
 
     def sample(ring: Sequence[Point], arc: list[float], t: float) -> Point:
@@ -553,7 +495,7 @@ def contour_rows(a: Sequence[Point], b: Sequence[Point], count: int, inset: bool
     for offset in lb[:len(b)]:
         check_deadline(deadline,'matching contour phases')
         t = offset/_fmax(lb[len(b)],1e-30)
-        gaps = [_distance(sample(a,la,k/32.),sample(b,lb,t-k/32.)) for k in range(32)]
+        gaps = [distance(sample(a,la,k/32.),sample(b,lb,t-k/32.)) for k in range(32)]
         cost = _sum(g*g for g in gaps)
         if cost<best:
             best = cost
@@ -584,28 +526,28 @@ def contour_rows(a: Sequence[Point], b: Sequence[Point], count: int, inset: bool
                      for f in bridged)
         following.reverse()
         prior = following
-    return points,faces
+    return ContourMesh(points,faces)
 
 
 def face_area(points: Sequence[Point], f: tuple[int,...]) -> float:
     total = (0.,0.,0.)
     for u,v in pairwise(f[1:]):
-        n = _cross(sub(points[u],points[f[0]]),sub(points[v],points[f[0]]))
+        n = cross(sub(points[u],points[f[0]]),sub(points[v],points[f[0]]))
         total = total[0]+n[0],total[1]+n[1],total[2]+n[2]
     return sqrt(dot(total,total))*.5
 
 
 def target_width(source: Layout, target: float) -> float:
-    points = source[0]
+    points = source.points
 
-    area = _sum(face_area(points,f) for f in source[1])
+    area = _sum(face_area(points,f) for f in source.faces)
     return _fmax(sqrt(area/_fmax(target,1.)),1e-12)
 
 
 def coarsen_interfaces(layout: Layout, rim: int, target: float, deadline: float | None) -> Layout | None:
     """Remove redundant samples on a generated seam and repave the incident faces on
     both sides. A chord must satisfy the same curve test as whole-disk transfers."""
-    points,faces,labels = layout
+    points,faces,labels = layout.points,layout.faces,layout.labels
     traced = arcs(points,faces,labels,rim,deadline)
     if traced is None:
         return None
@@ -615,8 +557,8 @@ def coarsen_interfaces(layout: Layout, rim: int, target: float, deadline: float 
             incident[v].append(i)
     removed: set[int] = set()
     added: list[tuple[tuple[int,...],int]] = []
-    for key in sorted(traced[0]):
-        path = list(traced[0][key])
+    for key in sorted(traced.paths):
+        path = list(traced.paths[key])
         if len(path)<4:
             continue
         if path[0]==path[-1]:
@@ -643,9 +585,9 @@ def coarsen_interfaces(layout: Layout, rim: int, target: float, deadline: float 
             for slot in sorted(sides):
                 rows = sides[slot]
                 loops = domain_loops(rows,[slot]*len(rows),deadline)
-                if len(loops)!=1 or len(loops[0][1])!=1:
+                if len(loops)!=1 or len(loops[0].loops)!=1:
                     break
-                cycle = loops[0][1][0]
+                cycle = loops[0].loops[0]
                 if a not in cycle or b not in cycle:
                     break
                 ring = [v for v in cycle if v!=a and v!=b]
@@ -687,34 +629,35 @@ def coarsen_interfaces(layout: Layout, rim: int, target: float, deadline: float 
             ids.append(remap[v])
         polygons.append(tuple(ids))
         slots.append(slot)
-    return tuple(pts),tuple(polygons),tuple(slots)
+    return Layout(tuple(pts),tuple(polygons),tuple(slots))
 
 
 def refine_interfaces(layout: Layout, target: float, width: float, deadline: float | None) -> Layout | None:
     """Split a material edge on both sides of an independently generated layout. Each
     adjacent quad transitions from three edge segments back to one at its far edge."""
-    wanted = _usize(_round((target-len(layout[1]))/6.))
+    wanted = _usize(_round((target-len(layout.faces))/6.))
     if wanted==0:
         return None
-    candidates: list[tuple[float,int,int,int,int]] = []
+    candidates: list[LongInterface] = []
     for (a,b),(i,j) in interface_owners(layout,deadline).items():
         # Only split if the three segments are closer to the requested spacing.
-        squared = d2(layout[0][a],layout[0][b])
+        squared = d2(layout.points[a],layout.points[b])
         if squared>3.*width*width:
-            candidates.append((squared,a,b,i,j))
-    candidates.sort(key=lambda candidate:(-candidate[0],candidate[1]))
-    return subdivide_interfaces(layout,((a,b,i,j) for _,a,b,i,j in candidates),wanted,deadline)
+            candidates.append(LongInterface(squared,InterfaceSplit(a,b,i,j)))
+    candidates.sort(key=lambda candidate:(-candidate.squared,candidate.split.a))
+    return subdivide_interfaces(layout,(candidate.split for candidate in candidates),wanted,deadline)
 
 
 def interface_owners(layout: Layout, deadline: float | None) -> dict[Edge,tuple[int,int]]:
     """Material interface edges between two quads, in edge order."""
     owners: dict[Edge,list[int]] = {}
-    for i,face in enumerate(layout[1]):
+    for i,face in enumerate(layout.faces):
         check_deadline(deadline,'finding material interfaces')
         for a,b in zip(face,(*face[1:],*face[:1])):
-            owners.setdefault(_edge(a,b),[]).append(i)
+            owners.setdefault(edge(a,b),[]).append(i)
     return {e:(fs[0],fs[1]) for e,fs in sorted(owners.items()) if len(fs)==2
-            and layout[2][fs[0]]!=layout[2][fs[1]] and len(layout[1][fs[0]])==len(layout[1][fs[1]])==4}
+            and layout.labels[fs[0]]!=layout.labels[fs[1]]
+            and len(layout.faces[fs[0]])==len(layout.faces[fs[1]])==4}
 
 
 def refine_open_interfaces[T](layout: Layout, boundary: int, width: float, masks: tuple[int,...],
@@ -726,21 +669,21 @@ def refine_open_interfaces[T](layout: Layout, boundary: int, width: float, masks
     if width<=0.:
         return None
     owners = interface_owners(layout,deadline)
-    points = layout[0]
-    maps = generated_maps(boundary,points,layout[1],masks,MIRROR_DISTANCE,
+    points = layout.points
+    maps = generated_maps(boundary,points,layout.faces,masks,MIRROR_DISTANCE,
                           lambda:check_deadline(deadline,'matching mirrored material rows'))
     if maps is None:
         return None
     visited: set[Edge] = set()
-    candidates: list[tuple[float,list[tuple[int,int,int,int]]]] = []
+    candidates: list[OpenInterface] = []
     for a,b in owners:
         check_deadline(deadline,'ranking open material interfaces')
         if (a,b) in visited:
             continue
-        orbit = sorted({(a,b),*(_edge(mapping[a],mapping[b]) for mapping in maps)})
+        orbit = sorted({(a,b),*(edge(mapping[a],mapping[b]) for mapping in maps)})
         visited.update(orbit)
         used_faces: set[int] = set()
-        pairs: list[tuple[int,int,int,int]] = []
+        pairs: list[InterfaceSplit] = []
         gain = 0.
         for x,y in orbit:
             owner = owners.get((x,y))
@@ -753,14 +696,14 @@ def refine_open_interfaces[T](layout: Layout, boundary: int, width: float, masks
             if j in used_faces:
                 break
             used_faces.add(j)
-            d = _distance(points[x],points[y])
+            d = distance(points[x],points[y])
             if d>0.:
                 gain += d*(abs(_ln(d/width))-abs(_ln(d/(3.*width))))
-            pairs.append((x,y,i,j))
-        if len(pairs)==len(orbit) and gain>0. and len(layout[1])+6*len(pairs)<=65536:
-            candidates.append((gain,pairs))
-    candidates.sort(key=lambda candidate:(-candidate[0],candidate[1]))
-    for _,pairs in candidates:
+            pairs.append(InterfaceSplit(x,y,i,j))
+        if len(pairs)==len(orbit) and gain>0. and len(layout.faces)+6*len(pairs)<=65536:
+            candidates.append(OpenInterface(gain,pairs))
+    candidates.sort(key=lambda candidate:(-candidate.gain,candidate.splits))
+    for pairs in (candidate.splits for candidate in candidates):
         trial = subdivide_interfaces(layout,pairs,len(pairs),deadline)
         if trial is not None:
             accepted = admit(trial,deadline)
@@ -769,12 +712,13 @@ def refine_open_interfaces[T](layout: Layout, boundary: int, width: float, masks
     return None
 
 
-def subdivide_interfaces(layout: Layout, candidates: Iterable[tuple[int,int,int,int]], wanted: int,
+def subdivide_interfaces(layout: Layout, candidates: Iterable[InterfaceSplit], wanted: int,
                          deadline: float | None) -> Layout | None:
-    points,faces,labels = list(layout[0]),list(layout[1]),list(layout[2])
+    points,faces,labels = list(layout.points),list(layout.faces),list(layout.labels)
     used = [False]*len(faces)
     added = 0
-    for a,b,i,j in candidates:
+    for split in candidates:
+        a,b,i,j = split.a,split.b,split.first,split.second
         check_deadline(deadline,'subdividing material interfaces')
         if used[i] or used[j]:
             continue
@@ -799,4 +743,4 @@ def subdivide_interfaces(layout: Layout, candidates: Iterable[tuple[int,int,int,
         added += 1
         if added==wanted:
             break
-    return (tuple(points),tuple(faces),tuple(labels)) if added>0 else None
+    return Layout(tuple(points),tuple(faces),tuple(labels)) if added>0 else None

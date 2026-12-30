@@ -21,8 +21,15 @@ class Plan:
     edges: tuple[int, ...]
     faces: tuple[int, ...]
     donors: frozenset[int]
-    counts: tuple[tuple[int, int], ...]
-    winding: tuple[tuple[int, bool], ...]
+    # Source rim edge -> the faces it keeps, in `patch_application.Region.counts` form.
+    counts: dict[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class ReflectedRegion:
+    """A planned mirrored copy and whether its side of the selection was selected."""
+    record: Region
+    selected: bool
 
 
 def creation_order(layout: topology.Patch) -> topology.Patch:
@@ -66,18 +73,19 @@ def reflected(source: topology.Patch, target: adaptive_input.Graph,
     indices = {frozenset(edge): i for i, edge in enumerate(target.edges)}
     if not barriers <= indices.keys():
         raise symmetry.SymmetryError('The mirrored boundary is missing an edge.')
-    counts: list[tuple[int, int]] = []
-    winding: list[tuple[int, bool]] = []
+    counts: dict[int, int] = {}
+    # Whether each source boundary edge's retained winding runs along its stored direction.
+    directions: dict[int, bool] = {}
     donors = set(region)
     for edge in barriers:
         i = indices[edge]
         old = [(face, start) for face, start in incidence.get(edge, ()) if face in selected]
         outside = [(face, start) for face, start in incidence.get(edge, ()) if face not in selected]
-        counts.append((target.edge_keys[i], len(outside)+1))
+        counts[target.edge_keys[i]] = len(outside)+1
         if len(old) == 1:
-            winding.append((target.edge_keys[i], old[0][1] == target.edges[i][0]))
+            directions[target.edge_keys[i]] = old[0][1] == target.edges[i][0]
         elif not old and len(outside) == 1:
-            winding.append((target.edge_keys[i], outside[0][1] != target.edges[i][0]))
+            directions[target.edge_keys[i]] = outside[0][1] != target.edges[i][0]
         if not region:
             donors.update(target.face_keys[face] for face, _ in outside)
     deleted = {edge for edge, linked in incidence.items()
@@ -92,7 +100,6 @@ def reflected(source: topology.Patch, target: adaptive_input.Graph,
     if any(len(proposed.get(edge, ())) != 1 for edge in barriers):
         raise symmetry.SymmetryError('The mirrored replacement did not join its '
                                      + 'boundary correctly.')
-    directions = dict(winding)
     for edge in barriers:
         i = indices[edge]
         key = target.edge_keys[i]
@@ -103,15 +110,15 @@ def reflected(source: topology.Patch, target: adaptive_input.Graph,
     return Plan(topology.Patch(count, points, faces),
         tuple(sorted(target.vertex_keys[i] for i in inside)),
         tuple(sorted(target.edge_keys[indices[edge]] for edge in deleted)),
-        tuple(sorted(region)), frozenset(donors), tuple(sorted(counts)), tuple(sorted(winding)))
+        tuple(sorted(region)), frozenset(donors), dict(sorted(counts.items())))
 
 
 def regions(data: MeshData, layout: topology.Patch, images: list[Image],
             capture: Callable[[tuple[int, ...]], Donor], deadline: float | None,
-            initial: dict[int, Vector] | None = None) -> list[tuple[Region, bool]]:
+            initial: dict[int, Vector] | None = None) -> list[ReflectedRegion]:
     """Plan distinct reflected regions and their donors; free partial output on refusal."""
     initial = initial or {}
-    records: list[tuple[Region, bool]] = []
+    records: list[ReflectedRegion] = []
     try:
         source = creation_order(layout)
         canonical = frozenset(images[0].ring)
@@ -134,7 +141,7 @@ def regions(data: MeshData, layout: topology.Patch, images: list[Image],
                 copied = reflected(source, graph, image.faces,
                                           image.mask, deadline)
                 captured = capture(tuple(sorted(copied.donors)))
-                records.append((Region(tuple(aligned), copied.faces, copied.edges,
+                records.append(ReflectedRegion(Region(tuple(aligned), copied.faces, copied.edges,
                     copied.vertices, copied.counts, {}, layout=copied.layout, donor=captured),
                     image.selected))
                 if initial:
@@ -145,6 +152,6 @@ def regions(data: MeshData, layout: topology.Patch, images: list[Image],
 
         return records
     except BaseException:
-        for record, _ in records:
-            record.free()
+        for copy in records:
+            copy.record.free()
         raise

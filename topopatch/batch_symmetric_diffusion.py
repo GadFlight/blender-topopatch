@@ -4,42 +4,45 @@ from collections.abc import Callable
 from mathutils import Vector
 from . import geometry
 from .batch_data import MeshData
+from .geometry_core import Coupling
+from .symmetry import Orbit
 
-type Groups = list[list[tuple[int, int]]]
+type Groups = list[Orbit]
 
 
-def groups(orbit_of: Callable[[int], tuple[tuple[int, int], ...]],
-           movable: list[int]) -> Groups | None:
-    """Acquire complete movable groups from validated source correspondence."""
+def groups(orbit_of: Callable[[int], Orbit], movable: list[int]) -> Groups | None:
+    """Acquire complete movable groups from validated source correspondence, each with its
+    members in mask order."""
     members = set(movable)
     visited: set[int] = set()
     result: Groups = []
     for vertex in movable:
         if vertex in visited:
             continue
-        orbit = list(orbit_of(vertex))
-        if any(other not in members for other, _ in orbit):
+        orbit = orbit_of(vertex)
+        if any(other not in members for other in orbit.vertices()):
             return None
-        result.append(sorted(orbit, key=lambda pair: pair[1]))
-        visited.update(other for other, _ in orbit)
+        result.append(Orbit(tuple(sorted(orbit, key=lambda member: member.mask))))
+        visited.update(orbit.vertices())
     return result
 
 
 def solve(data: MeshData, movable: list[int], orbits: Groups,
-          adjacent: list[list[tuple[int, float]]], diagonal: list[float], rhs: list[Vector],
+          adjacent: list[list[Coupling]], diagonal: list[float], rhs: list[Vector],
           tolerance: float, deadline: float | None) -> list[list[float]]:
     """Assemble signed sparse representative rows independently of the Rust solver."""
     indices = {v: row for row, v in enumerate(movable)}
     layout: dict[int, tuple[int, tuple[float, ...], tuple[float, ...]]] = {}
     source = data.source.positions
     for group, orbit in enumerate(orbits):
-        root = orbit[0][0]
+        root = orbit.image(0)
         planes = 0
-        for v, mask in orbit:
-            if v == root:
-                planes |= mask
+        for member in orbit:
+            if member.vertex == root:
+                planes |= member.mask
         base = [0. if planes & (1 << k) else source.item(root, k) for k in range(3)]
-        for v, mask in orbit:
+        for member in orbit:
+            v, mask = member.vertex, member.mask
             if indices[v] in layout:
                 continue
             signs = tuple(0. if planes & (1 << k) else -1. if mask & (1 << k) else 1.
@@ -65,8 +68,9 @@ def solve(data: MeshData, movable: list[int], orbits: Groups,
             row = rows[group]
             d[row] += diagonal[i]
             value = rhs[i][axis]-diagonal[i]*offset[axis]
-            for j, weight in adjacent[i]:
-                other, other_signs, other_offset = layout[j]
+            for coupling in adjacent[i]:
+                weight = coupling.weight
+                other, other_signs, other_offset = layout[coupling.column]
                 value += weight*other_offset[axis]
                 if other_signs[axis]:
                     column = rows[other]
@@ -76,7 +80,8 @@ def solve(data: MeshData, movable: list[int], orbits: Groups,
                     else:
                         edges[row][column] = edges[row].get(column, 0.)+coefficient
             b[row].x += sign*value
-        values = geometry.diffusion_reference([sorted(row.items()) for row in edges], d, b,
+        values = geometry.solve_diffusion(
+            [[Coupling(column, weight) for column, weight in sorted(row.items())] for row in edges], d, b,
             tolerance, deadline, 'solving symmetric diffusion')
         for i, (group, signs, _) in layout.items():
             if signs[axis]:

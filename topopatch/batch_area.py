@@ -7,6 +7,7 @@ from mathutils import Vector
 from .batch_data import MeshData, integer_list
 from .batch_arrays import Floats, FloatVector, Integers
 from . import geometry
+from .fill_measures import FaceSizes
 
 
 NO_FACE_AREA = 'The selected patch has no measurable surface area.'
@@ -61,12 +62,12 @@ class Area:
             (sums[:, 0]*sums[:, 0]+sums[:, 1]*sums[:, 1])+sums[:, 2]*sums[:, 2]), dtype=np.float32)
         return np.asarray(lengths*np.float32(.5), dtype=np.float32)
 
-    def size_percentiles(self, points: Floats, fine_end: bool = False) -> tuple[float,float]:
+    def size_percentiles(self, points: Floats, fine_end: bool = False) -> FaceSizes:
         sizes = np.sort(self.face_areas(points))
         covered = np.cumsum(sizes,dtype=np.float64)
         total = float(covered.item(-1))
         indices = np.searchsorted(covered,[.5*total,(.05 if fine_end else .95)*total])
-        return float(sizes.item(indices.item(0))),float(sizes.item(indices.item(1)))
+        return FaceSizes(float(sizes.item(indices.item(0))),float(sizes.item(indices.item(1))))
 
     def measure(self, points: Floats) -> float:
         total = fsum(self.face_areas(points).tolist())
@@ -105,8 +106,8 @@ class Region:
     def local(self, proposal: dict[int, Vector]) -> dict[int, Vector]:
         return {self.indices[v]: p for v, p in proposal.items() if v in self.indices}
 
-    def size_percentiles(self, proposal: dict[int, Vector], fine_end: bool = False) -> tuple[float,float]:
-        """Face area at the median and 95th percentile of covered surface area."""
+    def size_percentiles(self, proposal: dict[int, Vector], fine_end: bool = False) -> FaceSizes:
+        """Face area at the median and the 95th (fine end: 5th) percentile of covered area."""
         points = self.area.positions.copy()
         for row,p in self.local(proposal).items():
             points[row] = p.x,p.y,p.z
@@ -119,6 +120,7 @@ class Region:
 def fit(area: Area, targets: dict[int, Vector], center: Vector, normal: Vector, target: float,
         deadline: float | None,
         project: Callable[[dict[int, Vector]], dict[int, Vector]] | None) -> dict[int, Vector]:
+    """Scale `targets` about `center` until `area` measures `target`, or as near as it can."""
     radial: dict[int, Vector] = {}
     axial: dict[int, Vector] = {}
     for vertex, co in targets.items():
@@ -131,9 +133,9 @@ def fit(area: Area, targets: dict[int, Vector], center: Vector, normal: Vector, 
     center_row = np.array(tuple(center), dtype=np.float32)
     trial = area.positions.copy()
     positions: dict[int, Vector] = {}
-    closest = float('inf')
+    closest,nearest = 1.,float('inf')  # The best scale tested and how far its area misses.
     def evaluate(scale: float) -> float:
-        nonlocal positions,closest
+        nonlocal positions,closest,nearest
         geometry.check_deadline(deadline, 'matching the selected area in TopoCircle')
         proposed = center_row+radial_rows*np.float32(scale)+axial_rows
         if project is not None:
@@ -145,14 +147,10 @@ def fit(area: Area, targets: dict[int, Vector], center: Vector, normal: Vector, 
         else:
             trial[rows] = proposed
         total = area.measure(trial)
-        if abs(total-target)<abs(closest-target):
-            closest=total
+        if abs(total-target)<nearest:
+            closest,nearest = scale,abs(total-target)
         geometry.check_deadline(deadline, 'matching the selected area in TopoCircle')
         return total
-    def miss(reason: str) -> geometry.CircleRetry:
-        return geometry.CircleRetry(reason,
-            f'Requested area {target:.6e}. Closest tested area {closest:.6e}. '
-            + 'Areas are in squared mesh units. The accepted relative error is at most 0.0001%.')
     def accepted(total: float) -> bool:
         return abs(total/target-1) <= 1e-6
     def result() -> dict[int, Vector]:
@@ -180,17 +178,15 @@ def fit(area: Area, targets: dict[int, Vector], center: Vector, normal: Vector, 
         low_total = evaluate(low)
         if accepted(low_total):
             return result()
-    if high_total < target or low_total > target:
-        raise miss('The circle sizes tested never reached the requested area.')
     # Radial area grows about quadratically with the scale, so the root of sqrt(area) is
     # nearly linear: the Illinois secant converges in a few evaluations where bisection
     # took about twenty, each a full projection with Original Surface. The bracket is
     # kept, and a secant step outside it falls back to bisection, so a jump between
-    # surface layers still ends in the same refusal after the same number of evaluations.
+    # surface layers ends after the same number of evaluations.
     root = sqrt(target)
     low_gap, high_gap = sqrt(low_total)-root, sqrt(high_total)-root
     side = 0
-    for _ in range(40):
+    for _ in range(40 if low_total <= target <= high_total else 0):
         middle = (high-high_gap*(high-low)/(high_gap-low_gap) if high_gap != low_gap
                   else (low+high)/2)
         if not low < middle < high:
@@ -209,16 +205,13 @@ def fit(area: Area, targets: dict[int, Vector], center: Vector, normal: Vector, 
             if side > 0:
                 low_gap /= 2
             side = 1
-    if project is not None:
-        raise miss(
-            'None of the tested circle sizes reached the requested area after fitting to the '
-            + 'original surface. Choose Flat or Dome if either shape works for this patch.')
-    raise miss(
-        'None of the tested circle sizes matched the requested area closely enough.')
+    # A surface can make the area jump between scales; the closest circle then stands.
+    _ = evaluate(closest)
+    return result()
 
 
 def density_sizes(data: MeshData, faces: tuple[int, ...], proposal: dict[int, Vector],
-                  fine_end: bool) -> tuple[float, float]:
+                  fine_end: bool) -> FaceSizes:
     if not faces:
         raise geometry.CircleRetry(NO_FACE_AREA)
     return Region(data, faces, []).size_percentiles(proposal, fine_end)

@@ -8,21 +8,22 @@ from bmesh.types import BMesh
 from mathutils import Vector
 from .geometry import (CalculationLimit, CircleRetry, FloatVector, Rows, check_deadline,
                        fit_polygon)
-from .interiors import Replacement
 from .patch_result import BasePatch
 from .surface import GoalShape, ProjectionStatus, SurfaceGuide, FULL_STRENGTH, FULL_REACH
-from .symmetric_regions import project_correspondence
-from .batch_data import MeshData, integer_list
+from .symmetric_regions import OrbitOrder, project_correspondence
+from .batch_data import FineSurface, MeshData, integer_list
 from .batch_constraints import Constraints
 from .batch_diffusion import Context as Diffusion
 from .batch_repair import Context as RepairContext
 from .batch_adapt import Planner, refuse_source_repair
 from .batch_outward import PolygonTable
 from .analysis_engine import failure_details, current_engine, NativePolygoned, using_native
-from .batch_boundary import native_refusal
+from .batch_boundary import native_refusal, winds_with
+from .batch_arrays import Maps, map_buffers
+from .geometry_core import native_call, remaining_seconds
 from . import batch_rebuild
 from . import patch_plan
-from . import batch_polygon
+from . import batch_polygon, crossings, goal_surface, symmetry
 from . import batch_regions
 from . import batch_region_input as region_input
 from . import mesh_snapshot
@@ -33,8 +34,16 @@ from . import batch_data
 MAX_CORNERS = 256
 
 
-def ordered_corners(data: MeshData,
-                    vertices: list[int]) -> tuple[list[int], Vector, Vector, Vector]:
+@dataclass(frozen=True, slots=True)
+class Corners:
+    """Polygon corners in cyclic order and the plane they were ordered in (native `Corners`)."""
+    rows: list[int]
+    center: Vector
+    u: Vector
+    v: Vector
+
+
+def ordered_corners(data: MeshData, vertices: list[int]) -> Corners:
     """Infer cyclic order in the best-fit plane, requiring convex corners."""
     if len(vertices) < 3:
         raise CircleRetry(
@@ -59,8 +68,8 @@ def ordered_corners(data: MeshData,
     faces = integer_list(data.affected(np.array(vertices, dtype=np.int32)))
     average = Vector()
     if faces:
-        _, normals = PolygonTable([data.corners(f) for f in faces],
-                                  np.array(vertices, dtype=np.int32)).normals(data.source.positions)
+        normals = PolygonTable([data.corners(f) for f in faces],
+                               np.array(vertices, dtype=np.int32)).normals(data.source.positions).vertices
         summed: FloatVector = np.asarray(np.sum(normals, axis=0), dtype=np.float64)
         average = Vector((summed.item(0), summed.item(1), summed.item(2)))
     if normal.dot(average) < 0:
@@ -73,14 +82,15 @@ def ordered_corners(data: MeshData,
            b, c in zip(ordered, ordered[1:]+ordered[:1], ordered[2:]+ordered[:2])):
         raise CircleRetry('Select the corners of one convex polygon; leave interior and '
                           + 'intermediate side vertices unselected.')
-    return ordered, center, u, v_axis
+    return Corners(ordered, center, u, v_axis)
 
 
 @dataclass
 class Shape:
     positions: dict[int, Vector]
     faces: set[int]
-    guide: SurfaceGuide | None
+    # The surface the sides moved over, taken along with them.
+    fine: FineSurface
     count: int
 
 
@@ -99,7 +109,7 @@ def polygon_fill(data: MeshData, angles: float, equal_sides: float, status: Proj
     it routed and the shape's projection, and raises a failure of either."""
     engine = current_engine()
     assert engine is not None
-    axes = () if constraints is None else tuple(axis for axis, _ in constraints.maps)
+    axes = () if constraints is None else tuple(entry.axis for entry in constraints.maps)
     def take(polygoned: NativePolygoned) -> None:
         owner = polygoned.outline
         retained = selection.polygon
@@ -111,8 +121,8 @@ def polygon_fill(data: MeshData, angles: float, equal_sides: float, status: Proj
             details = failure_details(error)
             progress = details.projection_status
             if progress is not None:
-                status.missed += progress[0]
-                status.outside += progress[1]
+                status.missed += progress.missed
+                status.outside += progress.outside
                 status.projection_started = details.projection_started
             if isinstance(error, TimeoutError):
                 raise CalculationLimit(polygoned.stage) from error
@@ -150,13 +160,14 @@ def shape(data: MeshData, angles: float, equal_sides: float, status: ProjectionS
         raise ValueError('Polygon selection does not belong to this input phase')
     if constraints is not None and constraints.data is not data:
         raise ValueError('Polygon symmetry does not belong to this input phase')
-    corners, center, u, v_axis = ordered_corners(data,
+    ordered = ordered_corners(data,
         integer_list(np.flatnonzero(
             data.source.flags['.select_vert'] & ~data.source.flags['.hide_vert']).astype(np.int32)))
+    corners,center,u,v_axis = ordered.rows,ordered.center,ordered.u,ordered.v
     if any(data.hidden_geometry.item(v) for v in corners):
         raise CircleRetry('A selected polygon corner touches hidden geometry. Reveal it first.')
     normal = u.cross(v_axis).normalized()
-    axes = () if constraints is None else tuple(axis for axis, _ in constraints.maps)
+    axes = () if constraints is None else tuple(entry.axis for entry in constraints.maps)
     indices = tuple(corners)
     outline = None if selection is None else selection.polygon
     # An outline the Rust helper routed keeps its sides and faces there.
@@ -164,7 +175,7 @@ def shape(data: MeshData, angles: float, equal_sides: float, status: ProjectionS
             or outline.axes != axes):
         def orbit(vertex: int) -> dict[int, int]:
             assert constraints is not None
-            return dict((mask, other) for other, mask in constraints.orbit(vertex))
+            return constraints.orbit(vertex).by_mask()
         outline = batch_polygon.outline(data, corners, axes,
                                         None if constraints is None else orbit, deadline)
         if selection is not None:
@@ -208,20 +219,68 @@ def shape(data: MeshData, angles: float, equal_sides: float, status: ProjectionS
         targets = guide.project(targets, FULL_STRENGTH, status,
                                 check=lambda: check_deadline(deadline, 'projecting polygon sides'),
                                 deadline=deadline)
-        targets = project_correspondence(targets, maps, lambda v: (*planner.point(v), v))
+        targets = project_correspondence(targets, maps,
+                                         lambda v: OrbitOrder.of(planner.point(v), v))
     if angles == 0 and equal_sides == 0:
         targets.update((p, planner.point(p).copy()) for p in corners)
     replaced = set(outline.faces)
+    patches = [goal_surface.Patch((tuple(ring),), outline.faces)]
+    normals = [normal]
     if constraints is not None:
-        images = region_input.images(data, ((tuple(ring), outline.faces),), constraints.maps,
+        images = region_input.images(data, (batch_regions.Region(tuple(ring), outline.faces),), constraints.maps,
                                      deadline, replacement=True)
-        replaced.update(f for image in images for f in image.faces)
+        for image in images:
+            replaced.update(image.faces)
+            if outline.faces.isdisjoint(image.faces):
+                patches.append(goal_surface.Patch((image.ring,), image.faces))
+                normals.append(Vector(symmetry.reflected(normal, image.mask)))
         constraints.project(targets, strict=True)
     fixed = {v for f in replaced for v in integer_list(data.corners(f))}-targets.keys()
     scale = max((co-center).length for co in targets.values())
     repair = planner.plan(targets, set(targets), replaced, scale, 3., deadline, protected=fixed,
                           validation='EXTERIOR', label='polygon')
-    return Shape(repair.positions, set(outline.faces), guide, len(corners))
+    crossings.refuse(data, repair.positions, replaced, deadline)
+    positions = dict(repair.positions)
+    # The patch's surface follows its new sides.
+    rims = {v: positions.get(v, data.point(v)) for patch in patches for rim in patch.rims for v in rim}
+    moves = goal_surface.carry(data, patches, normals, rims,
+                               constraints or Constraints(data, (), deadline), deadline)
+    positions.update(moves.moved)
+    return Shape(positions, set(outline.faces), moves.fine(data), len(corners))
+
+
+def selected_outline(selection: batch_regions.Selection, maps: Maps, deadline: float | None
+                     ) -> batch_regions.PolygonOutline | None:
+    """The outline of the selected corners, which can enclose stray and missing faces, or None if
+    it is refused (Python Code Only)."""
+    data = selection.data
+    constraints = Constraints(data,maps,deadline)
+    try:
+        corners = ordered_corners(data,integer_list(np.flatnonzero(
+            data.source.flags['.select_vert'] & ~data.source.flags['.hide_vert']).astype(np.int32))).rows
+        return batch_polygon.outline(data,corners,tuple(entry.axis for entry in maps),
+            lambda v: constraints.orbit(v).by_mask(),deadline,damaged=True)
+    except CircleRetry:
+        return None
+
+
+def hole_rims(selection: batch_regions.Selection, maps: Maps, deadline: float | None
+              ) -> tuple[tuple[int, ...], ...]:
+    """The rims of the holes inside the outline of the selected corners and its mirror images,
+    each wound as the missing face. An outline that is refused has none."""
+    data = selection.data
+    native = data.native_regions(deadline)
+    if native is not None:
+        with native_call('finding holes in the polygon'):
+            return tuple(tuple(rim) for rim in
+                         native.hole_rims(map_buffers(maps),False,True,remaining_seconds(deadline)))
+    outline = selected_outline(selection,maps,deadline)
+    if outline is None:
+        return ()
+    ring = [v for side in outline.sides for v in side[:-1]]
+    if not winds_with(data,ring,set(outline.faces)):
+        ring = [ring[0],*ring[:0:-1]]
+    return region_input.rims_inside(data,(batch_regions.Region(tuple(ring),outline.faces),),maps,deadline)
 
 
 def rebuild_polygon(
@@ -229,9 +288,9 @@ def rebuild_polygon(
         deadline: float | None = None, *, goal_shape: GoalShape = 'ORIGINAL',
         surrounding_layers: int = 0, allow_tris: bool = False,
         constraints: Constraints | None = None, mode: patch_plan.PatchInterior,
-        relax_interior: bool = False, capture_base: Callable[[BasePatch], None] | None = None,
+        capture_base: Callable[[BasePatch], None] | None = None,
         data: MeshData | None = None, selection: batch_regions.Selection | None = None,
-        donor_source: recovery_mesh.MeshState | None = None) -> tuple[Replacement, int]:
+        donor_source: recovery_mesh.MeshState | None = None) -> batch_rebuild.Planned:
     """Capture input when needed and bind only ordinary Topopatch's publication boundary."""
     if selection is not None:
         data = selection.data
@@ -252,21 +311,22 @@ def rebuild_polygon(
         token = batch_rebuild.polygon_fill.set(polygon_fill(
             data, angles, equal_sides, status, goal_shape, constraints, selected))
         try:
-            plan, _ = patch_plan.rebuild(bm, mode, deadline, status=status,
+            plan = patch_plan.rebuild(bm, mode, deadline, status=status,
                 goal_shape=goal_shape, constraints=constraints, allow_tris=allow_tris,
-                surrounding_layers=surrounding_layers, relax_interior=relax_interior,
-                donor_source=donor_source, selection=selected, capture_base=counted)
+                surrounding_layers=surrounding_layers,
+                donor_source=donor_source, selection=selected, capture_base=counted).plan
         finally:
             batch_rebuild.polygon_fill.reset(token)
-        return plan, corners()
+        return batch_rebuild.Planned(plan, corners())
     shaped = shape(data, angles, equal_sides, status, deadline, goal_shape=goal_shape,
                    constraints=constraints,
                    selection=selected)
-    plan, _ = patch_plan.rebuild(bm, mode, deadline, status=status,
+    plan = patch_plan.rebuild(bm, mode, deadline, status=status,
         goal_shape=goal_shape, constraints=constraints, allow_tris=allow_tris,
-        surrounding_layers=surrounding_layers, source_guide=shaped.guide,
-        relax_interior=relax_interior, donor_source=donor_source,
+        surrounding_layers=surrounding_layers,
+        donor_source=donor_source,
         preparation=batch_data.Preparation.capture(shaped.positions, shaped.faces,
-                                                   original=data.source.flags),
-        selection=selected, capture_base=counted)
-    return plan, shaped.count
+                                                   original=data.source.flags,
+                                                   fine=shaped.fine),
+        selection=selected, density_source=selected, capture_base=counted).plan
+    return batch_rebuild.Planned(plan, shaped.count)

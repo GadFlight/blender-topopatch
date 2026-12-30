@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: CC0-1.0
 """Calculation budgets owned by the adjustable operation."""
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import wraps
 from time import monotonic
 from bpy.ops import OperatorResult
@@ -10,7 +11,8 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty
 from bpy.types import Context, OperatorProperties
 from .diagnostics import DiagnosticOperator, named_materials
-from .geometry import CalculationLimit
+from .fill_settings import PREFERRED, read_search_time
+from .geometry import CalculationLimit, CircleRetry, Reason
 from .development import rejection
 from .preferences import addon_preferences, trial_seconds
 
@@ -136,17 +138,25 @@ def fill_search[T: BudgetOperation](execute: Callable[[T, Context], OperatorResu
                                     ) -> Callable[[T, Context], OperatorResult]:
     @wraps(execute)
     def run(operator: T, context: Context) -> OperatorResult:
-        responsive, first_valid = operator.effort_policy()
-        with fill_refinement.scope(responsive, first_valid=first_valid):
+        policy = operator.effort_policy()
+        with fill_refinement.scope(policy.responsive, first_valid=policy.first_valid):
             return execute(operator, context)
     return run
+
+
+@dataclass(frozen=True, slots=True)
+class EffortPolicy:
+    """How a fill search spends its budget: whether it stops refining once a result is
+    good enough (`responsive`), and whether it takes the first valid fill."""
+    responsive: bool
+    first_valid: bool
 
 
 class BudgetOperation(DiagnosticOperator):
     """Persistent search budget for privately planned adjustable operations."""
 
-    def effort_policy(self) -> tuple[bool, bool]:
-        return True, self.longer_search()
+    def effort_policy(self) -> EffortPolicy:
+        return EffortPolicy(True, self.longer_search())
     if TYPE_CHECKING:
         all_allowances: bool = False
         failure_reason: str
@@ -185,7 +195,8 @@ class BudgetOperation(DiagnosticOperator):
         allow_cleanse_border: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'},
             description='Allow a nearby border to compete with the selected border')
         allow_whatever_works: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'},
-            description='Allow a fill against a hidden adjacent face by keeping the join fixed')
+            description='Keep joins against hidden faces fixed. Restore missing mirror pairs where neighbors '
+                        + 'identify a unique match. Alignment may move shared border vertices')
         allow_partial_projection: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
         allow_ignore_symmetry: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
         allow_cross_mirror: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
@@ -193,7 +204,7 @@ class BudgetOperation(DiagnosticOperator):
     @override
     def prepare_attempt(self, context: Context) -> None:
         self.allow_partial_projection = False  # Discard the retired flag in saved operator calls.
-        if self.time_limit < 0:
+        if read_search_time(self.time_limit) is PREFERRED:
             self.time_limit = trial_seconds(context)
         if self.allowances != 'INDIVIDUAL':
             mask = int(self.allowances.rsplit('_', 1)[1])
@@ -220,6 +231,20 @@ class BudgetOperation(DiagnosticOperator):
                 | (WHATEVER_WORKS if self.allow_whatever_works else 0)
                 | (SYMMETRY if self.allow_ignore_symmetry else 0)
                 | (CROSS_MIRROR if self.allow_cross_mirror else 0))
+
+    @override
+    def show_failure(self, context: Context, error: ValueError, message: str) -> None:
+        # The repair reshapes invalid starting faces (Rust `disk_relax`, Python `physical_relax`).
+        if isinstance(error, CircleRetry) and Reason.INVALID_START in error.reasons:
+            message += ' Show Problem Vertices highlights its corners.'
+            if (supported_allowances(self.properties) & REPAIR_INTERSECTIONS
+                    and not self.properties.path_resolve('allow_repair_intersections')):
+                message += ' Enable Repair Intersections to let Topopatch adjust the starting surface.'
+            elif _interior(self.properties) == 'RELAX':
+                # Polygon shaping can invert a face that was valid in the source.
+                message += (' Interior Relax keeps the existing faces; a rebuilt Interior such as '
+                            + 'Adaptive Fill replaces them.')
+        super().show_failure(context, error, message)
 
     @override
     def disables_symmetry(self) -> bool:
@@ -251,7 +276,7 @@ class BudgetOperation(DiagnosticOperator):
         self.failure_reason = ''
         self.timed_out = False
         self.search_limited = False
-        seconds = self.search_seconds() if self.time_limit >= 0 else trial_seconds(context)
+        seconds = self.search_seconds() if read_search_time(self.time_limit) is not PREFERRED else trial_seconds(context)
         return start + seconds if seconds > 0 else None
 
     @override

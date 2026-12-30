@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: CC0-1.0
 """Source-relative browsing intervals and comparisons at displayed station precision."""
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from . import candidate_audit
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -8,9 +8,11 @@ from math import exp, floor, log, log10, sqrt
 import numpy as np
 from .analysis_engine import Engine, NativeDensityBrowser
 from .batch_area import Region
-from .geometry_core import CalculationLimit
-from .geometry_core import check_deadline
+from .geometry_core import CalculationLimit, check_deadline
 from .batch_data import MeshData
+from .fill_settings import Direction, Scan, passes
+from .fill_measures import FaceCounts, PhysicalFit, SizeChange, total_counts
+from .fill_score import FaceRange
 from .mesh_utils import CandidateRefusal
 
 # The next explicit or previously browsed mesh is a bound during this redo only.
@@ -30,14 +32,36 @@ def count_target(station: float, scale: float, count: int, *, numeric: bool = Fa
     return target
 
 
-def reference(data: MeshData, selected: set[int], deadline: float | None
-              ) -> tuple[float,float] | None:
-    """Source area and the reference face area from the first two visible exterior rings.
+@dataclass(frozen=True, slots=True)
+class Surroundings:
+    """The area a fill covers and the reference face area of the faces around it."""
+    source_area: float
+    face_area: float
+
+
+def enclosed_area(data: MeshData, rim: Sequence[int]) -> float:
+    """The area of the flat patch inside `rim`, seen along its normal."""
+    points = data.source.positions
+    origin = [points.item(rim[0],k) for k in range(3)]
+    corners = [[points.item(v,k)-origin[k] for k in range(3)] for v in rim]
+    x = y = z = 0.
+    for a,b in zip(corners,corners[1:]+corners[:1]):
+        x += a[1]*b[2]-a[2]*b[1]
+        y += a[2]*b[0]-a[0]*b[2]
+        z += a[0]*b[1]-a[1]*b[0]
+    return .5*sqrt(x*x+y*y+z*z)
+
+
+def reference(data: MeshData, selected: set[int], deadline: float | None, *,
+              rims: Sequence[Sequence[int]] = (), flat: bool = False) -> Surroundings | None:
+    """The area a fill of `selected` covers and the reference face area of the first two visible
+    rings of faces around it. With nothing around it, the edges of its border `rims` give the
+    size. A `flat` fill covers the area inside its rims.
 
     Python Code Only's measurement; the Rust helper measures in the request's call
     (`RegionContext.surrounding_density`).
     """
-    def face_areas(rows: set[int]) -> list[float]:
+    def face_areas(rows: Collection[int], data: MeshData = data) -> list[float]:
         check_deadline(deadline,'measuring surrounding Density')
         if not rows:
             return []
@@ -46,7 +70,10 @@ def reference(data: MeshData, selected: set[int], deadline: float | None
         table = Region(data,tuple(rows),[]).area
         return [float(a) for a in table.face_areas(table.positions)]
 
-    source_area = sum(face_areas(selected))
+    surface = data.surface(selected)
+    source_area = sum(face_areas(surface.faces,surface.data))
+    if flat and (inside := sum(enclosed_area(data,rim) for rim in rims))>0.:
+        source_area = inside
     data.index_neighbors()
     hidden = data.source.flags['.hide_poly']
     hidden_edges = data.source.flags['.hide_edge']
@@ -60,11 +87,19 @@ def reference(data: MeshData, selected: set[int], deadline: float | None
         if areas:
             total += ring_weight * sum(a*log(a) for a in areas)/sum(areas)
             weight += ring_weight
-    return (source_area, exp(total/weight)) if source_area>0. and weight else None
+    if not weight:
+        points = data.source.positions
+        for rim in rims:
+            for a,b in zip(rim,(*rim[1:],rim[0])):
+                offsets = [points.item(b,k)-points.item(a,k) for k in range(3)]
+                square = sum(d*d for d in offsets)
+                if square>0.:
+                    total += sqrt(square)*log(square)
+                    weight += sqrt(square)
+    return Surroundings(source_area, exp(total/weight)) if source_area>0. and weight else None
 
 
-def physical_fit(data: MeshData, faces: set[int], target_area: float, deadline: float | None = None
-                 ) -> tuple[float,float] | None:
+def physical_fit(data: MeshData, faces: set[int], target_area: float) -> PhysicalFit | None:
     """Measured density relative to the target and the area-weighted multiplicative error.
 
     Python Code Only's measurement; the Rust helper measures in the request's call
@@ -72,114 +107,184 @@ def physical_fit(data: MeshData, faces: set[int], target_area: float, deadline: 
     """
     if not faces:
         return None
-    check_deadline(deadline,'measuring fitted Density')
     polygons = Region(data,tuple(faces),[]).area
     sizes = polygons.face_areas(polygons.positions).astype(np.float64)
     sizes = sizes[sizes>0.]
-    check_deadline(deadline,'measuring fitted Density')
     if not len(sizes):
         return None
     delta = np.log(target_area/sizes)
-    return (exp(float(np.average(delta,weights=sizes))),
-            exp(float(np.average(np.abs(delta),weights=sizes))))
+    return PhysicalFit(exp(float(np.average(delta,weights=sizes))),
+                       exp(float(np.average(np.abs(delta),weights=sizes))))
 
 
 class ReachedKnownStation(Exception):
     """Stop planning before publication so redo can restore the nearer retained mesh."""
 
 
-def distance(station: float, factor: float, scan: int) -> float | None:
-    if scan and scan*(float(np.float32(station))-float(np.float32(factor)))<=0:
+def distance(station: float, factor: float, scan: Scan) -> float | None:
+    if scan is not Scan.EXACT and not passes(scan,factor,station):
         return None
     return abs(log(station/factor))
 
 
-def reversed_spacing(factor: float,before: tuple[float,float],after: tuple[float,float]) -> bool:
-    """Both measured face-area percentiles moved opposite the requested density."""
-    if min(*before,*after)<=0:
-        return False
-    return (factor>1. and all(a>b*1.00001 for b,a in zip(before,after,strict=True))
-            or factor<1. and all(a<b/1.00001 for b,a in zip(before,after,strict=True)))
-
-
-def concentrated_refinement(match: tuple[float,float] | None,
-                             counts: tuple[tuple[int,int],...],
-                             sizes: tuple[tuple[tuple[float,float],tuple[float,float]],...]) -> bool:
+def concentrated_refinement(match: PhysicalFit | None, counts: tuple[FaceCounts,...],
+                            sizes: tuple[SizeChange,...]) -> bool:
     """Reject large refinements whose area statistics show much less change than the count."""
-    before_count = sum(before for before,_ in counts)
-    made_count = sum(after for _,after in counts)
-    if match is None or not before_count or made_count < 1.5*before_count:
+    total = total_counts(counts)
+    if match is None or not total.original or total.made < 1.5*total.original:
         return False
     # A small area with many tiny faces can meet the count while leaving the median
     # almost unchanged. Use log scale so a 4× count increase requires at least 2×
     # change at the area-weighted median. Also catch broad but badly undersized gains.
-    return match[0]<.5 or (match[1]>2. and any(
-        after[0]>0. and before[0]>0. and before[0]/after[0]<sqrt(made_count/before_count)
-        for before,after in sizes))
+    return match.ratio<.5 or (match.error>2. and any(
+        size.after.median>0. and size.before.median>0.
+        and size.before.median/size.after.median<sqrt(total.made/total.original)
+        for size in sizes))
 
 
-def neighborhoods(station: float, scan: int) -> Iterator[tuple[float,float,float]]:
+@dataclass(frozen=True, slots=True)
+class Interval:
+    """A target interval of source-relative density around its anchor."""
+    lower: float
+    anchor: float
+    upper: float
+
+
+def neighborhoods(station: float, direction: Direction) -> Iterator[Interval]:
     """Stable target intervals in source-relative density, including fine choices near 1x."""
-    if not 0<station<float('inf') or scan not in (-1,1):
-        raise ValueError('Invalid density station or direction')
+    if not 0<station<float('inf'):
+        raise ValueError('Invalid density station')
     decade = floor(log10(station))
     anchors = sorted({m*10.**e for e in range(decade-2,decade+3)
                       for m in (1.,1.25,1.6,2.,2.5,3.2,4.,5.,6.4,8.)} | {.9,.96,.98})
     i = next((j for j in range(1,len(anchors)-1) if station<sqrt(anchors[j]*anchors[j+1])),len(anchors)-2)
     while 0<i<len(anchors)-1:
-        yield sqrt(anchors[i-1]*anchors[i]),anchors[i],sqrt(anchors[i]*anchors[i+1])
-        i += scan
+        yield Interval(sqrt(anchors[i-1]*anchors[i]),anchors[i],sqrt(anchors[i]*anchors[i+1]))
+        i += 1 if direction is Scan.DENSER else -1
 
 
-type Stop = tuple[float,float,int,int,int]
-# A scored trial, whether its search finished, and the fixed-border bound it learned.
-type Trial = tuple[Stop | None,bool,float]
+@dataclass(frozen=True, slots=True)
+class Stop:
+    """A scored density stop (`density_inset.rs` `Stop`): its fitted density, cost, clean
+    exits among the paths considered, and pole count."""
+    density: float
+    cost: float
+    exits: int
+    considered: int
+    poles: int
+
+
+@dataclass(frozen=True, slots=True)
+class Probe:
+    """One target's trial (`density_inset.rs` `Probe`): its scored stop, whether its search
+    finished, and the fixed-border density bound it learned."""
+    stop: Stop | None
+    finished: bool
+    minimum: float
+
+
+@dataclass(frozen=True, slots=True)
+class Offer:
+    """A scored stop and the target that produced it."""
+    stop: Stop
+    target: float
+
+
+@dataclass(frozen=True, slots=True)
+class WalkOrigin:
+    """The station a walk starts from and its direction."""
+    station: float
+    direction: Direction
+
+
+@dataclass(frozen=True, slots=True)
+class IntervalKey:
+    """A cached interval, with the walk origin when the interval's offers depend on it."""
+    interval: Interval
+    origin: WalkOrigin | None
+
+
+@dataclass(frozen=True, slots=True)
+class DensityRequest:
+    """A Density request (`density_inset.rs` `DensityRequest`): the face-count factor and
+    what the search does with it."""
+    factor: float
+    scan: Scan
+
+
+@dataclass(frozen=True, slots=True)
+class WalkRequest:
+    """A Denser or Looser step (`density_inset.rs` `WalkRequest`): the station it starts
+    from, its direction and the station already known in that direction."""
+    station: float
+    direction: Direction
+    known: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class DensityBounds:
+    """The face-count factors a walk's interval accepts, from `lower` up to `upper`."""
+    lower: float
+    upper: float
+
+    def counts(self, original: int) -> FaceRange:
+        """The face counts for `original` replaced faces."""
+        return FaceRange(self.lower*original,self.upper*original)
+
+
+@dataclass(frozen=True, slots=True)
+class WalkInterval:
+    """A Python Code Only walk's target: the walk origin and the interval being searched."""
+    origin: WalkOrigin
+    bounds: DensityBounds
+
+
+@dataclass(frozen=True, slots=True)
+class WalkEnd:
+    """How a walk ended (`density_inset.rs` `WalkEnd`): the chosen stop's target, whether
+    the walk reached a station already known, and whether a result was retained when
+    another target in its interval timed out."""
+    target: float | None
+    bounded: bool
+    timed_out: bool
+
+
+@dataclass(frozen=True, slots=True)
+class WalkReport:
+    """The refusal a walk that found nothing reported, with its search refusals."""
+    message: str
+    diagnostic: str
+    candidates: tuple[CandidateRefusal,...]
+
+
 # Whether the target at an index is still needed once the first target's trial is known.
-type Needed = Callable[[int,Trial | CalculationLimit],bool]
+type Needed = Callable[[int,Probe | CalculationLimit],bool]
 # Runs one interval's targets, given in preference order, and returns their trials in that
 # order. The first target always runs; a target `Needed` rejects has no result.
-type Trials = Callable[[list[float],float,float,Needed],list[Trial | CalculationLimit | None]]
-type Interval = tuple[float,float,float]
+type Trials = Callable[[list[float],float,float,Needed],list[Probe | CalculationLimit | None]]
 
 
 # Keep scored interval representatives only for the undo-verified browser request.
 # No publication or disposable plan lives in this cache.
 @dataclass
 class Intervals:
-    scores: dict[tuple[Interval,tuple[float,int] | None],
-                 list[tuple[Stop,float]]] = field(default_factory=dict)
+    scores: dict[IntervalKey,list[Offer]] = field(default_factory=dict[IntervalKey,list[Offer]])
     inset: object | None = None
     browser: NativeDensityBrowser | None = None
     # The fixed-border bound the Python walk has learned, and the report of each walk that
     # found nothing. A repeated press then costs no trial and says the same thing.
     minimum: float = 0.
-    reports: dict[tuple[float,int],tuple[str,str,tuple[CandidateRefusal,...]]] = field(default_factory=dict)
+    reports: dict[WalkOrigin,WalkReport] = field(default_factory=dict[WalkOrigin,WalkReport])
 
 visited_intervals: ContextVar[Intervals | None] = ContextVar('density_intervals',default=None)
 
 
-def choose(rows: list[Stop],origin: float,scan: int,next_count: bool = False) -> int | None:
-    """Retain a comparably shaped alternative if substantially more rows exit cleanly
-    or it removes a quarter of the poles while preserving the winner's clean exits.
+def choose(rows: list[Stop],origin: float,direction: Direction) -> int | None:
+    """The stop that scores best among those beyond `origin`, the nearer of equals (native
+    `density_stop`)."""
+    choices = [i for i in range(len(rows)) if distance(rows[i].density,origin,direction) is not None]
+    return min(choices,key=lambda i:(rows[i].cost,abs(rows[i].density-origin)),default=None)
 
-    Only directional rows compete (`density_inset.rs` `ranked_stop`).
-    """
-    choices = [i for i in range(len(rows)) if distance(rows[i][0],origin,scan) is not None]
-    if not choices:
-        return None
-    winner = min(choices,key=lambda i:rows[i][1])
-    station,cost,exits,_,poles = rows[winner]
-    eligible: list[int] = []
-    for i in choices:
-        fit,score,clean,considered,count = rows[i]
-        more_exits = clean-exits>=max(2,(considered+9)//10)
-        fewer_poles = clean>=exits and poles-count>=max(2,(poles+3)//4)
-        allowance = .35*(int(more_exits)+int(fewer_poles))
-        cleaner_step = next_count and clean>=exits and count<poles and score<=1.1*cost
-        if (i==winner or cleaner_step
-                or np.float32(fit)!=np.float32(station) and allowance>0 and score<=cost+allowance):
-            eligible.append(i)
-    return min(eligible,key=lambda i:abs(rows[i][0]-origin),default=None)
 
 def native_browser(engine: Engine) -> NativeDensityBrowser:
     history = visited_intervals.get()
@@ -190,12 +295,12 @@ def native_browser(engine: Engine) -> NativeDensityBrowser:
     return history.browser
 
 
-def sequential(fit: Callable[[float,float,float],Trial]) -> Trials:
+def sequential(fit: Callable[[float,float,float],Probe]) -> Trials:
     """Run an interval's needed targets one after another (`region_recovery.rs`
     `concurrent_trials` runs them together). Python Code Only has no refinement window
     cutting a target short, so every time limit a trial meets is a timeout."""
-    def trials(targets: list[float],lo: float,hi: float,needed: Needed) -> list[Trial | CalculationLimit | None]:
-        results: list[Trial | CalculationLimit | None] = []
+    def trials(targets: list[float],lo: float,hi: float,needed: Needed) -> list[Probe | CalculationLimit | None]:
+        results: list[Probe | CalculationLimit | None] = []
         for index,target in enumerate(targets):
             first = results[0] if results else None
             if index and (first is None or not needed(index,first)):
@@ -213,15 +318,14 @@ def sequential(fit: Callable[[float,float,float],Trial]) -> Trials:
     return trials
 
 
-def walk(station: float,scan: int,known: float | None,movable_interfaces: bool,adjacent: float | None,
-         trial: Trials, carried: Callable[[],tuple[Stop,float] | None] = lambda: None) -> tuple[float | None,bool,bool]:
+def walk(station: float,direction: Direction,known: float | None,movable_interfaces: bool,
+         adjacent: float | None, trial: Trials, carried: Callable[[],Offer | None] = lambda: None) -> WalkEnd:
     """Walk the density intervals from `station` (`density_inset.rs` `walk_owned`).
 
-    Returns the target of the chosen stop, whether the walk reached a station already
-    known, and whether a result was retained when another target in its interval timed out.
     `movable_interfaces` marks a selection of several material slots; `adjacent` is the
     next all-quad count's target an odd material domain loop asks for.
     """
+    looser = direction is Scan.LOOSER
     history = visited_intervals.get()
     visited = None if history is None else history.scores
     learned = [0. if history is None else history.minimum]
@@ -230,14 +334,17 @@ def walk(station: float,scan: int,known: float | None,movable_interfaces: bool,a
         if history is not None:
             history.minimum = learned[0]
     def bounded(fitted: float) -> bool:
-        return known is not None and distance(known,fitted,scan) is None
-    def chosen(rows: list[tuple[Stop,float]]) -> int | None:
-        return choose([row for row,_ in rows],station,scan,adjacent is not None)
+        return known is not None and distance(known,fitted,direction) is None
+    def chosen(rows: list[Offer]) -> int | None:
+        return choose([row.stop for row in rows],station,direction)
     def fits(row: Stop) -> bool:
-        return distance(row[0],station,scan) is not None
-    for interval in neighborhoods(station,scan):
-        lo,anchor,hi = interval
-        if scan<0 and hi<=learned[0]:
+        return distance(row.density,station,direction) is not None
+    def carried_in(lo: float, hi: float) -> Offer | None:
+        saved = carried()
+        return saved if saved is not None and lo<=saved.stop.density<hi else None
+    for interval in neighborhoods(station,direction):
+        lo,anchor,hi = interval.lower,interval.anchor,interval.upper
+        if looser and hi<=learned[0]:
             break
         wide = hi/lo>1.12
         directional = lo<station<hi
@@ -245,48 +352,49 @@ def walk(station: float,scan: int,known: float | None,movable_interfaces: bool,a
         # Compare a mixed-material fill's directional probe with the ordinary interval
         # offers, even when the latter reproduce the current stop.
         compare_material_probes = not wide and movable_interfaces
-        cache_key = interval,(station,scan) if directional or movable_interfaces else None
-        def record(stage: str,target: float,result: Trial | CalculationLimit | None) -> None:
-            details=dict(target=target,origin=station,scan=float(scan),lower=lo,upper=hi)
+        cache_key = IntervalKey(interval,WalkOrigin(station,direction)
+                                if directional or movable_interfaces else None)
+        def record(stage: str,target: float,result: Probe | CalculationLimit | None) -> None:
+            details=dict(target=target,origin=station,denser=float(not looser),lower=lo,upper=hi)
             if isinstance(result,CalculationLimit):
                 stage='probe timeout'
             elif result is None:
                 stage='probe skipped'
             else:
-                row,done,_=result
-                details.update(complete=float(done))
+                details.update(complete=float(result.finished))
+                row = result.stop
                 if row is not None:
-                    details.update(density=row[0],cost=row[1],exits=row[2],considered=row[3],poles=row[4])
+                    details.update(density=row.density,cost=row.cost,exits=row.exits,
+                                   considered=row.considered,poles=row.poles)
             candidate_audit.decision(stage,**details)
         prior = None if visited is None else visited.get(cache_key)
-        saved = carried()
-        if prior is not None and visited is not None and not (saved and lo<=saved[0][0]<hi):
+        if prior is not None and visited is not None and carried_in(lo,hi) is None:
             index = chosen(prior)
             if index is not None:
-                old,target = prior[index]
-                if bounded(old[0]):
-                    return None,True,False
-                result = trial([target],lo,hi,lambda _,__: False)[0]
-                record('cached probe',target,result)
+                old = prior[index]
+                if bounded(old.stop.density):
+                    return WalkEnd(None,True,False)
+                result = trial([old.target],lo,hi,lambda _,__: False)[0]
+                record('cached probe',old.target,result)
                 if isinstance(result,CalculationLimit):
                     raise result
                 assert result is not None, 'the first target is always run'
-                row,complete,least = result
-                bound(least)
-                if complete and row==old:
-                    candidate_audit.decision('chosen stop',target=target,density=old[0],cost=old[1])
-                    return target,False,False
+                bound(result.minimum)
+                if result.finished and result.stop==old.stop:
+                    candidate_audit.decision('chosen stop',target=old.target,
+                                             density=old.stop.density,cost=old.stop.cost)
+                    return WalkEnd(old.target,False,False)
             elif adjacent is None:
                 continue
             del visited[cache_key]
         # A wide interval compares the anchor with a second target; in a narrow one the
         # second is needed only when the anchor cannot move in the requested direction.
         # Inside the current interval, probe on the requested side of the station.
-        side = hi if directional and scan>0 and station>=sqrt(lo*anchor) else lo
+        side = hi if directional and not looser and station>=sqrt(lo*anchor) else lo
         second = sqrt(side*anchor) if wide else lo*sqrt(sqrt(anchor/lo))
         targets = [anchor,second]
         if directional:
-            edge = lo if scan<0 else anchor if station<anchor else hi
+            edge = lo if looser else anchor if station<anchor else hi
             targets.append(sqrt(station*edge))
         ordinary = len(targets)
         if movable_interfaces and hi/lo<1.12:
@@ -296,13 +404,13 @@ def walk(station: float,scan: int,known: float | None,movable_interfaces: bool,a
         near = adjacent if adjacent is not None and lo<=adjacent<hi else None
         if near is not None:
             targets = [near,*(other for other in targets if other!=near)]
-        def unfinished(first: Trial | CalculationLimit) -> bool:
-            return isinstance(first,CalculationLimit) or first[0] is None and not first[1]
-        def needed(index: int, first: Trial | CalculationLimit) -> bool:
-            if (scan<0 and not isinstance(first,CalculationLimit) and first[2]>0
-                    and distance(first[2],station,scan) is None):
+        def unfinished(first: Probe | CalculationLimit) -> bool:
+            return isinstance(first,CalculationLimit) or first.stop is None and not first.finished
+        def needed(index: int, first: Probe | CalculationLimit) -> bool:
+            if (looser and not isinstance(first,CalculationLimit) and first.minimum>0
+                    and distance(first.minimum,station,direction) is None):
                 return False
-            row = None if isinstance(first,CalculationLimit) else first[0]
+            row = None if isinstance(first,CalculationLimit) else first.stop
             # An exact fit at the adjacent count is not special: every target competes and
             # the ranking keeps the best close-enough stop.
             if near is not None or compare_material_probes:
@@ -317,7 +425,7 @@ def walk(station: float,scan: int,known: float | None,movable_interfaces: bool,a
                 # A completed anchor can still round back to the current station.
                 return row is None or not fits(row)
             return not isinstance(first,CalculationLimit) and row is None
-        rows: list[tuple[Stop,float]] = []
+        rows: list[Offer] = []
         complete = True
         timed_out = False
         expired: CalculationLimit | None = None
@@ -330,19 +438,19 @@ def walk(station: float,scan: int,known: float | None,movable_interfaces: bool,a
                 complete = False
                 expired = expired or result
                 continue
-            row,done,least = result
-            bound(least)
+            bound(result.minimum)
             # An unfinished interval is never cached.
-            complete &= done
+            complete &= result.finished
+            row = result.stop
             if row is not None:
                 if directional_probe and not compare_material_probes and not fits(row):
                     continue
-                rows.append((row,target))
+                rows.append(Offer(row,target))
                 if not wide and not compare_material_probes and (near is None or fits(row)):
                     break
         # Include a prior probe when the walk reaches its achieved count.
-        saved = carried()
-        if saved and lo<=saved[0][0]<hi:
+        saved = carried_in(lo,hi)
+        if saved is not None:
             rows.append(saved)
             complete = False
         if expired is not None:
@@ -357,7 +465,9 @@ def walk(station: float,scan: int,known: float | None,movable_interfaces: bool,a
             visited[cache_key] = rows
         if index is None:
             continue
-        winner,target = rows[index]
-        candidate_audit.decision("chosen stop",target=target,density=winner[0],cost=winner[1])
-        return (None,True,timed_out) if bounded(winner[0]) else (target,False,timed_out)
-    return None,False,False
+        winner = rows[index]
+        candidate_audit.decision("chosen stop",target=winner.target,density=winner.stop.density,
+                                 cost=winner.stop.cost)
+        return (WalkEnd(None,True,timed_out) if bounded(winner.stop.density)
+                else WalkEnd(winner.target,False,timed_out))
+    return WalkEnd(None,False,False)

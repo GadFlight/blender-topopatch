@@ -2,149 +2,86 @@
 //! Topopatch's optional native engine: owned mesh capture, planning, search and screening
 //! behind the Python `analysis_engine.Engine` protocol, which keeps a Python fallback.
 use pyo3::prelude::*;
-mod adaptive;
-mod allocation;
-mod area;
-mod area_fit;
-mod band_build;
-mod band_field;
-mod band_goal;
-mod band_intersection;
+pub use topopatch_bands::band_build;
+pub use topopatch_base::{
+    Point, Point64, PointTuple64, Position, budget, candidate_archive, candidate_audit, circle_fit,
+    digest, domains, errors, face_checks, fill, fill_options, fill_score, orbits, row_case,
+    screening, tessellation, validation, vector, virtual_graph,
+};
+pub use topopatch_disk::{
+    disk_prepare, local_relaxation, polygon_fit, recovery_disk, surface_rows,
+};
+pub use topopatch_fill::{
+    band_recovery, material_disk, material_flow, material_layout, material_recovery,
+    material_strips,
+};
+pub use topopatch_rows::{disk_input, row_source, unfold};
+pub use topopatch_shapes::{
+    band_field, circle_construction, circle_copies, circle_goal, circle_relax, circle_source_relax,
+    density_inset, goal_surface, material_contours, material_crossings, material_domains,
+    material_source, path_reflection, path_route, path_spline, path_validation, row_mesh,
+    surface_field,
+};
+pub mod surface_projector;
+pub mod work_queue;
+pub use topopatch_mesh::{
+    area, band_intersection, flow_returns, geometric, mesh_measure, repair_topology,
+    source_reflection, splice,
+};
+pub use topopatch_search::{
+    adaptive, area_fit, border_recovery, boundary_fill, clipped_grid, clone_plan, density_band,
+    diffusion, dome, explore, flow, inner, layout, neighborhood, physical_relax,
+};
 mod band_relax;
-mod border_recovery;
-mod boundary_fill;
-mod budget;
-mod candidate_archive;
-mod candidate_audit;
-mod circle_construction;
 mod circle_coordinates;
 mod circle_finish;
-mod circle_fit;
-mod circle_goal;
 mod circle_patch;
-mod circle_relax;
-mod circle_replace;
-mod circle_source_relax;
-mod circle_transition;
-mod clipped_grid;
-mod clone_plan;
-mod coarse;
-mod coarse_queue;
-mod completed_relax;
-mod concentric;
-mod concentric_grid;
-mod density_inset;
-mod density_plan;
-mod density_quality;
-mod diffusion;
-mod digest;
-mod disk_input;
-mod dome;
-mod errors;
-mod explore;
-mod face_checks;
 mod face_set;
-mod fill_origins;
-mod fill_score;
-mod flow;
-mod full_search;
-mod geometric;
-mod goal_projection;
-mod graph_context;
-mod inner;
-mod layout;
-mod local_relaxation;
-mod material_contours;
-mod material_crossings;
-mod material_layout;
-mod material_source;
-mod material_strips;
-mod mesh_input;
-mod mesh_measure;
-mod mixed_layout;
-mod mixed_positions;
-mod mixed_search;
-mod neighborhood;
-mod orbits;
-mod partition;
+pub mod fill_origins;
+pub mod mesh_input;
 mod path_finish;
-mod path_reflection;
-mod path_route;
-mod path_spline;
-mod path_validation;
-mod physical_relax;
-mod point_index;
-mod pole_grid;
-mod polygon_fit;
+pub mod point_index;
 mod polygon_shape;
-mod preview_plan;
-mod reflection;
-mod region;
-mod region_conform;
-mod region_context;
-mod region_relax;
-mod repair_topology;
-mod result_quality;
-mod rim_quality;
-mod screening;
-mod search_boundary;
-mod simple_grid;
-mod source_constraints;
-mod source_reflection;
-mod splice;
-mod surface_field;
-mod surface_projector;
-mod surface_spacing;
-mod tessellation;
-mod three_sided;
-mod validation;
-mod vector;
-mod virtual_graph;
-mod work_queue;
+pub mod py_base;
+pub mod py_errors;
+mod py_fill;
+pub mod reflection;
+pub mod region;
+pub mod region_conform;
+pub mod region_context;
+pub mod region_relax;
+pub mod result_quality;
+pub mod source_constraints;
 
-#[cfg(test)]
-#[path = "../../tests/native_search.rs"]
-mod native_search_tests;
-
-#[cfg(test)]
-#[path = "../../tests/tessellation.rs"]
-mod tessellation_tests;
-
-type Point = [f32; 3];
-type Point64 = [f64; 3];
-/// An f64 point as the tuple PyO3 converts to and from a Python `(x, y, z)`.
-type PointTuple64 = (f64, f64, f64);
-
-#[pymodule]
-fn _analysis(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(allocation::allocation_snapshot, module)?)?;
-    let solve_error = module.py().get_type::<errors::SolveError>();
-    // The class default: only a queue admission's failure identifies its job.
-    solve_error.setattr("job_id", module.py().None())?;
-    module.add("SolveError", solve_error)?;
+/// Fill the `_analysis` Python module, which `crates/extension` exports.
+pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add(
+        "SolveError",
+        module.py().get_type::<py_errors::SolveError>(),
+    )?;
     // Must equal `INTERFACE` in analysis_engine.py; raise both when an export changes.
-    module.add("INTERFACE", 149)?;
+    module.add("INTERFACE", 163)?;
     module.add_function(wrap_pyfunction!(fill_origins::fill_origins, module)?)?;
-    module.add_class::<digest::Digest>()?;
-    module.add_function(wrap_pyfunction!(candidate_audit::start_candidates, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        candidate_audit::discard_candidates,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        candidate_audit::finish_candidates,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(budget::set_surface_fit, module)?)?;
-    module.add_function(wrap_pyfunction!(budget::set_fill_elapsed, module)?)?;
+    module.add_class::<py_base::Digest>()?;
+    module.add_class::<py_base::PyPosition>()?;
+    module.add_function(wrap_pyfunction!(py_base::start_candidates, module)?)?;
+    module.add_function(wrap_pyfunction!(py_base::discard_candidates, module)?)?;
+    module.add_function(wrap_pyfunction!(py_base::finish_candidates, module)?)?;
+    module.add_function(wrap_pyfunction!(py_base::set_surface_fit, module)?)?;
+    module.add_function(wrap_pyfunction!(py_base::set_score_weights, module)?)?;
+    module.add_class::<py_base::SurfaceSettings>()?;
+    module.add_function(wrap_pyfunction!(py_base::set_fill_elapsed, module)?)?;
     module.add_function(wrap_pyfunction!(face_set::free_face_set, module)?)?;
-    module.add_class::<errors::Failure>()?;
-    module.add_function(wrap_pyfunction!(errors::failure_details, module)?)?;
+    module.add_class::<py_errors::Failure>()?;
+    module.add_function(wrap_pyfunction!(py_errors::failure_details, module)?)?;
     module.add("MIRROR_DISTANCE", reflection::MIRROR_DISTANCE)?;
-    module.add("EngineError", module.py().get_type::<errors::EngineError>())?;
+    module.add(
+        "EngineError",
+        module.py().get_type::<py_errors::EngineError>(),
+    )?;
     module.add(
         "ReflectionError",
-        module.py().get_type::<errors::ReflectionError>(),
+        module.py().get_type::<py_errors::ReflectionError>(),
     )?;
     module.add_function(wrap_pyfunction!(point_index::nearest_rows, module)?)?;
     module.add_function(wrap_pyfunction!(point_index::matching_faces, module)?)?;
@@ -152,15 +89,14 @@ fn _analysis(module: &Bound<'_, PyModule>) -> PyResult<()> {
         surface_projector::attribute_samples,
         module
     )?)?;
-    module.add_class::<work_queue::Expanded>()?;
-    module.add_class::<region_context::RegionContext>()?;
+    module.add_class::<work_queue::PyExpanded>()?;
+    module.add_class::<region_context::PyRegionContext>()?;
     module.add_class::<source_constraints::SourceConstraints>()?;
-    module.add_class::<circle_finish::CircleFinished>()?;
     module.add_function(wrap_pyfunction!(reflection::mesh_reflection_maps, module)?)?;
-    module.add_class::<mesh_input::MeshInput>()?;
+    module.add_class::<mesh_input::PyMeshInput>()?;
     module.add_class::<mesh_input::IndexBuffer>()?;
     module.add_class::<mesh_input::MeshBuffer>()?;
     module.add_class::<region::plan::RepairPlan>()?;
-    module.add_class::<density_inset::DensityBrowser>()?;
+    module.add_class::<py_fill::PyDensityBrowser>()?;
     Ok(())
 }

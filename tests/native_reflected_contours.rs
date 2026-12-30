@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: CC0-1.0
-use super::*;
-
+use _analysis::fill_options::Loops;
+use _analysis::row_source::transverse::meridians::profile;
+use _analysis::row_source::transverse::*;
+use _analysis::row_source::*;
+use _analysis::{Point, budget::Budget, work_queue::SlottedLayout};
 #[test]
 fn both_planes_constrain_contours_without_radial_planning() {
     let budget = Budget::start(None);
@@ -29,19 +32,20 @@ fn both_planes_constrain_contours_without_radial_planning() {
         triangles.push([rings[3][i], rings[3][j], [0., 0., 1.]]);
     }
     let source = RowSource::indexed(triangles, ids, &budget).unwrap();
-    let mirrors = [0, 1].map(|axis| {
-        (
-            axis,
-            reflected_disk::Correspondence {
-                rim: (0..16)
-                    .map(|i| (if axis == 0 { 24 } else { 16 }) - i)
-                    .map(|j| j % 16)
-                    .collect(),
-                partners: Default::default(),
-            },
-        )
+    let mirrors = [0, 1].map(|axis| Mirror {
+        axis,
+        correspondence: reflected_disk::Correspondence {
+            rim: (0..16)
+                .map(|i| (if axis == 0 { 24 } else { 16 }) - i)
+                .map(|j| j % 16)
+                .collect(),
+            partners: Default::default(),
+        },
     });
-    let (layout, _, rows) = plan(
+    let RowFill {
+        fill: SlottedLayout { layout, .. },
+        rows,
+    } = plan(
         &source,
         &rim,
         &(0..16).collect::<Vec<_>>(),
@@ -51,8 +55,10 @@ fn both_planes_constrain_contours_without_radial_planning() {
         &[0],
         None,
         1,
-        false,
-        Some((false, Some(2))),
+        Some(RowInset {
+            grid: false,
+            loops: Loops::Count(2),
+        }),
         Some(0),
         &mirrors,
         None,
@@ -61,12 +67,20 @@ fn both_planes_constrain_contours_without_radial_planning() {
     .unwrap()
     .expect("two-plane contours");
     assert_eq!(rows, 2);
-    for (axis, pairs) in mirrors {
-        let points = &layout.input.1;
-        let map =
-            crate::reflection::extend_map(&pairs.rim, points.len(), &layout.input.2, Some(&budget))
-                .unwrap()
-                .unwrap();
+    for Mirror {
+        axis,
+        correspondence: pairs,
+    } in mirrors
+    {
+        let points = &layout.input.points;
+        let map = _analysis::reflection::extend_map(
+            &pairs.rim,
+            points.len(),
+            &layout.input.faces,
+            Some(&budget),
+        )
+        .unwrap()
+        .unwrap();
         for (i, j) in map.into_iter().enumerate() {
             let mut reflected = points[i];
             reflected[axis] *= -1.;

@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from time import perf_counter
 from traceback import format_exc
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Final
 import blf
 import bmesh
 import bpy
@@ -21,8 +21,7 @@ from bpy.types import Context, Event, Mesh, Object, Operator, UILayout, UIPopupM
 from bpy.ops import OperatorResult
 # PatchProblem is defined with the planners in geometry and re-exported here for the
 # operators and tests that always imported it from this module.
-from .geometry import CircleRetry, Reason
-from .geometry import PatchProblem as PatchProblem
+from .geometry import CircleRetry, Reason, PatchProblem as PatchProblem
 from .mesh_utils import (INTERNAL_ERROR, RefusedInput, RegistrationOption, SavedSelectionState, deselect_all,
                          edit_mesh, effective_material_slot)
 from .development import (capture, checkpoint, decoded_list, event, keywords, read_json, rejection,
@@ -40,12 +39,24 @@ from . import publication
 from . import capture_storage
 
 
+UNCAPTURED_SYMMETRY: Final = -1
+"""The `input_symmetry` property before a call records the mesh's symmetry flags."""
+
 REPORT_DEFECT = 'Please report this message with a small reproducible example.'
 
 
 @dataclass(frozen=True)
 class DensityFit:
     station: float
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationComparison:
+    """Whether a new result competes with the previous one, and that result's score when it was
+    measured with how far it missed the Surface Fit Target."""
+    compare: bool
+    incumbent: float | None
+    excess: float = 0.
 
 
 def named_materials(message: str, obj: Object | None) -> str:
@@ -77,7 +88,7 @@ def refusal_diagnostic(error: RefusedInput) -> str:
     reported = set(error.diagnostic.splitlines())
     for row in error.candidates:
         measured = '' if row.measured is None else (
-            f' Measured {row.measured[0]:.3g}× against {row.measured[1]:.3g}×.')
+            f' Measured {row.measured.reached:.3g}× against {row.measured.requested:.3g}×.')
         message = f'{row.border.capitalize()} border while {row.stage}, {row.message.rstrip(".")}.'
         detail = ' '.join(part for part in row.diagnostic.splitlines() if part not in reported)
         line = ' '.join(filter(None,(message+measured,detail)))
@@ -126,9 +137,9 @@ class DiagnosticOperator(Operator):
     publication_started: bool = False
     internal_error: bool = False
     allow_publication: Callable[[publication.Publication, NativeFinish | None], bool] | None = None
-    # Whether the result is compared with the operator's previous result, and that
-    # result's quality rows and Grid score (`RecoverySession.comparison`).
-    publication_comparison: tuple[bool, tuple[float, bool] | None] | None = None
+    # Whether the result competes with the operator's previous result, and that result's
+    # score and Surface Fit miss (`RecoverySession.comparison`).
+    publication_comparison: PublicationComparison | None = None
     input_baseline: bytes | None = None
     # Recovery lends an owned copy only for a surrounding-layer-only adjustment.
     base_patch: patch_result.BasePatch | None = None
@@ -155,7 +166,7 @@ class DiagnosticOperator(Operator):
         result_warning: str = ''
         retry_note: str = ''
         adjustment_note: str = ''
-        input_symmetry: int = -1
+        input_symmetry: int = UNCAPTURED_SYMMETRY
     else:
         failure_reason: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
         failure_diagnostic: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
@@ -176,7 +187,7 @@ class DiagnosticOperator(Operator):
         result_warning: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
         retry_note: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
         adjustment_note: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
-        input_symmetry: IntProperty(default=-1, min=-1, max=15, options={'HIDDEN', 'SKIP_SAVE'})
+        input_symmetry: IntProperty(default=UNCAPTURED_SYMMETRY, min=UNCAPTURED_SYMMETRY, max=15, options={'HIDDEN', 'SKIP_SAVE'})
 
     def preserve_input_symmetry(self, context: Context) -> None:
         """Edit-mesh undo can restore older mesh settings than its selected input.
@@ -188,7 +199,7 @@ class DiagnosticOperator(Operator):
         if obj is None or not isinstance(obj.data, Mesh):
             return
         mesh = obj.data
-        if self.adjusting_last and self.input_symmetry>=0:
+        if self.adjusting_last and self.input_symmetry!=UNCAPTURED_SYMMETRY:
             flags = self.input_symmetry
             obj.use_mesh_mirror_x = bool(flags & 1)
             obj.use_mesh_mirror_y = bool(flags & 2)
@@ -297,9 +308,13 @@ class DiagnosticOperator(Operator):
         """Whether a published face may not cross an enabled mirror plane."""
         return False
 
-    def compares_grid_quality(self) -> bool:
-        """Whether a result is ranked against its incumbent by grid shape quality."""
+    def requests_fan(self) -> bool:
+        """Whether the user asked for an Inset, which ends in a central triangle fan."""
         return False
+
+    def scoring_weights(self) -> str:
+        """The record of the scoring weights this operator compares fills with (`score_weights`)."""
+        return ''
 
     def mark_timed_out(self) -> None:
         """Restore the timed-out status when a repeated request reuses its retained result."""
@@ -326,10 +341,11 @@ class DiagnosticOperator(Operator):
         """Resolve invocation defaults before cache identity and execution."""
 
     def draw_status(self, layout: UILayout, context: Context) -> None:
-        box = operation_ui.result(layout, context, self.result_status(), actions=(
-            bool(self.failure_reason or self.retained_note or self.result_warning or self.adjustment_note
-                 or self.search_was_limited() or '\n' in self.result_note()),
-            bool(self.capture_path or self.retained_note and not self.reused_result)))
+        box = operation_ui.result(layout, context, self.result_status(), actions=operation_ui.Actions(
+            details=bool(self.failure_reason or self.retained_note or self.result_warning
+                         or self.adjustment_note or self.search_was_limited()
+                         or '\n' in self.result_note()),
+            checkpoint=bool(self.capture_path or self.retained_note and not self.reused_result)))
         if self.problem_reference:
             box.prop(self, 'show_problem_vertices')
 

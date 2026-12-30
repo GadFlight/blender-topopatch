@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 import numpy as np
 from .adaptive_topology import Patch
-from .batch_arrays import Integers, Floats, Flags, frozen, integer_list
+from .batch_arrays import Floats, Flags, KeptRows, Maps, SourceRows, frozen, integer_list
 from .batch_data import MeshData
 from .analysis_engine import Engine, NativeComposition
 
@@ -21,39 +21,36 @@ class Edit:
 
 @dataclass(frozen=True)
 class Phase:
+    """A composed mesh and how its rows correspond to the source's (native `Origin`).
+
+    `originals` gives each phase vertex's source vertex, `CREATED` for a new one. `vertex_rows`
+    and `face_rows` give each source row's phase row, `REMOVED` for one the edit removed.
+    """
     data: MeshData
-    originals: Integers
-    vertex_rows: Integers
-    face_rows: Integers
+    originals: SourceRows
+    vertex_rows: KeptRows
+    face_rows: KeptRows
     created_vertices: tuple[tuple[int, ...], ...]
     created_faces: tuple[tuple[int, ...], ...]
+    band_maps: Maps = ()
 
 
 def bind_native(data: MeshData, result: NativeComposition, engine: Engine) -> Phase:
     """Bind shared native phase buffers for subsequent computation and final publication."""
-    mesh,buffers,flags,maps,vertices,faces,context = result
-    source = data.source
-    names = [prefix+domain for domain in ('vert','edge','poly') for prefix in ('.hide_','.select_')]
-    rebuilt = replace(source,
-        positions=np.frombuffer(buffers[0],dtype=np.float32).reshape(-1,3),
-        edges=np.frombuffer(buffers[1],dtype=np.int32).reshape(-1,2),
-        face_offsets=np.frombuffer(buffers[2],dtype=np.int32),
-        corner_vertices=np.frombuffer(buffers[3],dtype=np.int32),
-        corner_edges=np.frombuffer(buffers[4],dtype=np.int32),
-        flags=MappingProxyType({name:np.frombuffer(values,dtype=np.bool_) for name,
-                                values in zip(names,flags,strict=True)}),
-        uv=(),uv_names=())
-    originals,vertex_rows,face_rows = (
-        np.frombuffer(values,dtype=np.int32) for values in maps)
-    return Phase(MeshData.from_native(rebuilt,mesh,engine,context), originals, vertex_rows,
-                 face_rows, tuple(tuple(row) for row in vertices),
-                 tuple(tuple(row) for row in faces))
-
-
-def remap(keep: np.ndarray[tuple[int, ...], np.dtype[np.bool_]]) -> Integers:
-    rows = np.full(len(keep), -1, dtype=np.int32)
-    rows[keep] = np.arange(np.count_nonzero(keep), dtype=np.int32)
-    return rows
+    rebuilt = replace(data.source,
+        positions=np.frombuffer(result.positions,dtype=np.float32).reshape(-1,3),
+        edges=np.frombuffer(result.edges,dtype=np.int32).reshape(-1,2),
+        face_offsets=np.frombuffer(result.face_offsets,dtype=np.int32),
+        corner_vertices=np.frombuffer(result.corner_vertices,dtype=np.int32),
+        corner_edges=np.frombuffer(result.corner_edges,dtype=np.int32),
+        flags=MappingProxyType({name:np.frombuffer(values,dtype=np.bool_)
+                                for name,values in result.flags.items()}))
+    originals = SourceRows(np.frombuffer(result.originals,dtype=np.int32))
+    vertex_rows = KeptRows(np.frombuffer(result.vertex_rows,dtype=np.int32))
+    face_rows = KeptRows(np.frombuffer(result.face_rows,dtype=np.int32))
+    return Phase(MeshData.from_native(rebuilt,result.mesh,engine,result.context), originals,
+                 vertex_rows, face_rows, tuple(tuple(row) for row in result.created_vertices),
+                 tuple(tuple(row) for row in result.created_faces))
 
 
 def compose(data: MeshData, edits: tuple[Edit, ...],
@@ -74,25 +71,26 @@ def compose(data: MeshData, edits: tuple[Edit, ...],
         keep_vertices[list(edit.vertices)] = False
         keep_edges[list(edit.edges)] = False
         keep_faces[list(edit.faces)] = False
-    vertex_rows, face_rows = remap(keep_vertices), remap(keep_faces)
-    edge_rows = remap(keep_edges)
+    vertex_rows, face_rows = KeptRows.compacted(keep_vertices), KeptRows.compacted(keep_faces)
+    edge_rows = KeptRows.compacted(keep_edges)
     counts = np.diff(source.face_offsets)
     keep_corners = np.repeat(keep_faces, counts)
-    endpoints: np.ndarray[tuple[int, int], np.dtype[np.int32]] = vertex_rows[
-        source.edges[keep_edges]]
-    kept_corners = vertex_rows[source.corner_vertices[keep_corners]]
-    kept_corner_edges = edge_rows[source.corner_edges[keep_corners]]
-    if np.any(kept_corners < 0) or np.any(kept_corner_edges < 0) or np.any(endpoints < 0):
+    kept_ends = vertex_rows.complete_images(source.edges[keep_edges])
+    kept_corners = vertex_rows.complete_images(source.corner_vertices[keep_corners])
+    kept_corner_edges = edge_rows.complete_images(source.corner_edges[keep_corners])
+    if kept_ends is None or kept_corners is None or kept_corner_edges is None:
         raise ValueError('Replacement removes an exterior attachment')
+    endpoints = kept_ends.reshape(-1, 2)
     positions: Floats = source.positions[keep_vertices].copy()
     if coordinates:
         roots = np.array(list(coordinates), dtype=np.int32)
         if roots.min() < 0 or roots.max() >= len(source.positions):
             raise ValueError('Composition coordinates name a vertex outside the phase')
-        retained = vertex_rows[roots] >= 0
-        positions[vertex_rows[roots[retained]]] = np.array(list(coordinates.values()),
-                                                           dtype=np.float32)[retained]
-    boundary_rows = vertex_rows[np.array([v for edit in edits for v in edit.ring], dtype=np.int32)]
+        retained = vertex_rows.matches_at(roots)
+        positions[retained.partners] = np.array(list(coordinates.values()),
+                                                dtype=np.float32)[retained.rows]
+    boundary_rows = vertex_rows.matches_at(
+        np.array([v for edit in edits for v in edit.ring], dtype=np.int32)).partners
     boundary_ends: np.ndarray[tuple[int, int], np.dtype[np.bool_]] = np.isin(endpoints,
                                                                              boundary_rows)
     matches: Flags = np.asarray(np.all(boundary_ends, axis=1), dtype=np.bool_)
@@ -110,9 +108,10 @@ def compose(data: MeshData, edits: tuple[Edit, ...],
     new_faces: list[tuple[int, ...]] = []
     selected: list[bool] = []
     for edit in edits:
-        boundary = tuple(integer_list(vertex_rows[np.array(edit.ring, dtype=np.int32)]))
-        if min(boundary) < 0 or len(boundary) != edit.layout.boundary:
+        surviving = vertex_rows.complete_images(np.array(edit.ring, dtype=np.int32))
+        if surviving is None or not 0 < len(surviving) == edit.layout.boundary:
             raise ValueError('Replacement has an invalid surviving boundary')
+        boundary = tuple(integer_list(surviving))
         created = tuple(range(vertex_count+len(points),
                               vertex_count+len(points)+len(edit.layout.points)-len(boundary)))
         new_vertices.append(created)
@@ -153,9 +152,8 @@ def compose(data: MeshData, edits: tuple[Edit, ...],
         edges=frozen(np.concatenate((endpoints, np.array(pairs, dtype=np.int32).reshape(-1, 2)))),
         face_offsets=frozen(offsets), corner_vertices=frozen(all_corners),
         corner_edges=frozen(all_corner_edges),
-        flags=MappingProxyType({name: frozen(values) for name, values in flags.items()}),
-        uv=(), uv_names=())
-    originals = np.concatenate(
-        (np.flatnonzero(keep_vertices).astype(np.int32), np.full(len(points), -1, dtype=np.int32)))
-    return Phase(MeshData(rebuilt), frozen(originals), frozen(vertex_rows), frozen(face_rows),
+        flags=MappingProxyType({name: frozen(values) for name, values in flags.items()}))
+    originals = SourceRows.leading(np.flatnonzero(keep_vertices).astype(np.int32),
+                               vertex_count+len(points))
+    return Phase(MeshData(rebuilt), originals, vertex_rows, face_rows,
                  tuple(new_vertices), tuple(new_faces))

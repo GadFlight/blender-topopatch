@@ -134,6 +134,14 @@ class Contraction:
         return layers
 
 
+@dataclass(frozen=True, slots=True)
+class Alignment:
+    """How a ring turns to meet its neighbors: how well it does, its start angle and its direction."""
+    agreement: float
+    phase: float
+    winding: int
+
+
 def space(positions: dict[int, Vector], neighbors: dict[int, list[int]], ring: list[int],
           targets: dict[int, Vector], layers: list[list[int]], check: Callable[[], None]) -> float:
     center = sum(targets.values(), Vector())/len(targets)
@@ -161,13 +169,13 @@ def space(positions: dict[int, Vector], neighbors: dict[int, list[int]], ring: l
             linked = [targets[v]-center for v in neighbors[vertex] if v in targets]
             direction = sum(linked, Vector()) if linked else positions[vertex]-center
             directions.append(atan2(direction.dot(tangent), direction.dot(axis)))
-        alignments: list[tuple[float, float, int]] = []
+        alignments: list[Alignment] = []
         for winding in (-1, 1):
             offsets = [angle-winding*rank*tau/len(row) for rank, angle in enumerate(directions)]
             phase = atan2(sum(sin(a) for a in offsets), sum(cos(a) for a in offsets))
-            alignments.append((sum(cos(a-phase) for a in offsets), phase, winding))
-        _, phase, winding = max(alignments, key=lambda candidate: candidate[0])
+            alignments.append(Alignment(sum(cos(a-phase) for a in offsets), phase, winding))
+        aligned = max(alignments, key=lambda alignment: alignment.agreement)
         for index, vertex in enumerate(row):
-            angle = phase+winding*index*tau/len(row)
+            angle = aligned.phase+aligned.winding*index*tau/len(row)
             targets[vertex] = center+inner_radius*(cos(angle)*axis+sin(angle)*tangent)
     return radius

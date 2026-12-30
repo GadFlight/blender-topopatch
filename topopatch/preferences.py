@@ -65,6 +65,8 @@ class PathPreferences(AddonPreferences):
         trial_seconds: float = DEFAULT_TIMEOUT
         development_capture: bool = False
         python_only: bool = False
+        exact_gap: bool = False
+        least_stretch: bool = False
     else:
         # Off by default: every execution would otherwise write a whole-scene .blend copy,
         # including each adjustment replay and every automated test run.
@@ -76,6 +78,13 @@ class PathPreferences(AddonPreferences):
         python_only: BoolProperty(name='Python code only', default=False,
             description='Stop using the installed Rust helper so the pure Python '
                         + 'performance can be compared; off uses the Rust helper when installed')
+        exact_gap: BoolProperty(name='Use improved (slow) shape matching', default=False,
+            description='Measure how far a fill strays from the original surface everywhere, not '
+                        + 'only at face corners and centers. Catches misses inside faces, but '
+                        + 'searches take several times as long and can find fewer fills in time')
+        least_stretch: BoolProperty(name='Relax by least stretch', default=False,
+            description='Relax Interior and Relax Patch even out the stretch of all faces together '
+                        + 'instead of averaging neighbors. Never changes which layout is found')
         trial_seconds: FloatProperty(
             name='Default Max Search Time (seconds)', default=DEFAULT_TIMEOUT, min=0.01,
             description='Initialize the sidebar search time in projects without a saved value')
@@ -85,6 +94,8 @@ class PathPreferences(AddonPreferences):
             self.layout.prop(self, 'trial_seconds')
             self.layout.prop(self, 'development_capture')
             self.layout.prop(self, 'python_only')
+            self.layout.prop(self, 'exact_gap')
+            self.layout.prop(self, 'least_stretch')
             if load_error:
                 self.layout.label(text='Rust helper failed to load. Using Python.',icon='ERROR')
                 self.layout.label(text=load_error)
@@ -98,6 +109,21 @@ def addon_preferences(context: Context) -> PathPreferences | None:
     addon = context.preferences.addons.get(PathPreferences.bl_idname)
     preferences = addon.preferences if addon is not None else None
     return preferences if isinstance(preferences, PathPreferences) else None
+
+
+# Archived replay registers the package without installing an add-on preference entry.
+replay_exact_gap = False
+replay_least_stretch = False
+
+
+def improved_matching(context: Context) -> bool:
+    settings = addon_preferences(context)
+    return settings.exact_gap if settings is not None else replay_exact_gap
+
+
+def stretch_relaxation(context: Context) -> bool:
+    settings = addon_preferences(context)
+    return settings.least_stretch if settings is not None else replay_least_stretch
 
 
 def trial_seconds(context: Context) -> float:

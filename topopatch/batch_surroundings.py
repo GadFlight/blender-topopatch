@@ -10,6 +10,7 @@ from .batch_reflection import Projector
 from .batch_data import MeshData
 from . import batch_outward
 from .batch_relaxation import Sweep
+from .symmetry import Orbit
 
 type Rejected = Callable[[dict[int, Vector]], set[int]]
 
@@ -56,7 +57,7 @@ class Reference:
 
 def plan(source: Floats, movable: Integers, neighbors: list[list[int]], polygons: list[Integers],
          tolerance: float, tangent: bool, deadline: float | None,
-         reflection: Projector | None, rejected: Rejected | None,
+         reflection: Projector | None, rejected: Rejected,
          surface: BVHTree | None = None, slides: dict[int, tuple[int, int]] | None = None,
          passes: int | None = None
          ) -> dict[int, Vector]:
@@ -74,12 +75,12 @@ def plan(source: Floats, movable: Integers, neighbors: list[list[int]], polygons
             proposal[v] = point.x, point.y, point.z
     def final_blocks(proposal: Floats, _baseline: Floats) -> set[int]:
         bad = table.blocked(proposal, source, deadline, final=True)
-        if rejected is not None:
-            bad.update(rejected(dictionary(proposal)))
+        bad.update(rejected(dictionary(proposal)))
         return bad
     def expand(bad: set[int]) -> set[int]:
         return (bad if reflection is None else
-                {other for v in bad for other, _ in reflection.orbits.get(v, ((v, 0),))})
+                {other for v in bad
+                 for other in reflection.orbits.get(v, Orbit.single(v)).vertices()})
     positions = Sweep(source, movable, neighbors, table, tolerance, tangent, deadline,
                       project, expand, final_blocks,surface,slides or {}).run(passes)
     return dictionary(positions)

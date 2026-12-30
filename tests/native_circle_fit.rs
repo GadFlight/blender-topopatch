@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: CC0-1.0
 //! Regular fitting preserves winding, scale, center and explicit validation failures.
-use super::fit;
+use _analysis::circle_fit::fit;
 
 #[test]
 fn circle_fit_recovers_a_translated_tilted_circle() {

@@ -2,18 +2,20 @@
 """Owned topology subsets and replacement layouts with explicit source-domain provenance."""
 from dataclasses import dataclass
 import numpy as np
-from .batch_arrays import Integers, frozen
+from .batch_arrays import Integers, SubsetRows, frozen
 
 
 @dataclass(frozen=True)
 class Subset:
+    """The source rows a face set keeps in each domain, and where the source's vertices and
+    edges land in the subset."""
     vertices: Integers
     edges: Integers
     corners: Integers
     faces: Integers
     starts: Integers
-    vertex_map: Integers
-    edge_map: Integers
+    vertex_map: SubsetRows
+    edge_map: SubsetRows
 
     @classmethod
     def capture(cls, vertex_count: int, edge_count: int, offsets: Integers,
@@ -29,12 +31,9 @@ class Subset:
         corners += np.repeat(starts - (ends - counts), counts)
         vertices = np.unique(corner_vertices[corners])
         edges = np.unique(corner_edges[corners])
-        vertex_map = np.full(vertex_count, -1, dtype=np.int32)
-        vertex_map[vertices] = np.arange(len(vertices), dtype=np.int32)
-        edge_map = np.full(edge_count, -1, dtype=np.int32)
-        edge_map[edges] = np.arange(len(edges), dtype=np.int32)
         return cls(frozen(vertices), frozen(edges), frozen(corners), frozen(faces),
-                   frozen(ends-counts), frozen(vertex_map), frozen(edge_map))
+                   frozen(ends-counts), SubsetRows.of(vertices, vertex_count),
+                   SubsetRows.of(edges, edge_count))
 
     def domain(self, name: str) -> Integers:
         return {'POINT': self.vertices, 'EDGE': self.edges,

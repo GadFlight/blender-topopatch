@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: CC0-1.0
+[package]
+license = "CC0-1.0"
+name = "topopatch-base"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+blake3 = { version = "1.8", features = ["rayon"] }
+flate2 = "1.1"
+rayon = "1.11"
